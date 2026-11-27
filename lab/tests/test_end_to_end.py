@@ -5,10 +5,13 @@ UCI engine (``uci_engine.py``), registered as both ``lab-engine`` and
 ``random-engine``, and a one-position book. Its
 ``sprt-runner/.venv/bin/python`` is a shim that runs this checkout's own
 runner, so the lab drives the real runner CLI and reads its real JSON lines.
+``lab init`` starts lab/main from it, holding only the engine, so the runner
+builds every lab/main version with the repository's own ``engines.json``.
 
 A commit makes the engine stronger or weaker by changing its ``mode`` file:
 ``slow`` loses on time at its first move, ``fast`` never does. So SPRTs end
-in a few seconds with a known result.
+in a few seconds with a known result. Candidates are built with plumbing, so
+the checkout never leaves ``main``.
 """
 
 from __future__ import annotations
@@ -32,7 +35,7 @@ from lab.cli import app
 from typer.testing import CliRunner
 
 from tests.helpers import toml_dumps
-from tests.repos import commit_files, git, init_repo
+from tests.repos import commit_files, commit_on, git, init_repo
 
 pytestmark = pytest.mark.integration
 
@@ -72,9 +75,17 @@ CONFIG: dict[str, Any] = {
 
 @dataclass
 class LabRepo:
-    """A throwaway repository the lab can run in."""
+    """A throwaway repository the lab can run in.
+
+    Attributes:
+        root: Its top-level directory, checked out on ``main``.
+        main: main's commit, which is the harness.
+        base: lab/main's first commit, as ``lab init`` made it from ``main``.
+        config: The lab's config.
+    """
 
     root: Path
+    main: str
     base: str
     config: Path
 
@@ -83,10 +94,7 @@ class LabRepo:
 
     def commit_mode(self, mode: str, parent: str, engine: str = "engines/lab-engine") -> str:
         """Make a commit on ``parent`` that sets an engine's mode, without moving any branch."""
-        git(self.root, "checkout", "-q", "--detach", parent)
-        commit = commit_files(self.root, {f"{engine}/mode": f"{mode}\n"}, f"{engine} {mode}")
-        git(self.root, "checkout", "-q", "main")
-        return commit
+        return commit_on(self.root, parent, {f"{engine}/mode": f"{mode}\n"}, f"{engine} {mode}")
 
     def move_lab_main(self, commit: str) -> None:
         git(self.root, "update-ref", "refs/heads/lab/main", commit)
@@ -117,15 +125,17 @@ def lab_repo(tmp_path: Path) -> LabRepo:
         files[f"{engine}/engine.py"] = script
         files[f"{engine}/mode"] = "slow\n"
     executable = frozenset(f"{engine}/engine.py" for engine in ENGINES)
-    base = commit_files(root, files, "baseline", executable=executable)
+    main = commit_files(root, files, "baseline", executable=executable)
     shim = root / "sprt-runner" / ".venv" / "bin" / "python"
     shim.parent.mkdir(parents=True)
     shim.write_text(f'#!/bin/sh\nexec "{RUNNER_PYTHON}" "$@"\n')
     shim.chmod(0o755)
-    git(root, "branch", "lab/main", base)
+    code, printed = _cli("init", "--repo", str(root))
+    assert (code, printed["outcome"]) == (0, "created"), printed
+    base = git(root, "rev-parse", "refs/heads/lab/main").strip()
     config = tmp_path / "lab.toml"
     config.write_text(toml_dumps(CONFIG))
-    return LabRepo(root, base, config)
+    return LabRepo(root, main, base, config)
 
 
 def _cli(*argv: str) -> tuple[int, dict[str, Any]]:
@@ -172,7 +182,7 @@ class TestAttempt:
             entry["engine_tree"]
             == git(lab_repo.root, "rev-parse", f"{candidate}:engines/lab-engine").strip()
         )
-        assert entry["harness"] == lab_repo.base
+        assert entry["harness"] == lab_repo.main
         fast, confirm = entry["stages"]
         assert (fast["result"], confirm["result"]) == ("H1", "H1")
         assert fast["losses"] == 0
@@ -182,6 +192,13 @@ class TestAttempt:
         assert git(lab_repo.root, "rev-parse", f"{tip}^").strip() == candidate
         assert git(lab_repo.root, "diff", "--name-only", candidate, tip).split() == [
             "lab/ledger.jsonl"
+        ]
+        # lab/main holds no engines.json: the runner built both versions with main's.
+        on_lab_main = git(lab_repo.root, "ls-tree", "-r", "--name-only", tip).split()
+        assert sorted(on_lab_main) == [
+            "engines/lab-engine/engine.py",
+            "engines/lab-engine/mode",
+            "lab/ledger.jsonl",
         ]
         _assert_clean(lab_repo)
 
@@ -206,17 +223,22 @@ class TestAttempt:
         assert (code, printed["outcome"], printed["check"]) == (3, "refused", "retry")
         assert lab_repo.lab_main() == tip
 
-    def test_refuses_a_rename_out_of_the_harness(self, lab_repo: LabRepo) -> None:
-        git(lab_repo.root, "mv", "shared/README.md", "engines/lab-engine/README.md")
-        git(lab_repo.root, "commit", "-q", "-m", "move")
-        candidate = git(lab_repo.root, "rev-parse", "HEAD").strip()
-        git(lab_repo.root, "reset", "-q", "--hard", lab_repo.base)
+    def test_refuses_a_rename_into_the_engine(self, lab_repo: LabRepo) -> None:
+        # The only file outside the engine on lab/main is the ledger.
+        tip = commit_on(lab_repo.root, lab_repo.base, {"lab/ledger.jsonl": ""}, "empty ledger")
+        lab_repo.move_lab_main(tip)
+        candidate = commit_on(
+            lab_repo.root,
+            tip,
+            {"lab/ledger.jsonl": None, "engines/lab-engine/ledger.jsonl": ""},
+            "move the ledger into the engine",
+        )
 
-        code, printed = _attempt(lab_repo, lab_repo.base, candidate)
+        code, printed = _attempt(lab_repo, tip, candidate)
 
         assert (code, printed["check"]) == (3, "scope")
-        assert "shared/README.md" in printed["message"]
-        assert lab_repo.lab_main() == lab_repo.base
+        assert "lab/ledger.jsonl" in printed["message"]
+        assert lab_repo.lab_main() == tip
 
     def test_failing_checks_refuse_the_attempt(self, lab_repo: LabRepo, tmp_path: Path) -> None:
         failing = dict(CONFIG)
@@ -253,7 +275,7 @@ class TestAnchorAndReport:
         assert entry["milestone"] == 1
         (match,) = entry["matches"]
         assert match["opponent"] == "random-engine"
-        assert match["engine"] == f"random-engine:{lab_repo.base}"
+        assert match["engine"] == f"random-engine:{lab_repo.main}"
         assert (match["games"], match["wins"]) == (6, 6)
         _assert_clean(lab_repo)
 
@@ -262,9 +284,96 @@ class TestAnchorAndReport:
         assert result.exit_code == 0
         assert "Milestones:\n  1  " in result.stdout
         assert "Latest anchor run, 1: lab/main at " in result.stdout
+        assert result.stdout.endswith("\n\nWarnings: none\n")
+
+
+class TestInit:
+    def test_starts_lab_main_with_only_the_checkouts_engine(self, tmp_path: Path) -> None:
+        root = init_repo(tmp_path / "repo")
+        main = commit_files(
+            root,
+            {"engines/lab-engine/engine.py": "v1\n", "engines.json": "[]\n", "shared/x.py": "x\n"},
+            "main",
+            executable=frozenset({"engines/lab-engine/engine.py"}),
+        )
+
+        code, printed = _cli("init", "--repo", str(root))
+
+        assert (code, printed["outcome"], printed["entry"]) == (0, "created", None)
+        tip = git(root, "rev-parse", "refs/heads/lab/main").strip()
+        assert git(root, "rev-list", "--parents", "-n", "1", tip).split() == [tip]
+        assert git(root, "ls-tree", "-r", tip).split() == [
+            "100755",
+            "blob",
+            git(root, "rev-parse", f"{main}:engines/lab-engine/engine.py").strip(),
+            "engines/lab-engine/engine.py",
+        ]
+        assert main in git(root, "log", "-1", "--format=%B", tip)
+        assert git(root, "status", "--porcelain") == ""
+        assert git(root, "rev-parse", "--abbrev-ref", "HEAD").strip() == "main"
+
+        code, printed = _cli("init", "--repo", str(root))
+
+        assert (code, printed["check"]) == (3, "lab-main")
+        assert git(root, "rev-parse", "refs/heads/lab/main").strip() == tip
+
+    def test_refuses_while_lab_main_is_checked_out_unborn(self, tmp_path: Path) -> None:
+        root = init_repo(tmp_path / "repo")
+        commit_files(root, {"engines/lab-engine/engine.py": "v1\n"}, "main")
+        side = tmp_path / "side"
+        git(root, "worktree", "add", "-q", "--detach", str(side))
+        git(side, "checkout", "-q", "--orphan", "lab/main")
+
+        code, printed = _cli("init", "--repo", str(root))
+
+        assert (code, printed["check"]) == (3, "checked-out")
+        assert git(side, "status", "--porcelain") != ""
+        assert "refs/heads/lab/main" not in git(root, "for-each-ref", "--format=%(refname)")
+
+    def test_the_engine_ignores_its_build_files_on_lab_main(self, tmp_path: Path) -> None:
+        # lab/main has no root .gitignore, so the engine's own must keep a
+        # candidate's build files out of it, and out of main through a PR.
+        root = init_repo(tmp_path / "repo")
+        ignore = (CHECKOUT / "engines" / "lab-engine" / ".gitignore").read_text()
+        commit_files(
+            root,
+            {"engines/lab-engine/engine.py": "v1\n", "engines/lab-engine/.gitignore": ignore},
+            "main",
+        )
+        assert _cli("init", "--repo", str(root))[0] == 0
+        candidate = tmp_path / "candidate"
+        git(root, "worktree", "add", "-q", "--detach", str(candidate), "lab/main")
+        engine = candidate / "engines" / "lab-engine"
+        for name in (
+            "uv.lock",
+            ".coverage",
+            "src/lab_engine/__pycache__/search.cpython-313.pyc",
+            "tests/__pycache__/test_search.cpython-313-pytest-9.0.2.pyc",
+            ".pytest_cache/v/cache/nodeids",
+            ".venv/bin/python",
+            ".coverage.host.123.456",
+            ".DS_Store",
+            "src/lab_engine/.DS_Store",
+        ):
+            (engine / name).parent.mkdir(parents=True, exist_ok=True)
+            (engine / name).write_text("x\n")
+
+        # Without the user's global excludes, so only the engine's own file counts.
+        status = ("-c", "core.excludesFile=/dev/null", "status", "--porcelain", "-uall")
+        assert git(candidate, *status) == ""
 
 
 class TestRefusals:
+    def test_a_lab_main_started_with_git_branch(self, lab_repo: LabRepo) -> None:
+        lab_repo.move_lab_main(lab_repo.main)
+        candidate = lab_repo.commit_mode("fast", lab_repo.main)
+
+        code, printed = _attempt(lab_repo, lab_repo.main, candidate)
+
+        assert (code, printed["check"]) == (3, "layout")
+        assert "engines.json" in printed["message"]
+        assert lab_repo.lab_main() == lab_repo.main
+
     def test_a_directory_that_is_not_a_repository(self, tmp_path: Path) -> None:
         plain = tmp_path / "plain"
         plain.mkdir()

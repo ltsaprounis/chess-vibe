@@ -59,7 +59,7 @@ class TestUsage:
         result = RUNNER.invoke(app, ["--help"])
 
         assert result.exit_code == 0
-        for command in ("attempt", "anchor", "report"):
+        for command in ("init", "attempt", "anchor", "report"):
             assert command in result.stdout
         assert "--install-completion" not in result.stdout
         assert _plain(result.output)
@@ -85,6 +85,8 @@ class TestUsage:
             pytest.param(
                 ["attempt", "--base", "b", "--candidate", "c", "--hypothesis", "h"], id="r"
             ),
+            pytest.param(["init"], id="init-without-repo"),
+            pytest.param(["init", "--repo", "r", "--surprise"], id="init-unknown-option"),
             pytest.param(["anchor"], id="anchor-without-repo"),
             pytest.param(["report"], id="report-without-repo"),
             pytest.param(["report", "--repo", "r", "--surprise"], id="unknown-option"),
@@ -244,6 +246,65 @@ class TestAnchor:
         printed = json.loads(result.stdout)
         assert printed["outcome"] == outcome
         assert printed["entry"]["kind"] == "anchor"
+
+
+def _open_fake(monkeypatch: pytest.MonkeyPatch, git: FakeRepo) -> None:
+    def open_repo(repo: Path) -> FakeRepo:
+        assert repo == Path("repo-path")
+        return git
+
+    monkeypatch.setattr(cli, "open_repo", open_repo)
+
+
+class TestInit:
+    @staticmethod
+    def _repo() -> tuple[FakeRepo, str, str]:
+        git = FakeRepo()
+        first = git.add_commit({"engines/lab-engine/engine.py": "v1\n", "shared/lib.py": "s\n"})
+        second = git.add_commit({"engines/lab-engine/engine.py": "v2\n"}, [first])
+        git.head_commit = second
+        return git, first, second
+
+    def test_prints_one_json_line_and_exits_0(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        git, _, head = self._repo()
+        _open_fake(monkeypatch, git)
+
+        result = RUNNER.invoke(app, ["init", "--repo", "repo-path"])
+
+        assert result.exit_code == 0, result.output
+        assert len(result.stdout.splitlines()) == 1
+        printed = json.loads(result.stdout)
+        assert (printed["outcome"], printed["check"], printed["entry"]) == ("created", None, None)
+        root = git.refs["refs/heads/lab/main"]
+        assert git.tree(root, "engines/lab-engine") == git.tree(head, "engines/lab-engine")
+
+    def test_from_picks_the_source(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        git, first, _ = self._repo()
+        _open_fake(monkeypatch, git)
+
+        result = RUNNER.invoke(app, ["init", "--repo", "repo-path", "--from", first])
+
+        assert result.exit_code == 0, result.output
+        root = git.refs["refs/heads/lab/main"]
+        assert git.read_file(root, "engines/lab-engine/engine.py") == "v1\n"
+
+    def test_a_refusal_prints_its_json_and_exits_3(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        git, first, _ = self._repo()
+        git.refs["refs/heads/lab/main"] = first
+        _open_fake(monkeypatch, git)
+
+        result = RUNNER.invoke(app, ["init", "--repo", "repo-path"])
+
+        assert result.exit_code == 3
+        printed = json.loads(result.stdout)
+        assert (printed["outcome"], printed["check"]) == ("refused", "lab-main")
+        assert git.refs["refs/heads/lab/main"] == first
+
+    def test_a_repo_that_isnt_one_is_refused(self, tmp_path: Path) -> None:
+        result = RUNNER.invoke(app, ["init", "--repo", str(tmp_path / "missing")])
+
+        assert result.exit_code == 3
+        assert json.loads(result.stdout)["check"] == "repo"
 
 
 class TestReport:

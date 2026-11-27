@@ -68,8 +68,43 @@ class TestPreconditions:
 
         assert outcome.kind == "refused"
         assert outcome.check == "lab-main"
-        assert "git branch lab/main <commit>" in outcome.message
+        assert "start it with `lab init`" in outcome.message
+        assert "git branch" not in outcome.message
         assert LAB_MAIN not in world.git.refs
+
+    @pytest.mark.parametrize(
+        ("files", "listed"),
+        [
+            pytest.param({"engines.json": "[]\n"}, "engines.json", id="a-registry"),
+            pytest.param(
+                {"shared/lib.py": "s\n", "lab/lab.toml": "x\n"},
+                "lab/lab.toml, shared/lib.py",
+                id="a-copy-of-the-suite",
+            ),
+            pytest.param(
+                {"engines/lab-engine-notes/readme.md": "n\n"},
+                "engines/lab-engine-notes/readme.md",
+                id="a-sibling-of-the-engine",
+            ),
+            pytest.param({"lab/notes.txt": "x\n"}, "lab/notes.txt", id="beside-the-ledger"),
+        ],
+    )
+    def test_lab_main_holding_more_than_the_engine_and_its_ledger(
+        self, tmp_path: Path, files: dict[str, str], listed: str
+    ) -> None:
+        world = make_world(tmp_path)
+        world.base = world.git.add_commit(files, [world.base])
+        world.git.refs[LAB_MAIN] = world.base
+        candidate = world.git.add_commit({"engines/lab-engine/engine.py": "v2\n"}, [world.base])
+
+        outcome = _attempt(world, candidate=candidate)
+
+        _assert_refused(world, outcome, "layout", listed, "`lab init`")
+        assert outcome.message.endswith(
+            "rename this one (`git branch -m lab/main <new name>`), move refs/lab/rejected/* "
+            "aside, then run `lab init --from <new name>` to keep its engine"
+        )
+        assert world.check.calls == []
 
     def test_lab_main_checked_out(self, tmp_path: Path) -> None:
         world = make_world(tmp_path)
@@ -236,6 +271,16 @@ class TestHarness:
         (world.repo / "books" / "test.epd").unlink()
 
         _assert_refused(world, _attempt(world), "book", "books/test.epd")
+
+    @pytest.mark.parametrize("path", ["engines.json", "uv.toml"])
+    def test_the_build_settings_are_part_of_the_harness(self, tmp_path: Path, path: str) -> None:
+        # lab/main holds neither, so every version is built with the checkout's.
+        world = make_world(tmp_path)
+        world.git.dirty_paths = [path]
+
+        outcome = _attempt(world)
+
+        _assert_refused(world, outcome, "harness", path, "lab/, engines.json and uv.toml)")
 
     def test_the_labs_own_code_is_part_of_the_harness(self, tmp_path: Path) -> None:
         world = make_world(tmp_path)
@@ -548,7 +593,10 @@ class TestFailed:
         assert _only_entry(world.git).reasons == ["harness_changed"]
         assert len(world.runner.requests) == 1
 
-    @pytest.mark.parametrize("path", ["sprt-runner/runner.py", "shared/lib.py", "lab/lab.toml"])
+    @pytest.mark.parametrize(
+        "path",
+        ["sprt-runner/runner.py", "shared/lib.py", "lab/lab.toml", "engines.json", "uv.toml"],
+    )
     def test_a_committed_harness_change_between_the_sprts(self, tmp_path: Path, path: str) -> None:
         world = make_world(tmp_path, finished("H1"), finished("H1"))
 

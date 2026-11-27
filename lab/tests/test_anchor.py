@@ -79,7 +79,17 @@ class TestRefusals:
         world = make_world(tmp_path)
         del world.git.refs[LAB_MAIN]
 
-        _assert_refused(world, _anchor(world), "lab-main", "git branch lab/main <commit>")
+        _assert_refused(world, _anchor(world), "lab-main", "start it with `lab init`")
+
+    def test_lab_main_holding_more_than_the_engine_and_its_ledger(self, tmp_path: Path) -> None:
+        world = make_world(tmp_path)
+        tip = world.git.add_commit({"engines.json": "[]\n", "shared/lib.py": "s\n"}, [world.base])
+        world.git.refs[LAB_MAIN] = tip
+
+        outcome = _anchor(world)
+
+        _assert_refused(world, outcome, "layout", "engines.json, shared/lib.py", "`lab init`")
+        assert world.git.refs[LAB_MAIN] == tip
 
     def test_lab_main_checked_out(self, tmp_path: Path) -> None:
         world = make_world(tmp_path)

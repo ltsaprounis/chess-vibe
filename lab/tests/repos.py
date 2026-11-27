@@ -9,12 +9,18 @@ from __future__ import annotations
 
 import os
 import subprocess
+import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 
 
-def git(repo: Path, *args: str, stdin: str | None = None) -> str:
-    """Run git in a test repository and return its stdout."""
+def git(
+    repo: Path, *args: str, stdin: str | None = None, env: Mapping[str, str] | None = None
+) -> str:
+    """Run git in a test repository and return its stdout.
+
+    ``env`` adds variables to the environment the test runs with.
+    """
     result = subprocess.run(
         ["git", "-C", str(repo), *args],
         input=stdin,
@@ -22,6 +28,7 @@ def git(repo: Path, *args: str, stdin: str | None = None) -> str:
         text=True,
         timeout=60,
         check=False,
+        env=None if env is None else {**os.environ, **env},
     )
     if result.returncode != 0:
         raise AssertionError(f"git {' '.join(args)} failed: {result.stderr}")
@@ -31,7 +38,7 @@ def git(repo: Path, *args: str, stdin: str | None = None) -> str:
 def init_repo(root: Path) -> Path:
     """Create an empty repository at ``root`` on branch ``main``."""
     root.mkdir(parents=True, exist_ok=True)
-    git(root, "init", "-q", "-b", "main")
+    git(root, "init", "-q", "-b", "main", "--template=")
     for key, value in (
         ("user.name", "Lab Test"),
         ("user.email", "lab-test@invalid"),
@@ -62,3 +69,24 @@ def commit_files(
         git(repo, "add", "--", name)
     git(repo, "commit", "-q", "--allow-empty", "-m", message)
     return git(repo, "rev-parse", "HEAD").strip()
+
+
+def commit_on(
+    repo: Path, parent: str, files: Mapping[str, str | None], message: str = "change"
+) -> str:
+    """Make a commit on ``parent`` with ``files`` changed (None deletes one), and return it.
+
+    It's built through an index file of its own, so no checkout and no branch
+    moves, the way a candidate is made in a worktree of its own.
+    """
+    with tempfile.TemporaryDirectory() as scratch:
+        env = {"GIT_INDEX_FILE": str(Path(scratch) / "index")}
+        git(repo, "read-tree", parent, env=env)
+        for name, content in files.items():
+            if content is None:
+                git(repo, "update-index", "--force-remove", "--", name, env=env)
+                continue
+            blob = git(repo, "hash-object", "-w", "--stdin", stdin=content).strip()
+            git(repo, "update-index", "--add", "--cacheinfo", f"100644,{blob},{name}", env=env)
+        tree = git(repo, "write-tree", env=env).strip()
+    return git(repo, "commit-tree", tree, "-p", parent, "-m", message).strip()

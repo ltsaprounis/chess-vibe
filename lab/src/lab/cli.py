@@ -1,15 +1,16 @@
-"""The ``lab`` command line: ``lab attempt``, ``lab anchor`` and ``lab report``.
+"""The ``lab`` command line: ``lab init``, ``lab attempt``, ``lab anchor`` and ``lab report``.
 
 Built with typer, with its rich formatting and pretty tracebacks turned off,
 so every line is plain and stable for the researcher agent.
 
-``lab attempt`` and ``lab anchor`` print exactly one line on stdout: a JSON
-object with the outcome, the check that refused if one did, a message, and
-the ledger entry recorded (or the one that couldn't be). Progress goes to
-stderr. The exit code says what happened (see :mod:`lab.outcome`): 0
-accepted or a new milestone, 2 bad flags, 3 refused, 4 rejected or flagged,
-5 failed, and 1 only for a crash of the lab itself. ``lab report`` prints the
-report, or a refusal's JSON line with exit code 3.
+``lab init``, ``lab attempt`` and ``lab anchor`` print exactly one line on
+stdout: a JSON object with the outcome, the check that refused if one did, a
+message, and the ledger entry recorded (or the one that couldn't be; none for
+``lab init``). Progress goes to stderr. The exit code says what happened (see
+:mod:`lab.outcome`): 0 lab/main created, accepted or a new milestone, 2 bad
+flags, 3 refused, 4 rejected or flagged, 5 failed, and 1 only for a crash of
+the lab itself. ``lab report`` prints the report, or a refusal's JSON line
+with exit code 3.
 
 SIGTERM, SIGINT and SIGHUP stop a command cleanly: the runner is stopped,
 and an attempt that had reached the SPRT is recorded as failed. A command
@@ -41,6 +42,7 @@ from lab.config import (
 )
 from lab.correctness import CorrectnessResult, check_correctness
 from lab.git import Git, GitError, Repo
+from lab.init import run_init
 from lab.lock import exclusive
 from lab.outcome import Outcome
 from lab.refusal import Refused
@@ -54,7 +56,7 @@ app = typer.Typer(
     name="lab",
     help=(
         "Test lab-engine candidates through the SPRT runner, and keep the ledger. "
-        "Exit codes: 0 accepted or a new milestone, 2 bad flags, 3 refused, "
+        "Exit codes: 0 lab/main created, accepted or a new milestone, 2 bad flags, 3 refused, "
         "4 rejected or flagged, 5 failed, 1 a crash of the lab itself."
     ),
     add_completion=False,
@@ -185,6 +187,28 @@ ConfigOption = Annotated[
     Path | None,
     typer.Option("--config", help="The config file. Default: <repo>/lab/lab.toml."),
 ]
+
+
+@app.command()
+def init(
+    repo: RepoOption,
+    source: Annotated[
+        str,
+        typer.Option("--from", help="The commit whose engines/lab-engine/ lab/main starts from."),
+    ] = "HEAD",
+) -> None:
+    """Start lab/main as a commit with no parent that holds only engines/lab-engine/.
+
+    The engine comes from --from, the checkout's HEAD by default. lab/main
+    then holds the engine and its ledger, and nothing else: the lab builds
+    every version with the checkout's engines.json. It refuses if lab/main
+    exists, touches no checkout, and pushes nothing.
+    """
+    try:
+        outcome = run_init(open_repo(repo), source)
+    except Refused as e:
+        outcome = Outcome("refused", e.message, e.check)
+    _finish(outcome)
 
 
 @app.command()

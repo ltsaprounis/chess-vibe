@@ -63,6 +63,9 @@ class FakeRepo:
     def ref(self, name: str) -> str | None:
         return self.refs.get(name)
 
+    def refs_under(self, prefix: str) -> list[str]:
+        return sorted(name for name in self.refs if name.startswith(prefix))
+
     def parents(self, commit: str) -> list[str]:
         return list(self.commits[commit].parents)
 
@@ -85,6 +88,30 @@ class FakeRepo:
             return None
         return hashlib.sha1(repr(inside).encode()).hexdigest()
 
+    def object_at(self, commit: str, path: str) -> str | None:
+        files = self.commits[commit].files
+        if path in files:
+            return hashlib.sha1(f"blob {files[path]}".encode()).hexdigest()
+        return self.tree(commit, path)
+
+    def files(self, commit: str) -> list[str]:
+        return sorted(self.commits[commit].files)
+
+    def trees_in_history(self, tip: str, path: str) -> set[str]:
+        trees: set[str] = set()
+        seen: set[str] = set()
+        todo = [tip]
+        while todo:
+            commit = todo.pop()
+            if commit in seen:
+                continue
+            seen.add(commit)
+            tree = self.tree(commit, path)
+            if tree is not None:
+                trees.add(tree)
+            todo.extend(self.commits[commit].parents)
+        return trees
+
     def read_file(self, commit: str, path: str) -> str | None:
         return self.commits[commit].files.get(path)
 
@@ -96,6 +123,13 @@ class FakeRepo:
 
     def commit_file(self, parent: str, path: str, content: str, message: str) -> str:
         return self.add_commit({path: content}, [parent], message)
+
+    def commit_subtree(self, source: str, path: str, message: str) -> str:
+        prefix = f"{path}/"
+        inside = {p: c for p, c in self.commits[source].files.items() if p.startswith(prefix)}
+        if not inside:
+            raise GitError(f"{path} isn't a directory at {source}")
+        return self.add_commit(inside, (), message)
 
     def update_refs(self, updates: Sequence[RefUpdate], message: str) -> None:
         for update in updates:

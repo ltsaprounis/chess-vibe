@@ -12,7 +12,15 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from lab.git import GitError, Repo
-from lab.layout import HARNESS_PATHS, LAB_MAIN, LAB_MAIN_BRANCH
+from lab.layout import (
+    ENGINE_DIR,
+    HARNESS_DIRS,
+    HARNESS_FILES,
+    HARNESS_PATHS,
+    LAB_MAIN,
+    LAB_MAIN_BRANCH,
+    REJECTED_PREFIX,
+)
 from lab.ledger import LEDGER_PATH, Ledger, LedgerError
 from lab.refusal import Refused
 from lab.runs import RUNNER_PYTHON
@@ -20,8 +28,9 @@ from lab.runs import RUNNER_PYTHON
 # How many paths a refusal lists before summing up the rest.
 SHOWN_PATHS = 5
 
-# The harness's directories, for messages: "sprt-runner/, shared/ and lab/".
-HARNESS_NAMES = ", ".join(f"{p}/" for p in HARNESS_PATHS[:-1]) + f" and {HARNESS_PATHS[-1]}/"
+# The harness, for messages: "sprt-runner/, shared/, lab/, engines.json and uv.toml".
+_HARNESS_SHOWN = [f"{p}/" for p in HARNESS_DIRS] + list(HARNESS_FILES)
+HARNESS_NAMES = ", ".join(_HARNESS_SHOWN[:-1]) + f" and {_HARNESS_SHOWN[-1]}"
 
 
 def list_paths(paths: list[str]) -> str:
@@ -41,15 +50,39 @@ def require_identity(git: Repo) -> None:
 
 
 def require_lab_main(git: Repo) -> str:
-    """Return lab/main's tip. The lab never creates the branch itself."""
+    """Return lab/main's tip. Only ``lab init`` creates the branch."""
     tip = git.ref(LAB_MAIN)
     if tip is None:
         raise Refused(
             "lab-main",
-            f"{LAB_MAIN_BRANCH} doesn't exist, and the lab never creates it: start it at "
-            f"the baseline with `git branch {LAB_MAIN_BRANCH} <commit>`",
+            f"{LAB_MAIN_BRANCH} doesn't exist: start it with `lab init`, which takes "
+            f"{ENGINE_DIR}/ from the checkout",
         )
     return tip
+
+
+def lab_main_extras(git: Repo, tip: str) -> list[str]:
+    """The files on lab/main besides the engine and its ledger."""
+    return [p for p in git.files(tip) if not p.startswith(f"{ENGINE_DIR}/") and p != LEDGER_PATH]
+
+
+def require_engine_only(git: Repo, tip: str) -> None:
+    """lab/main must hold only the engine and its ledger, as ``lab init`` starts it.
+
+    The lab builds every version with the checkout's engines.json, so anything
+    else on lab/main is a copy that nothing reads, and an engines.json there
+    would take over how the engine is built.
+    """
+    extras = lab_main_extras(git, tip)
+    if extras:
+        raise Refused(
+            "layout",
+            f"{LAB_MAIN_BRANCH} ({tip[:12]}) holds files besides {ENGINE_DIR}/ and "
+            f"{LEDGER_PATH}: {list_paths(extras)}. It must hold only the engine and its "
+            "ledger, as `lab init` starts it: rename this one "
+            f"(`git branch -m {LAB_MAIN_BRANCH} <new name>`), move {REJECTED_PREFIX}* aside, "
+            "then run `lab init --from <new name>` to keep its engine",
+        )
 
 
 def require_not_checked_out(git: Repo) -> None:
@@ -105,17 +138,18 @@ class Harness:
 
     Attributes:
         commit: The commit checked out, recorded with every entry.
-        trees: The tree of each harness path at that commit.
+        objects: The object at each harness path at that commit: a tree for
+            a directory, a blob for a file.
         book_sha256: The book's SHA-256.
     """
 
     commit: str
-    trees: tuple[str | None, ...]
+    objects: tuple[str | None, ...]
     book_sha256: str
 
     def same_code(self, other: Harness) -> bool:
         """Whether the harness's code and the book are unchanged."""
-        return (self.trees, self.book_sha256) == (other.trees, other.book_sha256)
+        return (self.objects, self.book_sha256) == (other.objects, other.book_sha256)
 
 
 def harness_state(git: Repo, repo: Path, book: str) -> Harness:
@@ -130,8 +164,8 @@ def harness_state(git: Repo, repo: Path, book: str) -> Harness:
     head = git.head()
     if head is None:
         raise Refused("harness", "the repository has no commit checked out")
-    trees = tuple(git.tree(head, path) for path in HARNESS_PATHS)
-    return Harness(head, trees, book_sha256(repo, book))
+    objects = tuple(git.object_at(head, path) for path in HARNESS_PATHS)
+    return Harness(head, objects, book_sha256(repo, book))
 
 
 def harness_change(git: Repo, repo: Path, book: str, before: Harness) -> str | None:

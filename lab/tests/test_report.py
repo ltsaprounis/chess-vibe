@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import pytest
-from lab.ledger import Ledger
+from lab.layout import ENGINE_DIR, LAB_MAIN
+from lab.ledger import LEDGER_PATH, AnchorEntry, AttemptEntry, Ledger
 from lab.refusal import Refused
 from lab.report import render_report, report_text
 
@@ -45,6 +46,8 @@ Latest anchor run, 5: lab/main at ffffffffffff, flagged (not_clearly_stronger)
   milestone 1    W 10 L 8 D 2, Elo +34.9 [-20.0, +90.0]
 
 Machine hours: 7.5 (attempts 4.5, anchor runs 3.0)
+
+Warnings: none
 """
 
 
@@ -117,7 +120,7 @@ def test_a_full_report() -> None:
         ),
     )
 
-    assert render_report(ledger, TIP) == FULL_REPORT
+    assert render_report(ledger, TIP, []) == FULL_REPORT
 
 
 EMPTY_REPORT = """\
@@ -134,15 +137,17 @@ Milestones: none yet
 Latest anchor run: none yet
 
 Machine hours: 0.0 (attempts 0.0, anchor runs 0.0)
+
+Warnings: none
 """
 
 
 def test_an_empty_ledger() -> None:
-    assert render_report(Ledger.parse(""), TIP) == EMPTY_REPORT
+    assert render_report(Ledger.parse(""), TIP, []) == EMPTY_REPORT
 
 
 def test_a_milestone_run_is_named_as_such() -> None:
-    text = render_report(_ledger(anchor(1, milestone=1)), TIP)
+    text = render_report(_ledger(anchor(1, milestone=1)), TIP, [])
 
     assert "Latest anchor run, 1: lab/main at ffffffffffff, milestone 1\n" in text
 
@@ -165,7 +170,7 @@ def test_a_failed_run_is_named_as_such() -> None:
         anchor(1, milestone=None, outcome="failed", reasons=["runner"], matches=[match(), failed])
     )
 
-    text = render_report(ledger, TIP)
+    text = render_report(ledger, TIP, [])
 
     assert "Latest anchor run, 1: lab/main at ffffffffffff, failed (runner)\n" in text
     assert "  milestone 1    no result after 3 games, W 2 L 0 D 1  (runner)\n" in text
@@ -179,10 +184,188 @@ def test_breakdowns_list_reasons_by_name() -> None:
         attempt(3, engine_tree="3" * 40, verdict="rejected", reasons=["h0"]),
     )
 
-    text = render_report(ledger, TIP)
+    text = render_report(ledger, TIP, [])
 
     assert "  rejected  3  (engine_crash 1, h0 2, time_losses 1)\n" in text
     assert "Acceptance rate: 0% (0 of 3)\n" in text
+
+
+def test_warnings_are_listed_last() -> None:
+    text = render_report(Ledger.parse(""), TIP, ["The first.", "The second."])
+
+    assert text.endswith(
+        "Machine hours: 0.0 (attempts 0.0, anchor runs 0.0)\n\n"
+        "Warnings:\n  - The first.\n  - The second.\n"
+    )
+
+
+def _lab_repo() -> tuple[FakeRepo, str, str]:
+    """main with the engine and the harness, and lab/main as ``lab init`` starts it from main.
+
+    Returns the repository, the checkout's commit, and lab/main's first commit.
+    """
+    git = FakeRepo()
+    head = git.add_commit(
+        {
+            f"{ENGINE_DIR}/engine.py": "v1\n",
+            "engines.json": "[]\n",
+            "shared/lib.py": "s\n",
+            "frontend/app.tsx": "ui\n",
+        }
+    )
+    git.head_commit = head
+    root = git.commit_subtree(head, ENGINE_DIR, "start")
+    git.refs[LAB_MAIN] = root
+    return git, head, root
+
+
+def _record(git: FakeRepo, parent: str, *entries: AttemptEntry | AnchorEntry) -> None:
+    """Put ``entries`` in lab/main's ledger, in a commit on ``parent``."""
+    text = ""
+    for entry in entries:
+        text = Ledger.parse(text).append(entry)
+    git.refs[LAB_MAIN] = git.add_commit({LEDGER_PATH: text}, [parent])
+
+
+def _warnings(git: FakeRepo) -> list[str]:
+    section = report_text(git).split("\n\n")[-1]
+    if section == "Warnings: none\n":
+        return []
+    assert section.startswith("Warnings:\n")
+    return [line.removeprefix("  - ") for line in section.splitlines()[1:]]
+
+
+JUDGED = ", so results on either side weren't judged the same way."
+
+
+class TestWarnings:
+    def test_none_for_lab_main_as_lab_init_starts_it(self) -> None:
+        git, head, root = _lab_repo()
+        _record(git, root, attempt(1, harness=head), anchor(2, harness=head))
+
+        assert _warnings(git) == []
+
+    def test_lab_main_holding_more_than_the_engine_and_its_ledger(self) -> None:
+        git, _, root = _lab_repo()
+        git.refs[LAB_MAIN] = git.add_commit({"engines.json": "[]\n", "notes.md": "n\n"}, [root])
+
+        assert _warnings(git) == [
+            "lab/main holds files besides engines/lab-engine/ and lab/ledger.jsonl: "
+            "engines.json, notes.md. lab attempt and lab anchor refuse it."
+        ]
+
+    def test_an_engine_in_the_checkout_the_lab_never_saw(self) -> None:
+        git, head, _ = _lab_repo()
+        git.head_commit = git.add_commit({f"{ENGINE_DIR}/engine.py": "fixed on main\n"}, [head])
+        tree = git.tree(git.head_commit, ENGINE_DIR)
+        assert tree is not None
+
+        assert _warnings(git) == [
+            f"The checkout's {ENGINE_DIR}/ (tree {tree[:12]}) has never been on lab/main, so "
+            "the lab hasn't accepted it. To bring a change made there into the lab, make it a "
+            "candidate for `lab attempt`."
+        ]
+
+    def test_an_older_lab_main_version_in_the_checkout_is_known(self) -> None:
+        git, _, root = _lab_repo()
+        git.refs[LAB_MAIN] = git.add_commit({f"{ENGINE_DIR}/engine.py": "v2\n"}, [root])
+
+        assert _warnings(git) == []
+
+    def test_an_engine_the_lab_rejected_is_still_flagged(self) -> None:
+        git, head, root = _lab_repo()
+        git.head_commit = git.add_commit({f"{ENGINE_DIR}/engine.py": "tried\n"}, [head])
+        tree = git.tree(git.head_commit, ENGINE_DIR)
+        _record(git, root, attempt(1, engine_tree=tree, verdict="rejected", reasons=["h0"]))
+
+        assert tree is not None
+        assert _warnings(git) == [
+            f"The checkout's {ENGINE_DIR}/ (tree {tree[:12]}) has never been on lab/main: "
+            "attempt 1 tested the same code, with the verdict rejected, so it can't be "
+            "attempted again as it is."
+        ]
+
+    def test_an_engine_whose_attempt_failed_is_flagged_too(self) -> None:
+        git, head, root = _lab_repo()
+        git.head_commit = git.add_commit({f"{ENGINE_DIR}/engine.py": "cut short\n"}, [head])
+        tree = git.tree(git.head_commit, ENGINE_DIR)
+        _record(git, root, attempt(1, engine_tree=tree, verdict="failed", reasons=["interrupted"]))
+
+        (warning,) = _warnings(git)
+
+        assert "attempt 1 tested the same code, with the verdict failed" in warning
+
+    def test_a_checkout_without_the_engine_has_nothing_to_compare(self) -> None:
+        git, head, _ = _lab_repo()
+        git.head_commit = git.add_commit({f"{ENGINE_DIR}/engine.py": None}, [head])
+
+        assert _warnings(git) == []
+
+    def test_a_harness_change_between_entries(self) -> None:
+        git, head, root = _lab_repo()
+        later = git.add_commit({"shared/lib.py": "changed\n"}, [head])
+        _record(git, root, attempt(1, harness=head), attempt(2, harness=later))
+
+        assert _warnings(git) == [f"The harness changed between entry 1 and entry 2{JUDGED}"]
+
+    @pytest.mark.parametrize("path", ["engines.json", "uv.toml"])
+    def test_a_build_settings_change_is_a_harness_change(self, path: str) -> None:
+        git, head, root = _lab_repo()
+        later = git.add_commit({path: "changed\n"}, [head])
+        _record(git, root, anchor(1, harness=head), attempt(2, harness=later))
+
+        assert _warnings(git) == [f"The harness changed between entry 1 and entry 2{JUDGED}"]
+
+    def test_new_commits_that_leave_the_harness_alone(self) -> None:
+        git, head, root = _lab_repo()
+        later = git.add_commit({"frontend/app.tsx": "new ui\n"}, [head])
+        _record(
+            git, root, attempt(1, harness=head), attempt(2, harness=later), anchor(3, harness=later)
+        )
+
+        assert _warnings(git) == []
+
+    def test_book_and_config_changes(self) -> None:
+        git, head, root = _lab_repo()
+        _record(
+            git,
+            root,
+            attempt(1, harness=head),
+            attempt(2, harness=head, book_sha256="f" * 64),
+            attempt(3, harness=head, book_sha256="f" * 64, config_sha256="c1" * 32),
+        )
+
+        assert _warnings(git) == [
+            f"The book changed between entry 1 and entry 2{JUDGED}",
+            f"The config changed between entry 2 and entry 3{JUDGED}",
+        ]
+
+    def test_everything_changing_at_once(self) -> None:
+        git, head, root = _lab_repo()
+        later = git.add_commit({"shared/lib.py": "changed\n"}, [head])
+        _record(
+            git,
+            root,
+            attempt(1, harness=head),
+            attempt(2, harness=later, book_sha256="f" * 64, config_sha256="c1" * 32),
+        )
+
+        assert _warnings(git) == [
+            f"The harness, the book and the config changed between entry 1 and entry 2{JUDGED}"
+        ]
+
+    def test_two_different_missing_harness_commits_count_as_a_change(self) -> None:
+        # Neither can be compared, so the warning errs on the side of saying so.
+        git, _, root = _lab_repo()
+        _record(git, root, attempt(1, harness="0" * 40), attempt(2, harness="1" * 40))
+
+        assert _warnings(git) == [f"The harness changed between entry 1 and entry 2{JUDGED}"]
+
+    def test_a_harness_commit_missing_from_the_repository_counts_as_a_change(self) -> None:
+        git, head, root = _lab_repo()
+        _record(git, root, attempt(1, harness=head), attempt(2, harness="0" * 40))
+
+        assert _warnings(git) == [f"The harness changed between entry 1 and entry 2{JUDGED}"]
 
 
 class TestReportText:
@@ -192,7 +375,7 @@ class TestReportText:
         tip = git.add_commit({"lab/ledger.jsonl": text})
         git.refs["refs/heads/lab/main"] = tip
 
-        assert report_text(git) == render_report(Ledger.parse(text), tip)
+        assert report_text(git) == render_report(Ledger.parse(text), tip, [])
 
     def test_refuses_without_lab_main(self) -> None:
         with pytest.raises(Refused) as caught:

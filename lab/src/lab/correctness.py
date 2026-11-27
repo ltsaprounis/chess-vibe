@@ -5,7 +5,13 @@ unit tests and its deep perft, in the repository's config. Each runs without
 a shell, in ``engines/lab-engine/`` of a detached worktree at the candidate.
 The worktree is made in a scratch directory outside the repository and
 removed afterwards, whatever happens. So the checks see exactly the
-candidate's code, never the working tree's, and leave nothing behind.
+candidate's code, never the working tree's, and leave nothing behind. A
+lab/main commit holds only the engine, so uv wouldn't find the repository's
+``uv.toml`` from there. A copy at the worktree's root is found instead, the
+way the runner's engine builds find the real one from inside the repository,
+so the checks build on the same Python. Naming it in ``UV_CONFIG_FILE``
+instead would make uv ignore the user's own uv config, such as the package
+index it installs from.
 
 Each command runs in a session of its own, so the lab can end it and every
 process it started (``uv run`` starts Python, which pytest may fork) at the
@@ -31,7 +37,7 @@ from typing import Literal
 
 from lab.config import CorrectnessSettings
 from lab.git import Git, GitError, clean_environment
-from lab.layout import ENGINE_DIR
+from lab.layout import ENGINE_DIR, UV_CONFIG
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +84,7 @@ def _limit(minutes: float) -> str:
 
 
 def _environment() -> dict[str, str]:
+    """The lab's environment, without what points at another repository or venv."""
     return clean_environment(drop=_DROPPED_VARIABLES)
 
 
@@ -132,6 +139,7 @@ async def _end_group(process: asyncio.subprocess.Process, grace_s: float) -> Non
 async def _run(
     command: Sequence[str],
     workdir: Path,
+    environment: dict[str, str],
     deadline: float,
     limit: str,
     stop: asyncio.Event,
@@ -148,7 +156,7 @@ async def _run(
                 stdout=output,
                 stderr=asyncio.subprocess.STDOUT,
                 start_new_session=True,
-                env=_environment(),
+                env=environment,
             )
         except OSError as e:
             return _Failure(False, f"`{shown}` couldn't start: {e}")
@@ -207,13 +215,19 @@ async def check_correctness(
             git.add_worktree(tree, candidate)
         except GitError as e:
             return result(False, False, f"couldn't check out the candidate: {e}")
+        config = git.repo / UV_CONFIG
+        if config.is_file():
+            shutil.copyfile(config, tree / UV_CONFIG)
+        environment = _environment()
         loop = asyncio.get_running_loop()
         deadline = loop.time() + settings.timeout_minutes * 60.0
         limit = _limit(settings.timeout_minutes)
         for command in settings.commands:
             if stop.is_set():
                 return result(False, True, "stopped by a signal")
-            failure = await _run(command, tree / ENGINE_DIR, deadline, limit, stop, grace_s)
+            failure = await _run(
+                command, tree / ENGINE_DIR, environment, deadline, limit, stop, grace_s
+            )
             if failure is not None:
                 return result(False, failure.stopped, failure.message)
         count = len(settings.commands)

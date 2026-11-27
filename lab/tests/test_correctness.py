@@ -185,6 +185,49 @@ def test_the_checks_do_not_inherit_the_labs_environment(
     assert result.passed
 
 
+def test_the_checks_find_the_repositorys_uv_config(repo: tuple[Path, str], scratch: Path) -> None:
+    # The worktree sits outside the repository, where uv wouldn't find its
+    # uv.toml: a copy at the worktree's root is found instead.
+    root, _ = repo
+    config = 'python-preference = "system"\n'
+    (root / "uv.toml").write_text(config)
+    copy = "pathlib.Path('../../uv.toml')"
+    probe = f"import pathlib, sys; sys.exit({copy}.read_text() != {config!r})"
+
+    assert _check(repo, scratch, [[PYTHON, "-c", probe]]).passed
+
+
+def test_without_a_uv_config_the_worktree_gets_none(repo: tuple[Path, str], scratch: Path) -> None:
+    probe = "import pathlib, sys; sys.exit(pathlib.Path('../../uv.toml').exists())"
+
+    assert _check(repo, scratch, [[PYTHON, "-c", probe]]).passed
+
+
+def test_the_checks_dont_name_a_uv_config(
+    repo: tuple[Path, str], scratch: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Naming it in UV_CONFIG_FILE would make uv ignore the user's own config,
+    # such as the package index it installs from.
+    root, _ = repo
+    (root / "uv.toml").write_text('python-preference = "system"\n')
+    monkeypatch.delenv("UV_CONFIG_FILE", raising=False)
+    probe = "import os, sys; sys.exit('UV_CONFIG_FILE' in os.environ)"
+
+    assert _check(repo, scratch, [[PYTHON, "-c", probe]]).passed
+
+
+def test_a_uv_config_the_environment_names_is_kept(
+    repo: tuple[Path, str], scratch: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    root, _ = repo
+    (root / "uv.toml").write_text('python-preference = "system"\n')
+    mine = str(tmp_path / "mine.toml")
+    monkeypatch.setenv("UV_CONFIG_FILE", mine)
+    probe = f"import os, sys; sys.exit(os.environ.get('UV_CONFIG_FILE') != {mine!r})"
+
+    assert _check(repo, scratch, [[PYTHON, "-c", probe]]).passed
+
+
 def test_a_stop_before_the_checks_runs_nothing(
     repo: tuple[Path, str], scratch: Path, tmp_path: Path
 ) -> None:

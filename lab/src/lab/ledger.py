@@ -116,8 +116,8 @@ class AttemptEntry(_Record):
         engine_tree: The tree of ``engines/lab-engine/`` at ``candidate``.
             The same engine code gives the same tree, so it can't be tested
             twice.
-        harness: The commit the working tree's runner, shared library and
-            lab were at, clean.
+        harness: The commit the working tree's runner, shared library, lab,
+            engines.json and uv.toml were at, clean.
         book: The opening book's path.
         book_sha256: The book's SHA-256.
         concurrency: Games played at once.
@@ -213,8 +213,8 @@ class AnchorEntry(_Record):
         finished_at: When it was recorded, in UTC.
         version: The commit played: lab/main's tip.
         engine_tree: The tree of ``engines/lab-engine/`` at ``version``.
-        harness: The commit the working tree's runner, shared library and
-            lab were at, clean.
+        harness: The commit the working tree's runner, shared library, lab,
+            engines.json and uv.toml were at, clean.
         book: The opening book's path.
         book_sha256: The book's SHA-256.
         concurrency: Games played at once.

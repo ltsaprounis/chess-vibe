@@ -12,6 +12,8 @@ Check = Literal[
     "busy",
     "identity",
     "lab-main",
+    "source",
+    "layout",
     "checked-out",
     "unknown-commit",
     "base",

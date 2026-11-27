@@ -117,9 +117,9 @@ class Clock:
 class World:
     """A lab over a fake repository.
 
-    lab/main is at ``base``, and ``candidate`` is one commit on top. The
-    checkout, ``head``, is a later commit on main, as it is when the lab runs
-    from the primary checkout.
+    lab/main is at ``base``, a commit with no parent that holds only the
+    engine, as ``lab init`` starts it, and ``candidate`` is one commit on top.
+    The checkout, ``head``, is main, which holds everything else.
     """
 
     lab: Lab
@@ -146,7 +146,7 @@ def make_world(tmp_path: Path, *reports: RunReport, **config: Any) -> World:
     book.parent.mkdir(parents=True)
     book.write_text(BOOK_TEXT)
     git = FakeRepo()
-    base = git.add_commit(
+    head = git.add_commit(
         {
             "engines.json": "[]\n",
             "engines/lab-engine/engine.py": "v1\n",
@@ -154,13 +154,14 @@ def make_world(tmp_path: Path, *reports: RunReport, **config: Any) -> World:
             "sprt-runner/runner.py": "r\n",
             "shared/lib.py": "s\n",
             "books/test.epd": BOOK_TEXT,
+            "frontend/app.tsx": "ui\n",
         },
-        message="baseline",
+        message="main, with the baseline engine",
     )
-    head = git.add_commit({"frontend/app.tsx": "ui\n"}, [base], "later work on main")
     git.refs["refs/heads/main"] = head
-    git.refs["refs/heads/lab/main"] = base
     git.head_commit = head
+    base = git.commit_subtree(head, "engines/lab-engine", "lab: start lab/main")
+    git.refs["refs/heads/lab/main"] = base
     candidate = git.add_commit({"engines/lab-engine/engine.py": "v2\n"}, [base], "candidate")
     runner = FakeRunner(list(reports))
     check = FakeCheck()

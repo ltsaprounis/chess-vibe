@@ -10,13 +10,21 @@ ENGINE_DIR = "engines/lab-engine"
 # The engine every anchor run plays first: the floor any version must clear.
 RANDOM_ENGINE_ID = "random-engine"
 
-# The harness: what plays, scores and judges the games, from the working
-# tree: the runner, the shared library, and the lab itself, its config
-# included. It must be clean while the lab runs, and its commit is recorded.
-HARNESS_PATHS = ("sprt-runner", "shared", "lab")
+# uv's config, which says which Python every venv is built on.
+UV_CONFIG = "uv.toml"
 
-# The branch of accepted engine changes, which carries the ledger. It's local:
-# the lab never pushes, and never creates it.
+# The harness: what plays, scores and judges the games, from the working
+# tree: the runner, the shared library, the lab itself, its config included,
+# and the build settings every engine is built with, lab/main's versions
+# included: the engine registry and uv's config. It must be clean while the
+# lab runs, and its commit is recorded.
+HARNESS_DIRS = ("sprt-runner", "shared", "lab")
+HARNESS_FILES = ("engines.json", UV_CONFIG)
+HARNESS_PATHS = (*HARNESS_DIRS, *HARNESS_FILES)
+
+# The branch of accepted engine changes, which carries the ledger. It holds
+# the engine and the ledger and nothing else, and only `lab init` creates it.
+# It's local: the lab never pushes.
 LAB_MAIN = "refs/heads/lab/main"
 LAB_MAIN_BRANCH = "lab/main"
 

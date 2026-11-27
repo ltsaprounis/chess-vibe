@@ -82,6 +82,10 @@ class Repo(Protocol):
         """What a ref points at, or None."""
         ...
 
+    def refs_under(self, prefix: str) -> list[str]:
+        """Every ref below ``prefix``, which ends with ``/``, sorted."""
+        ...
+
     def parents(self, commit: str) -> list[str]:
         """A commit's parents."""
         ...
@@ -102,6 +106,18 @@ class Repo(Protocol):
         """A directory's tree object at a commit, or None."""
         ...
 
+    def object_at(self, commit: str, path: str) -> str | None:
+        """The tree or blob at a path in a commit, or None."""
+        ...
+
+    def files(self, commit: str) -> list[str]:
+        """Every file in a commit."""
+        ...
+
+    def trees_in_history(self, tip: str, path: str) -> set[str]:
+        """Every tree a directory has had in the commits reachable from ``tip``."""
+        ...
+
     def read_file(self, commit: str, path: str) -> str | None:
         """A file's text at a commit, or None."""
         ...
@@ -116,6 +132,10 @@ class Repo(Protocol):
 
     def commit_file(self, parent: str, path: str, content: str, message: str) -> str:
         """A new commit changing one file."""
+        ...
+
+    def commit_subtree(self, source: str, path: str, message: str) -> str:
+        """A new commit with no parent, holding only a directory as it is at ``source``."""
         ...
 
     def update_refs(self, updates: Sequence[RefUpdate], message: str) -> None:
@@ -246,6 +266,15 @@ class Git:
         """What a ref points at, or None if it doesn't exist."""
         return self._lookup("rev-parse", "--verify", "--quiet", "--end-of-options", name)
 
+    def refs_under(self, prefix: str) -> list[str]:
+        """Every ref below ``prefix``, such as ``refs/lab/rejected/``, sorted.
+
+        The prefix ends with ``/``: git matches whole path components, so
+        ``refs/lab/rej`` would match nothing.
+        """
+        output = self.run("for-each-ref", "--format=%(refname)", prefix)
+        return sorted(output.split())
+
     def parents(self, commit: str) -> list[str]:
         """A commit's parents, first parent first."""
         return self.run("rev-list", "--parents", "-n", "1", commit, "--").split()[1:]
@@ -291,6 +320,35 @@ class Git:
         if entry is None or entry[0] != "tree":
             return None
         return entry[1]
+
+    def object_at(self, commit: str, path: str) -> str | None:
+        """The object at a path in a commit: a tree for a directory, a blob for a file.
+
+        None if there's nothing at that path.
+        """
+        entry = self._entry(commit, path)
+        return None if entry is None else entry[1]
+
+    def files(self, commit: str) -> list[str]:
+        """Every file in a commit, by its path from the repository root."""
+        output = self.run("ls-tree", "-r", "-z", "--name-only", commit, "--")
+        return [path for path in output.split("\0") if path]
+
+    def trees_in_history(self, tip: str, path: str) -> set[str]:
+        """Every tree a directory has had in the commits reachable from ``tip``.
+
+        It reads only the commits that changed the directory, in two git
+        commands however long the history is. It uses ``rev-list``, which the
+        user's ``log.*`` settings don't change, as they would ``git log``'s.
+        """
+        commits = self.run("rev-list", "--full-history", tip, "--", path).split()
+        if not commits:
+            return set()
+        names = "".join(f"{commit}:{path}\n" for commit in commits)
+        # A commit that deleted the directory prints "<commit>:<path> missing".
+        output = self.run("cat-file", "--batch-check=%(objectname) %(objecttype)", stdin=names)
+        found = (line.split(" ") for line in output.splitlines())
+        return {fields[0] for fields in found if fields[1:] == ["tree"]}
 
     def read_file(self, commit: str, path: str) -> str | None:
         """A file's text at a commit, or None if there's nothing at that path.
@@ -358,6 +416,30 @@ class Git:
         # Never signed: a signing prompt would hang an unattended run. git 2.54's
         # commit-tree doesn't sign by config anyway, but says so explicitly.
         return self.run("commit-tree", "--no-gpg-sign", tree, "-p", parent, stdin=message).strip()
+
+    def commit_subtree(self, source: str, path: str, message: str) -> str:
+        """Make a commit with no parent that holds only a directory, as it is at ``source``.
+
+        Like :meth:`commit_file`, it's built through an index file of its own,
+        touches no checkout, and isn't signed. The directory keeps its tree
+        object, so its tree hash is the same as at ``source``.
+
+        Args:
+            source: The commit to take the directory from.
+            path: The directory's path from the repository root.
+            message: The commit message.
+
+        Returns:
+            The new commit. No ref points at it yet.
+
+        Raises:
+            GitError: If ``path`` isn't a directory at ``source``.
+        """
+        with tempfile.TemporaryDirectory(prefix="lab-index-") as scratch:
+            env = {"GIT_INDEX_FILE": str(Path(scratch) / "index")}
+            self.run("read-tree", f"--prefix={path}/", f"{source}:{path}", env=env)
+            tree = self.run("write-tree", env=env).strip()
+        return self.run("commit-tree", "--no-gpg-sign", tree, stdin=message).strip()
 
     def update_refs(self, updates: Sequence[RefUpdate], message: str) -> None:
         """Write refs in one transaction: every update happens, or none does.

@@ -37,6 +37,7 @@ from lab.preflight import (
     harness_change,
     harness_state,
     read_ledger,
+    require_engine_only,
     require_identity,
     require_lab_main,
     require_not_checked_out,
@@ -100,6 +101,7 @@ def _prepare(lab: Lab) -> _Prepared:
     require_identity(git)
     tip = require_lab_main(git)
     require_not_checked_out(git)
+    require_engine_only(git, tip)
     ledger = read_ledger(git, tip)
     require_runner(lab.repo)
     tree = git.tree(tip, ENGINE_DIR)

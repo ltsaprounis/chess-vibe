@@ -7,16 +7,17 @@ fails:
 
 1. **Scope:** the candidate changes only ``engines/lab-engine/``.
 2. **No retries:** its engine tree isn't in the ledger already.
-3. **Harness:** ``sprt-runner/``, ``shared/`` and ``lab/`` are clean; their
-   commit and the book's hash are recorded.
+3. **Harness:** ``sprt-runner/``, ``shared/``, ``lab/``, ``engines.json`` and
+   ``uv.toml`` are clean; their commit and the book's hash are recorded.
 4. **Correctness:** the candidate's own checks pass, at the candidate.
 5. **Fast SPRT** at the fast time control.
 6. **Confirmation SPRT** at the longer one, only after a pass at step 5.
 
-Before step 1 come the preconditions every command shares (lab/main exists
-and isn't checked out, the base is its tip, the candidate is one commit on
-the base). A failure up to step 4 refuses the attempt: nothing about the
-candidate's strength was measured, so nothing is recorded.
+Before step 1 come the preconditions every command shares (lab/main exists,
+isn't checked out, and holds only the engine and its ledger; the base is its
+tip; the candidate is one commit on the base). A failure up to step 4
+refuses the attempt: nothing about the candidate's strength was measured, so
+nothing is recorded.
 
 Once the candidate reaches the SPRT, the attempt is recorded whatever happens
 next, so the same engine code can't be tested again in the hope of a pass.
@@ -44,6 +45,7 @@ from lab.preflight import (
     harness_state,
     list_paths,
     read_ledger,
+    require_engine_only,
     require_identity,
     require_lab_main,
     require_not_checked_out,
@@ -97,6 +99,7 @@ def _prepare(lab: Lab, request: AttemptRequest) -> _Prepared:
     require_identity(git)
     tip = require_lab_main(git)
     require_not_checked_out(git)
+    require_engine_only(git, tip)
     base = resolve_commit(git, request.base, "--base")
     candidate = resolve_commit(git, request.candidate, "--candidate")
     if base != tip:

@@ -164,6 +164,84 @@ class TestTreesAndPaths:
         with pytest.raises(GitError, match="isn't a file"):
             Git(repo).read_file("HEAD", "shared")
 
+    def test_refs_under_lists_the_refs_below_a_prefix(self, repo: Path) -> None:
+        lab = Git(repo)
+        assert lab.refs_under("refs/lab/rejected/") == []
+        for name in (
+            "refs/lab/rejected/3",
+            "refs/lab/rejected/1",
+            "refs/lab/rejected-old/2",
+            "refs/lab/other/1",
+        ):
+            git(repo, "update-ref", name, "HEAD")
+        git(repo, "branch", "lab/main")
+
+        assert lab.refs_under("refs/lab/rejected/") == [
+            "refs/lab/rejected/1",
+            "refs/lab/rejected/3",
+        ]
+
+    def test_object_at_names_a_directory_or_a_file(self, repo: Path) -> None:
+        lab = Git(repo)
+
+        assert lab.object_at("HEAD", "shared") == git(repo, "rev-parse", "HEAD:shared").strip()
+        assert (
+            lab.object_at("HEAD", "shared/lib.py")
+            == git(repo, "rev-parse", "HEAD:shared/lib.py").strip()
+        )
+        assert lab.object_at("HEAD", "engines/nothing") is None
+
+    def test_files_lists_every_file_in_a_commit(self, repo: Path) -> None:
+        commit = commit_files(repo, {"docs/a b.md": "spaced\n", "shared/lib.py": None})
+
+        assert Git(repo).files(commit) == ["docs/a b.md", "engines/lab-engine/engine.py"]
+
+    def test_trees_in_history_has_every_version_of_a_directory(self, repo: Path) -> None:
+        first = git(repo, "rev-parse", "HEAD").strip()
+        second = commit_files(repo, {"engines/lab-engine/engine.py": "v2\n"})
+        commit_files(repo, {"shared/lib.py": "y\n"})
+        gone = commit_files(repo, {"engines/lab-engine/engine.py": None})
+
+        lab = Git(repo)
+
+        first_tree = lab.tree(first, "engines/lab-engine")
+        second_tree = lab.tree(second, "engines/lab-engine")
+        assert lab.trees_in_history(gone, "engines/lab-engine") == {first_tree, second_tree}
+        assert lab.trees_in_history(first, "engines/lab-engine") == {first_tree}
+        assert lab.trees_in_history(first, "engines/nothing") == set()
+
+    def test_trees_in_history_ignores_the_users_log_settings(self, repo: Path) -> None:
+        # log.showRoot=false hid a root commit's change from git log, and with
+        # it lab/main's first version.
+        git(repo, "config", "log.follow", "true")
+        git(repo, "config", "log.showRoot", "false")
+        head = git(repo, "rev-parse", "HEAD").strip()
+        lab = Git(repo)
+        root = lab.commit_subtree(head, "engines/lab-engine", "start\n")
+
+        assert lab.trees_in_history(root, "engines/lab-engine") == {
+            lab.tree(head, "engines/lab-engine")
+        }
+
+    def test_trees_in_history_follows_a_merged_branch(self, repo: Path) -> None:
+        # The side branch changes the engine and changes it back, so the merge
+        # matches main there, and git log would skip the side branch by default.
+        first = git(repo, "rev-parse", "HEAD").strip()
+        git(repo, "checkout", "-q", "-b", "side")
+        detour = commit_files(repo, {"engines/lab-engine/engine.py": "v2\n"})
+        commit_files(repo, {"engines/lab-engine/engine.py": "v1\n"})
+        git(repo, "checkout", "-q", "main")
+        commit_files(repo, {"shared/lib.py": "y\n"})
+        git(repo, "merge", "-q", "--no-edit", "side")
+        merge = git(repo, "rev-parse", "HEAD").strip()
+
+        lab = Git(repo)
+
+        assert lab.trees_in_history(merge, "engines/lab-engine") == {
+            lab.tree(first, "engines/lab-engine"),
+            lab.tree(detour, "engines/lab-engine"),
+        }
+
 
 class TestDirty:
     def test_a_clean_tree(self, repo: Path) -> None:
@@ -254,6 +332,38 @@ class TestWriting:
         commit = Git(repo).commit_file("HEAD", "lab/ledger.jsonl", "x\n", "record")
 
         assert git(repo, "cat-file", "-p", commit).count("gpgsig") == 0
+
+    def test_commit_subtree_starts_a_history_with_only_that_directory(self, repo: Path) -> None:
+        head = git(repo, "rev-parse", "HEAD").strip()
+        status = git(repo, "status", "--porcelain")
+        refs = git(repo, "for-each-ref")
+
+        commit = Git(repo).commit_subtree(head, "engines/lab-engine", "start\n")
+
+        assert git(repo, "rev-list", "--parents", "-n", "1", commit).split() == [commit]
+        assert git(repo, "ls-tree", "-r", "--name-only", commit).splitlines() == [
+            "engines/lab-engine/engine.py"
+        ]
+        assert (
+            git(repo, "rev-parse", f"{commit}:engines/lab-engine").strip()
+            == git(repo, "rev-parse", f"{head}:engines/lab-engine").strip()
+        )
+        assert git(repo, "log", "-1", "--format=%B", commit).strip() == "start"
+        assert git(repo, "rev-parse", "HEAD").strip() == head
+        assert git(repo, "status", "--porcelain") == status
+        assert git(repo, "for-each-ref") == refs
+
+    def test_commit_subtree_never_signs(self, repo: Path) -> None:
+        git(repo, "config", "commit.gpgsign", "true")
+        git(repo, "config", "gpg.program", "false")
+
+        commit = Git(repo).commit_subtree("HEAD", "engines/lab-engine", "start\n")
+
+        assert git(repo, "cat-file", "-p", commit).count("gpgsig") == 0
+
+    def test_commit_subtree_of_a_missing_directory_fails(self, repo: Path) -> None:
+        with pytest.raises(GitError, match="read-tree"):
+            Git(repo).commit_subtree("HEAD", "engines/nothing", "start\n")
 
     def test_commit_file_replaces_an_existing_file(self, repo: Path) -> None:
         lab = Git(repo)
