@@ -168,10 +168,12 @@ def require_no_runner_worktrees(repo: Path, commits: Iterable[str]) -> None:
     """The runner mustn't find a worktree already at ``.worktrees/<commit>`` for a commit it gets.
 
     It would play whatever that worktree holds, a commit checked out there or
-    uncommitted work included, as that commit, and then remove it. A run whose
-    runner was killed leaves its own behind, and a runner still running, as
-    one whose lab was killed alone is until its next line of output, holds
-    them: the lab can't tell which, so it refuses rather than removing them.
+    uncommitted work included, as that commit, and then remove it. A runner
+    killed before it cleaned up leaves its own behind, and a runner still
+    running holds them. A runner the lab started holds the lab's lock until
+    it exits, so a command doesn't get this far while one runs, but a runner
+    started some other way, such as from the web UI, doesn't: the lab can't
+    tell which it is, so it refuses rather than removing them.
     """
     found = [
         f"{RUNNER_WORKTREES}/{commit}"

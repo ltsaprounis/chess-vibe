@@ -15,9 +15,11 @@ from lab.anchor import run_anchor
 from lab.attempt import AttemptRequest, run_attempt
 from lab.cli import Session, app, open_repo, with_signals
 from lab.git import Git
-from lab.lock import exclusive
+from lab.lock import LOCK_NAME, HeldLock, exclusive
 from lab.outcome import Outcome
 from lab.refusal import Refused
+from lab.runs import RunRequest
+from lab.services import Lab
 from typer.testing import CliRunner
 
 from tests.doubles import World, broken, finished, make_world
@@ -41,7 +43,7 @@ def lock_dir(tmp_path: Path) -> Path:
 def _use(monkeypatch: pytest.MonkeyPatch, world: World, lock_dir: Path) -> None:
     def open_session(repo: Path, config: Path | None) -> Session:
         assert repo == Path("repo-path")
-        return Session(world.lab, lock_dir)
+        return Session(lambda held: world.lab, lock_dir)
 
     monkeypatch.setattr(cli, "open_session", open_session)
 
@@ -205,13 +207,59 @@ class TestAttempt:
 
         def open_session(repo: Path, config: Path | None) -> Session:
             seen.append(config)
-            return Session(world.lab, lock_dir)
+            return Session(lambda held: world.lab, lock_dir)
 
         monkeypatch.setattr(cli, "open_session", open_session)
 
         RUNNER.invoke(app, [*_attempt_args(world), "--config", "other.toml"])
 
         assert seen == [Path("other.toml")]
+
+    def test_the_lab_is_set_up_with_the_lock_held(
+        self, tmp_path: Path, lock_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        world = make_world(tmp_path, finished(), finished())
+        handed: list[HeldLock] = []
+
+        def lab_for(held: HeldLock) -> Lab:
+            assert os.path.samestat(os.fstat(held.fd), (lock_dir / LOCK_NAME).stat())
+            with pytest.raises(Refused) as caught, exclusive(lock_dir):
+                pass
+            assert caught.value.check == "busy"
+            handed.append(held)
+            return world.lab
+
+        def open_session(repo: Path, config: Path | None) -> Session:
+            return Session(lab_for, lock_dir)
+
+        monkeypatch.setattr(cli, "open_session", open_session)
+
+        result = RUNNER.invoke(app, _attempt_args(world))
+
+        assert result.exit_code == 0, result.output
+        assert len(handed) == 1
+        assert len(world.runner.requests) == 2
+
+    def test_the_lock_is_held_while_the_command_runs(
+        self, tmp_path: Path, lock_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        world = make_world(tmp_path, finished(), finished())
+        seen: list[str] = []
+
+        def try_the_lock(request: RunRequest, stop: asyncio.Event) -> None:
+            try:
+                with exclusive(lock_dir):
+                    seen.append("taken")
+            except Refused as e:
+                seen.append(e.check)
+
+        world.runner.on_run = try_the_lock
+        _use(monkeypatch, world, lock_dir)
+
+        result = RUNNER.invoke(app, _attempt_args(world))
+
+        assert result.exit_code == 0, result.output
+        assert seen == ["busy", "busy"]
 
     def test_a_crash_is_a_plain_traceback_and_exit_1(
         self, tmp_path: Path, lock_dir: Path, monkeypatch: pytest.MonkeyPatch
