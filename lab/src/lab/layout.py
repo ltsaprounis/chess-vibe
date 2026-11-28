@@ -30,3 +30,13 @@ LAB_MAIN_BRANCH = "lab/main"
 
 # Where a candidate that wasn't accepted is kept, by its attempt's id.
 REJECTED_PREFIX = "refs/lab/rejected/"
+
+# Where an attempt or anchor run keeps, from its first run until it records
+# how it ended, the commit that records it as failed instead: if the lab is
+# killed or crashes first, the next command records it from there.
+PENDING_REF = "refs/lab/pending"
+
+# Where the runner checks out each ENGINE:COMMIT it builds, as
+# ``.worktrees/<commit>`` under the repository root. It reuses one that's
+# already there, whatever it holds, and removes it at the end of the run.
+RUNNER_WORKTREES = ".worktrees"

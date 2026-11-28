@@ -32,8 +32,10 @@ from typing import Any
 import chess
 import pytest
 from lab.cli import app
+from lab.ledger import Ledger
 from typer.testing import CliRunner
 
+from tests.entries import attempt as attempt_entry
 from tests.helpers import toml_dumps
 from tests.repos import commit_files, commit_on, git, init_repo
 
@@ -98,6 +100,34 @@ class LabRepo:
 
     def move_lab_main(self, commit: str) -> None:
         git(self.root, "update-ref", "refs/heads/lab/main", commit)
+
+    def accept(self, mode: str) -> str:
+        """Bring an engine mode onto lab/main as an accepted attempt, recorded as the lab would.
+
+        The lab builds only on its own commits, so a test that needs lab/main
+        at another engine records it the way ``lab attempt`` does, without
+        playing the SPRTs: the candidate, then a commit adding its ledger
+        line. Returns lab/main's new tip.
+        """
+        tip = self.lab_main()
+        candidate = self.commit_mode(mode, tip)
+        has_ledger = git(self.root, "ls-tree", tip, "--", "lab/ledger.jsonl").strip()
+        ledger = Ledger.parse(
+            git(self.root, "show", f"{tip}:lab/ledger.jsonl") if has_ledger else ""
+        )
+        entry = attempt_entry(
+            base=tip,
+            candidate=candidate,
+            engine_tree=git(self.root, "rev-parse", f"{candidate}:engines/lab-engine").strip(),
+            harness=self.main,
+            book_sha256=hashlib.sha256((self.root / "books" / "test.epd").read_bytes()).hexdigest(),
+            config_sha256=hashlib.sha256(self.config.read_bytes()).hexdigest(),
+        ).model_copy(update={"id": ledger.next_id()})
+        recorded = commit_on(
+            self.root, candidate, {"lab/ledger.jsonl": ledger.append(entry)}, "record it"
+        )
+        self.move_lab_main(recorded)
+        return recorded
 
     def ledger(self) -> list[dict[str, Any]]:
         text = git(self.root, "show", "refs/heads/lab/main:lab/ledger.jsonl")
@@ -203,8 +233,7 @@ class TestAttempt:
         _assert_clean(lab_repo)
 
     def test_rejects_a_weaker_candidate_and_refuses_a_retry(self, lab_repo: LabRepo) -> None:
-        strong = lab_repo.commit_mode("fast", lab_repo.base)
-        lab_repo.move_lab_main(strong)
+        strong = lab_repo.accept("fast")
         weak = lab_repo.commit_mode("slow", strong)
 
         code, printed = _attempt(lab_repo, strong, weak)
@@ -212,7 +241,7 @@ class TestAttempt:
         assert code == 4, printed
         assert printed["outcome"] == "rejected"
         assert printed["entry"]["reasons"] == ["h0"]
-        assert git(lab_repo.root, "rev-parse", "refs/lab/rejected/1").strip() == weak
+        assert git(lab_repo.root, "rev-parse", "refs/lab/rejected/2").strip() == weak
         tip = lab_repo.lab_main()
         assert git(lab_repo.root, "rev-parse", f"{tip}^").strip() == strong
         _assert_clean(lab_repo)
@@ -225,12 +254,16 @@ class TestAttempt:
 
     def test_refuses_a_rename_into_the_engine(self, lab_repo: LabRepo) -> None:
         # The only file outside the engine on lab/main is the ledger.
-        tip = commit_on(lab_repo.root, lab_repo.base, {"lab/ledger.jsonl": ""}, "empty ledger")
-        lab_repo.move_lab_main(tip)
+        tip = lab_repo.accept("fast")
         candidate = commit_on(
             lab_repo.root,
             tip,
-            {"lab/ledger.jsonl": None, "engines/lab-engine/ledger.jsonl": ""},
+            {
+                "lab/ledger.jsonl": None,
+                "engines/lab-engine/ledger.jsonl": git(
+                    lab_repo.root, "show", f"{tip}:lab/ledger.jsonl"
+                ),
+            },
             "move the ledger into the engine",
         )
 
@@ -262,8 +295,7 @@ class TestAttempt:
 
 class TestAnchorAndReport:
     def test_freezes_a_milestone_then_reports_it(self, lab_repo: LabRepo) -> None:
-        strong = lab_repo.commit_mode("fast", lab_repo.base)
-        lab_repo.move_lab_main(strong)
+        lab_repo.accept("fast")
 
         code, printed = _cli(
             "anchor", "--repo", str(lab_repo.root), "--config", str(lab_repo.config)
@@ -271,7 +303,7 @@ class TestAnchorAndReport:
 
         assert code == 0, printed
         assert printed["outcome"] == "milestone"
-        (entry,) = lab_repo.ledger()
+        _, entry = lab_repo.ledger()
         assert entry["milestone"] == 1
         (match,) = entry["matches"]
         assert match["opponent"] == "random-engine"
@@ -283,7 +315,7 @@ class TestAnchorAndReport:
 
         assert result.exit_code == 0
         assert "Milestones:\n  1  " in result.stdout
-        assert "Latest anchor run, 1: lab/main at " in result.stdout
+        assert "Latest anchor run, 2: lab/main at " in result.stdout
         assert result.stdout.endswith("\n\nWarnings: none\n")
 
 
@@ -316,6 +348,18 @@ class TestInit:
 
         assert (code, printed["check"]) == (3, "lab-main")
         assert git(root, "rev-parse", "refs/heads/lab/main").strip() == tip
+
+    def test_takes_the_repository_named_in_another_letter_case(self, tmp_path: Path) -> None:
+        root = init_repo(tmp_path / "CaseRepo")
+        commit_files(root, {"engines/lab-engine/engine.py": "v1\n"}, "main")
+        other_case = tmp_path / "caserepo"
+        if not other_case.exists():
+            pytest.skip("this filesystem tells letter cases apart")
+
+        code, printed = _cli("init", "--repo", str(other_case))
+
+        assert (code, printed["outcome"]) == (0, "created"), printed
+        assert git(root, "rev-parse", "--verify", "--quiet", "refs/heads/lab/main").strip()
 
     def test_refuses_while_lab_main_is_checked_out_unborn(self, tmp_path: Path) -> None:
         root = init_repo(tmp_path / "repo")
@@ -476,8 +520,7 @@ class TestProcess:
         slow_games["fast"] = dict(CONFIG["fast"], tc="wtime=60000,btime=60000,winc=0,binc=0")
         config = tmp_path / "slow-games.toml"
         config.write_text(toml_dumps(slow_games))
-        thinking = lab_repo.commit_mode("think:200", lab_repo.base)
-        lab_repo.move_lab_main(thinking)
+        thinking = lab_repo.accept("think:200")
         candidate = lab_repo.commit_mode("think:150", thinking)
         argv = [
             *(sys.executable, "-m", "lab", "attempt", "--repo", str(lab_repo.root)),
@@ -513,9 +556,9 @@ class TestProcess:
             printed = json.loads(stdout)
             assert printed["outcome"] == "failed"
             assert printed["entry"]["reasons"] == ["interrupted"]
-            (entry,) = lab_repo.ledger()
+            _, entry = lab_repo.ledger()
             assert (entry["verdict"], entry["candidate"]) == ("failed", candidate)
-            assert git(lab_repo.root, "rev-parse", "refs/lab/rejected/1").strip() == candidate
+            assert git(lab_repo.root, "rev-parse", "refs/lab/rejected/2").strip() == candidate
             deadline = time.monotonic() + 30
             while [pid for pid in _session_members(process.pid) if pid != process.pid]:
                 assert time.monotonic() < deadline, "processes outlived the attempt"
@@ -524,6 +567,76 @@ class TestProcess:
         finally:
             # The lab hasn't been reaped yet, running or not, so its pid can't
             # have been reused: only its own session is killed. Then reap it.
+            _kill_session(process.pid)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                process.wait(timeout=10)
+
+    def test_a_kill_during_the_sprt_is_recorded_by_the_next_command(
+        self, lab_repo: LabRepo, tmp_path: Path
+    ) -> None:
+        # SIGKILL can't be handled: the lab dies at once, recording nothing and
+        # leaving its runner to play on, and its lock goes with it.
+        slow_games = dict(CONFIG)
+        slow_games["fast"] = dict(CONFIG["fast"], tc="wtime=60000,btime=60000,winc=0,binc=0")
+        config = tmp_path / "slow-games.toml"
+        config.write_text(toml_dumps(slow_games))
+        thinking = lab_repo.accept("think:200")
+        candidate = lab_repo.commit_mode("think:150", thinking)
+        argv = [
+            *(sys.executable, "-m", "lab", "attempt", "--repo", str(lab_repo.root)),
+            *("--config", str(config), "--base", thinking, "--candidate", candidate),
+            *("--hypothesis", "Think less"),
+        ]
+        process = subprocess.Popen(
+            argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            assert process.stderr is not None
+            started = ""
+            deadline = time.monotonic() + 60
+            while "fast SPRT: started" not in started:
+                assert time.monotonic() < deadline, f"the SPRT didn't start:\n{started}"
+                ready, _, _ = select.select([process.stderr], [], [], 1.0)
+                if ready:
+                    started += process.stderr.readline()
+            pending = git(lab_repo.root, "rev-parse", "refs/lab/pending").strip()
+
+            process.kill()
+            # Not reaped, so its pid can't be reused while its session is ended.
+            exited = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
+            assert exited is not None
+            assert exited.si_code == os.CLD_KILLED
+            _kill_session(process.pid)
+            deadline = time.monotonic() + 30
+            while [pid for pid in _session_members(process.pid) if pid != process.pid]:
+                assert time.monotonic() < deadline, "the runner outlived its session's SIGKILL"
+                time.sleep(0.2)
+            assert lab_repo.lab_main() == thinking
+
+            code, printed = _attempt(lab_repo, thinking, candidate, str(config))
+
+            assert (code, printed["check"]) == (3, "base"), printed
+            assert lab_repo.lab_main() == pending
+            _, entry = lab_repo.ledger()
+            assert (entry["verdict"], entry["reasons"], entry["stages"]) == (
+                "failed",
+                ["unrecorded"],
+                [],
+            )
+            assert (entry["base"], entry["candidate"]) == (thinking, candidate)
+            assert git(lab_repo.root, "rev-parse", "refs/lab/rejected/2").strip() == candidate
+            refs = git(lab_repo.root, "for-each-ref", "--format=%(refname)").split()
+            assert "refs/lab/pending" not in refs
+
+            again = lab_repo.commit_mode("think:150", pending)
+            code, printed = _attempt(lab_repo, pending, again, str(config))
+
+            assert (code, printed["check"]) == (3, "retry"), printed
+        finally:
             _kill_session(process.pid)
             with contextlib.suppress(subprocess.TimeoutExpired):
                 process.wait(timeout=10)

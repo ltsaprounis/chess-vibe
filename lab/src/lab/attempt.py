@@ -5,7 +5,9 @@ that touches only ``engines/lab-engine/``. This module decides its fate, so
 the agent never judges its own results. Each step stops the attempt if it
 fails:
 
-1. **Scope:** the candidate changes only ``engines/lab-engine/``.
+1. **Scope:** the candidate changes only ``engines/lab-engine/``, and keeps
+   the uv settings it's built with: none of its own, and its base's
+   ``requires-python``.
 2. **No retries:** its engine tree isn't in the ledger already.
 3. **Harness:** ``sprt-runner/``, ``shared/``, ``lab/``, ``engines.json`` and
    ``uv.toml`` are clean; their commit and the book's hash are recorded.
@@ -14,48 +16,64 @@ fails:
 6. **Confirmation SPRT** at the longer one, only after a pass at step 5.
 
 Before step 1 come the preconditions every command shares (lab/main exists,
-isn't checked out, and holds only the engine and its ledger; the base is its
-tip; the candidate is one commit on the base). A failure up to step 4
-refuses the attempt: nothing about the candidate's strength was measured, so
-nothing is recorded.
+isn't checked out, holds only the engine and its ledger, and its tip is a
+commit the lab made; the base is its tip; the candidate is one commit on the
+base; and the runner has no worktree of its own to reuse for either). A
+failure up to step 4 refuses the attempt: nothing about the candidate's
+strength was measured, so nothing is recorded.
 
 Once the candidate reaches the SPRT, the attempt is recorded whatever happens
 next, so the same engine code can't be tested again in the hope of a pass.
 Accepted, it advances lab/main with the ledger line on top. Rejected, or
 failed when the harness fails or a signal stops it, the ledger line goes on
 top of the base, and the candidate is kept under ``refs/lab/rejected/<id>``.
-The branch and that ref move in one transaction.
+Right before the fast SPRT, the attempt writes that ref and
+``refs/lab/pending``, its record as failed in case the lab dies before it
+records anything (see :mod:`lab.pending`); the record moves lab/main and
+clears them in one transaction.
 """
 
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Literal
 
 from lab.config import StageSettings
 from lab.git import GitError, RefUpdate
-from lab.layout import ENGINE_DIR, ENGINE_ID, LAB_MAIN, LAB_MAIN_BRANCH, REJECTED_PREFIX
-from lab.ledger import LEDGER_PATH, AttemptEntry, Ledger, StageRecord
+from lab.layout import (
+    ENGINE_DIR,
+    ENGINE_ID,
+    LAB_MAIN,
+    LAB_MAIN_BRANCH,
+    PENDING_REF,
+    REJECTED_PREFIX,
+)
+from lab.ledger import LEDGER_PATH, AttemptEntry, Ledger, LedgerError, StageRecord
 from lab.outcome import Outcome
+from lab.pending import recorded_first, recover_pending, write_pending
 from lab.preflight import (
+    ENGINE_PYPROJECT,
     Harness,
+    engine_uv_settings,
     harness_change,
     harness_state,
     list_paths,
     read_ledger,
+    require_creatable,
     require_engine_only,
-    require_identity,
-    require_lab_main,
-    require_not_checked_out,
+    require_lab_tip,
+    require_no_runner_worktrees,
     require_runner,
+    requires_python,
     resolve_commit,
 )
-from lab.refusal import Refused
+from lab.refusal import Check, Refused
 from lab.runs import RunReport, RunRequest
 from lab.services import Lab, stop_requested
-from lab.verdict import HARNESS_CHANGED, INTERRUPTED, Judgement, judge_sprt
+from lab.verdict import HARNESS_CHANGED, INTERRUPTED, UNRECORDED, Judgement, judge_sprt
 
 Verdict = Literal["accepted", "rejected", "failed"]
 
@@ -93,13 +111,12 @@ class _Prepared:
         return f"{REJECTED_PREFIX}{self.id}"
 
 
-def _prepare(lab: Lab, request: AttemptRequest) -> _Prepared:
-    """The preconditions and steps 1 to 3, which raise Refused."""
+def _prepare(lab: Lab, request: AttemptRequest, tip: str) -> _Prepared:
+    """The rest of the preconditions, and steps 1 to 3, which raise Refused."""
     git = lab.git
-    require_identity(git)
-    tip = require_lab_main(git)
-    require_not_checked_out(git)
     require_engine_only(git, tip)
+    ledger = read_ledger(git, tip)
+    require_lab_tip(git, tip, ledger)
     base = resolve_commit(git, request.base, "--base")
     candidate = resolve_commit(git, request.candidate, "--candidate")
     if base != tip:
@@ -114,7 +131,6 @@ def _prepare(lab: Lab, request: AttemptRequest) -> _Prepared:
             "the candidate must be one commit whose only parent is --base: squash the change "
             "into one commit on the tip",
         )
-    ledger = read_ledger(git, tip)
     attempt_id = ledger.next_id()
     rejected_ref = f"{REJECTED_PREFIX}{attempt_id}"
     if git.ref(rejected_ref) is not None:
@@ -123,7 +139,14 @@ def _prepare(lab: Lab, request: AttemptRequest) -> _Prepared:
             f"{rejected_ref} already exists, though the ledger's next attempt is {attempt_id}: "
             "something other than the lab wrote it, so move it aside first",
         )
+    require_creatable(
+        git,
+        candidate,
+        [(PENDING_REF, "pending"), (rejected_ref, "rejected-ref")],
+        "before the first SPRT",
+    )
     require_runner(lab.repo)
+    require_no_runner_worktrees(lab.repo, [base, candidate])
 
     # Step 1: scope.
     changed = git.changed_paths(base, candidate)
@@ -139,6 +162,24 @@ def _prepare(lab: Lab, request: AttemptRequest) -> _Prepared:
     tree = git.tree(candidate, ENGINE_DIR)
     if tree is None:
         raise Refused("scope", f"the candidate has no {ENGINE_DIR}/")
+    settings = engine_uv_settings(git, candidate)
+    if settings:
+        raise Refused(
+            "scope",
+            f"the candidate gives {ENGINE_DIR}/ uv settings of its own, which would replace "
+            f"the checkout's uv.toml when the runner builds it, and could build it on another "
+            f"Python than its base: {list_paths(settings)}. The harness's uv.toml decides how "
+            "every version is built",
+        )
+    before, after = requires_python(git, base), requires_python(git, candidate)
+    if before != after:
+        raise Refused(
+            "scope",
+            f"the candidate changes requires-python in {ENGINE_PYPROJECT} from "
+            f"{before or 'nothing'} to {after or 'nothing'}, which uv picks the Python the "
+            "engine is built on by, so its base would run on another: the harness's uv.toml "
+            "decides that",
+        )
 
     # Step 2: no retries.
     earlier = ledger.attempt_for_tree(tree)
@@ -228,36 +269,61 @@ class _Played:
     message: str
 
 
-async def _play(lab: Lab, prepared: _Prepared, stop: asyncio.Event) -> _Played | None:
-    """Steps 5 and 6. None if nothing was played: the attempt then isn't recorded."""
+@dataclass(frozen=True)
+class _Unplayed:
+    """Why an attempt stopped before its first SPRT, so isn't recorded."""
+
+    kind: Literal["failed", "refused"]
+    message: str
+    check: Check | None = None
+
+
+async def _play(
+    lab: Lab, prepared: _Prepared, stop: asyncio.Event, keep_pending: Callable[[], str]
+) -> tuple[_Played, str] | _Unplayed:
+    """Steps 5 and 6, and the commit refs/lab/pending holds, written by ``keep_pending``.
+
+    ``keep_pending`` runs right before the first SPRT. Until then, nothing has
+    been played, and nothing is recorded if the attempt stops.
+    """
     stages: list[StageRecord] = []
+    pending: str | None = None
     to_play: list[tuple[Literal["fast", "confirm"], StageSettings]] = [
         ("fast", lab.config.fast),
         ("confirm", lab.config.confirm),
     ]
     for name, settings in to_play:
         change = harness_change(lab.git, lab.repo, lab.config.book, prepared.harness)
-        if change is not None:
-            if not stages:
-                return None
-            return _Played(stages, "failed", [HARNESS_CHANGED], f"before the {name} SPRT, {change}")
-        if await stop_requested(stop):
-            if not stages:
-                return None
-            return _Played(
-                stages, "failed", [INTERRUPTED], f"stopped by a signal before the {name} SPRT"
-            )
+        stopped = (
+            None if change is None else ([HARNESS_CHANGED], f"before the {name} SPRT, {change}")
+        )
+        if stopped is None and await stop_requested(stop):
+            stopped = ([INTERRUPTED], f"stopped by a signal before the {name} SPRT")
+        if stopped is not None:
+            if pending is None:
+                return _Unplayed("failed", f"{stopped[1]}; nothing was recorded")
+            return _Played(stages, "failed", *stopped), pending
+        if pending is None:
+            try:
+                pending = keep_pending()
+            except (GitError, LedgerError, ValueError) as e:
+                return _Unplayed(
+                    "refused",
+                    f"the lab couldn't write {PENDING_REF}, which records the attempt as failed "
+                    f"in case the lab stops before it records it, so it played nothing: {e}",
+                    "pending",
+                )
         report = await lab.runner.run(_request(lab, prepared, name, settings), stop)
         judgement = judge_sprt(report, settings.max_time_losses)
         stages.append(_stage_record(name, settings, report, judgement))
         if judgement.outcome != "pass":
             verdict: Verdict = "rejected" if judgement.outcome == "reject" else "failed"
             message = f"at the {name} SPRT, {judgement.message}"
-            return _Played(stages, verdict, list(judgement.reasons), message)
+            return _Played(stages, verdict, list(judgement.reasons), message), pending
     fast, confirm = stages
-    return _Played(
-        stages, "accepted", [], f"fast SPRT {fast.message}; confirmation SPRT {confirm.message}"
-    )
+    message = f"fast SPRT {fast.message}; confirmation SPRT {confirm.message}"
+    assert pending is not None, "both SPRTs ran, so the first wrote refs/lab/pending"
+    return _Played(stages, "accepted", [], message), pending
 
 
 def _request(lab: Lab, prepared: _Prepared, name: str, settings: StageSettings) -> RunRequest:
@@ -304,24 +370,30 @@ def _entry(
     )
 
 
-def _record(lab: Lab, prepared: _Prepared, entry: AttemptEntry) -> Outcome:
-    """Commit the ledger line, and move lab/main (and keep a rejected candidate) in one go."""
+def _record(lab: Lab, prepared: _Prepared, entry: AttemptEntry, pending: str) -> Outcome:
+    """Commit the ledger line, and move lab/main and clear refs/lab/pending in one go.
+
+    The candidate's ``refs/lab/rejected/<id>``, written with refs/lab/pending,
+    goes if it was accepted.
+    """
     accepted = entry.verdict == "accepted"
-    text = prepared.ledger.append(entry)
     parent = prepared.candidate if accepted else prepared.base
     summary = f"lab: record attempt {entry.id}, {entry.verdict}"
     try:
+        text = prepared.ledger.append(entry)
         commit = lab.git.commit_file(
             parent, LEDGER_PATH, text, f"{summary}\n\nHypothesis: {entry.hypothesis}\n"
         )
-        updates = [RefUpdate(LAB_MAIN, commit, prepared.tip)]
-        if not accepted:
-            updates.append(RefUpdate(prepared.rejected_ref, prepared.candidate, None))
+        updates = [RefUpdate(LAB_MAIN, commit, prepared.tip), RefUpdate(PENDING_REF, None, pending)]
+        if accepted:
+            updates.append(RefUpdate(prepared.rejected_ref, None, prepared.candidate))
         lab.git.update_refs(updates, summary)
-    except GitError as e:
+    except (GitError, LedgerError, ValueError) as e:
         return Outcome(
             "failed",
-            f"attempt {entry.id} was {entry.verdict}, but the lab couldn't record it: {e}",
+            f"attempt {entry.id} was {entry.verdict}, but the lab couldn't record it: {e}. "
+            f"{PENDING_REF} still records it as failed, for the next lab attempt or lab anchor "
+            f"to put on {LAB_MAIN_BRANCH}",
             "record",
             entry,
         )
@@ -346,16 +418,28 @@ async def run_attempt(lab: Lab, request: AttemptRequest, stop: asyncio.Event) ->
 
     Returns:
         ``accepted``, ``rejected`` or ``failed`` with the entry recorded;
-        ``refused`` with nothing recorded; or ``failed`` with nothing recorded,
-        when a signal stopped the attempt before any game, or the harness
-        changed before the first SPRT.
+        ``refused`` with nothing of this attempt's recorded; or ``failed`` with
+        nothing recorded, when a signal stopped the attempt before any game,
+        or the harness changed before the first SPRT. Any of them may first
+        record what an earlier command left in refs/lab/pending, and its
+        message then starts by saying so.
     """
     started_at = lab.now()
+    first = ""
     try:
-        prepared = _prepare(lab, request)
+        tip, recovered = recover_pending(lab.git)
+        first = recorded_first(recovered)
+        prepared = _prepare(lab, request, tip)
     except Refused as e:
-        return Outcome("refused", e.message, e.check)
+        return Outcome("refused", first + e.message, e.check)
+    outcome = await _check_and_play(lab, prepared, stop, started_at)
+    return replace(outcome, message=first + outcome.message) if first else outcome
 
+
+async def _check_and_play(
+    lab: Lab, prepared: _Prepared, stop: asyncio.Event, started_at: datetime
+) -> Outcome:
+    """Steps 4 to 6, and the record."""
     # Step 4: the candidate's own checks.
     if await stop_requested(stop):
         return Outcome("failed", "stopped by a signal before the checks; nothing was recorded")
@@ -364,17 +448,29 @@ async def run_attempt(lab: Lab, request: AttemptRequest, stop: asyncio.Event) ->
         return Outcome(
             "failed", "stopped by a signal during the correctness checks; nothing was recorded"
         )
+    if not correctness.ran:
+        return Outcome(
+            "refused",
+            f"the lab couldn't run the candidate's checks, for a reason outside the candidate: "
+            f"{correctness.message}",
+            "environment",
+        )
     if not correctness.passed:
         return Outcome(
             "refused", f"the candidate's checks failed: {correctness.message}", "correctness"
         )
 
-    played = await _play(lab, prepared, stop)
-    if played is None:
-        return Outcome(
-            "failed",
-            "stopped before the first SPRT, by a signal or a change to the harness; "
-            "nothing was recorded",
+    def keep_pending() -> str:
+        unrecorded = _Played(
+            [], "failed", [UNRECORDED], "the lab stopped during the SPRTs without recording them"
         )
-    entry = _entry(lab, prepared, played, started_at, correctness.duration_s)
-    return _record(lab, prepared, entry)
+        entry = _entry(lab, prepared, unrecorded, started_at, correctness.duration_s)
+        rejected = RefUpdate(prepared.rejected_ref, prepared.candidate, None)
+        return write_pending(lab.git, prepared.tip, prepared.ledger, entry, [rejected])
+
+    played = await _play(lab, prepared, stop, keep_pending)
+    if isinstance(played, _Unplayed):
+        return Outcome(played.kind, played.message, played.check)
+    result, pending = played
+    entry = _entry(lab, prepared, result, started_at, correctness.duration_s)
+    return _record(lab, prepared, entry, pending)

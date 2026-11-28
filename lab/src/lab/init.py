@@ -14,9 +14,16 @@ the root commit's message names it instead.
 from __future__ import annotations
 
 from lab.git import GitError, RefUpdate, Repo
-from lab.layout import ENGINE_DIR, LAB_MAIN, LAB_MAIN_BRANCH, REJECTED_PREFIX
+from lab.layout import ENGINE_DIR, LAB_MAIN, LAB_MAIN_BRANCH, PENDING_REF, REJECTED_PREFIX
 from lab.outcome import Outcome
-from lab.preflight import list_paths, require_identity, require_not_checked_out, resolve_commit
+from lab.preflight import (
+    engine_uv_settings,
+    list_paths,
+    require_creatable,
+    require_identity,
+    require_not_checked_out,
+    resolve_commit,
+)
 from lab.refusal import Refused
 
 
@@ -32,9 +39,10 @@ def run_init(git: Repo, source: str) -> Outcome:
 
     Raises:
         Refused: If git has no identity to commit with, lab/main already
-            exists or is checked out, rejected refs are left from an earlier
-            lab/main, ``source`` names no commit, or that commit has no
-            ``engines/lab-engine/``.
+            exists or is checked out, rejected refs or a pending record are
+            left from an earlier lab/main, ``source`` names no commit, that
+            commit has no ``engines/lab-engine/`` or one with uv settings of
+            its own, or a ref is in the way of the ones the lab writes.
     """
     require_identity(git)
     existing = git.ref(LAB_MAIN)
@@ -54,6 +62,13 @@ def run_init(git: Repo, source: str) -> Outcome:
             f"ids, which count from 1 again: {list_paths(leftovers)}. Move them aside "
             "first, for example under refs/lab/old/",
         )
+    if git.ref(PENDING_REF) is not None:
+        raise Refused(
+            "pending",
+            f"{PENDING_REF} holds the record of a command on an earlier {LAB_MAIN_BRANCH}, which "
+            "the first command on a new one would record there: move it aside first, for "
+            "example under refs/lab/old/",
+        )
     commit = resolve_commit(git, source, "--from")
     tree = git.tree(commit, ENGINE_DIR)
     if tree is None:
@@ -62,6 +77,22 @@ def run_init(git: Repo, source: str) -> Outcome:
             f"--from {source!r} ({commit[:12]}) has no {ENGINE_DIR}/ to start "
             f"{LAB_MAIN_BRANCH} from",
         )
+    settings = engine_uv_settings(git, commit)
+    if settings:
+        raise Refused(
+            "source",
+            f"--from {source!r} ({commit[:12]}) gives {ENGINE_DIR}/ uv settings of its own: "
+            f"{list_paths(settings)}. The lab builds every version with the checkout's "
+            "uv.toml, which these would replace, so keep them in the repository's uv.toml",
+        )
+    # Refs in the way of the ones the commands on lab/main write, such as a
+    # ref called refs/lab/rejected, which leaves no room for refs/lab/rejected/1.
+    require_creatable(
+        git,
+        commit,
+        [(PENDING_REF, "pending"), (f"{REJECTED_PREFIX}1", "rejected-ref")],
+        "for the commands on lab/main",
+    )
     root = git.commit_subtree(
         commit, ENGINE_DIR, f"lab: start {LAB_MAIN_BRANCH} from {ENGINE_DIR}/ at {commit}\n"
     )

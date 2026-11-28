@@ -13,8 +13,11 @@ the lab itself. ``lab report`` prints the report, or a refusal's JSON line
 with exit code 3.
 
 SIGTERM, SIGINT and SIGHUP stop a command cleanly: the runner is stopped,
-and an attempt that had reached the SPRT is recorded as failed. A command
-started ignoring SIGHUP, as under nohup, goes on ignoring it.
+and an attempt that had reached the SPRT, or an anchor run that had started a
+match, is recorded as failed. A signal the command started ignoring stays
+ignored, as SIGHUP does under nohup and SIGINT does for a script's background
+job. If the lab dies instead, the next command records it (see
+:mod:`lab.pending`).
 """
 
 from __future__ import annotations
@@ -84,22 +87,25 @@ class Session:
 def open_repo(path: Path) -> Repo:
     """Git in the repository at ``path``, which must be its top-level directory.
 
+    It's compared as a directory, not as a spelling: on a case-insensitive
+    filesystem, git spells the top-level directory in its case on disk,
+    which ``--repo`` needn't match. The lab goes on with git's spelling.
+
     Raises:
         Refused: If it isn't.
     """
     resolved = path.resolve()
     if not resolved.is_dir():
         raise Refused("repo", f"--repo {path} isn't a directory")
-    git = Git(resolved)
     try:
-        top = git.toplevel()
+        top = Git(resolved).toplevel()
     except GitError as e:
         raise Refused("repo", f"--repo {path} isn't in a git repository: {e}") from e
-    if top != resolved:
+    if not top.samefile(resolved):
         raise Refused(
             "repo", f"--repo must be the repository's top-level directory, {top}, not {path}"
         )
-    return git
+    return Git(top)
 
 
 def open_session(repo_path: Path, config_path: Path | None) -> Session:
@@ -138,13 +144,16 @@ def open_session(repo_path: Path, config_path: Path | None) -> Session:
 async def with_signals(work: Callable[[asyncio.Event], Awaitable[Outcome]]) -> Outcome:
     """Run ``work`` with SIGTERM, SIGINT and SIGHUP setting its stop request.
 
-    SIGHUP is left alone if it was ignored at the start, as under nohup.
+    A signal ignored at the start stays ignored, as SIGHUP is under nohup and
+    SIGINT is for a script's background job, and the runner inherits that.
     """
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
-    handled = [signal.SIGTERM, signal.SIGINT]
-    if signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:
-        handled.append(signal.SIGHUP)
+    handled = [
+        sig
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+        if signal.getsignal(sig) != signal.SIG_IGN
+    ]
 
     def on_signal(sig: signal.Signals) -> None:
         logger.warning("Received %s: stopping", sig.name)
@@ -176,6 +185,12 @@ def _finish(outcome: Outcome) -> NoReturn:
 def _hypothesis(value: str) -> str:
     if not value.strip():
         raise typer.BadParameter("must say what the change is meant to do")
+    # Python decodes bytes in argv that aren't UTF-8 as lone surrogates, which
+    # the ledger's JSON can't hold.
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise typer.BadParameter("isn't valid UTF-8 text") from None
     return value.strip()
 
 

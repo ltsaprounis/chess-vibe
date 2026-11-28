@@ -16,10 +16,14 @@ OutcomeKind = Literal[
 #   0  lab/main created; or accepted, or frozen as a milestone, and recorded
 #   1  the lab itself crashed: a traceback, not an outcome
 #   2  bad flags (typer's usage error)
-#   3  refused: nothing was played or recorded
+#   3  refused: nothing of this command's was played or recorded (it may
+#      first record what an earlier command left in refs/lab/pending, and
+#      then says so)
 #   4  rejected, or flagged; recorded
 #   5  failed: the harness failed, or a signal stopped the command; an
-#      attempt that had reached the SPRT is recorded, anything else isn't
+#      attempt that had reached the SPRT, or an anchor run that had started
+#      a match, is recorded, and nothing else is. With the check ``record``,
+#      the lab couldn't write it, and the next command records it as failed
 EXIT_CODES: dict[OutcomeKind, int] = {
     "created": 0,
     "accepted": 0,

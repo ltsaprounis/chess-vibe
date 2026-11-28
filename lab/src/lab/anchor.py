@@ -17,30 +17,40 @@ or random-engine before there is one) lies above 0. Otherwise it's flagged.
 Each engine tree gets one anchor run, as each gets one attempt: once a run
 has started its first match, it's recorded on lab/main however it ends (a
 failed match, a signal or a harness change included), and the same engine
-code can't be anchored again in the hope of a better interval.
+code can't be anchored again in the hope of a better interval. Right before
+its first match, a run writes ``refs/lab/pending``, its record as failed in
+case the lab dies before it records anything (see :mod:`lab.pending`).
 """
 
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Literal
 
 from lab.elo import describe_elo
 from lab.git import GitError, RefUpdate
-from lab.layout import ENGINE_DIR, ENGINE_ID, LAB_MAIN, LAB_MAIN_BRANCH, RANDOM_ENGINE_ID
-from lab.ledger import LEDGER_PATH, AnchorEntry, Ledger, MatchRecord
+from lab.layout import (
+    ENGINE_DIR,
+    ENGINE_ID,
+    LAB_MAIN,
+    LAB_MAIN_BRANCH,
+    PENDING_REF,
+    RANDOM_ENGINE_ID,
+)
+from lab.ledger import LEDGER_PATH, AnchorEntry, Ledger, LedgerError, MatchRecord
 from lab.outcome import Outcome
+from lab.pending import recorded_first, recover_pending, write_pending
 from lab.preflight import (
     Harness,
     harness_change,
     harness_state,
     read_ledger,
+    require_creatable,
     require_engine_only,
-    require_identity,
-    require_lab_main,
-    require_not_checked_out,
+    require_lab_tip,
+    require_no_runner_worktrees,
     require_runner,
 )
 from lab.refusal import Refused
@@ -49,6 +59,7 @@ from lab.services import Lab, stop_requested
 from lab.verdict import (
     HARNESS_CHANGED,
     INTERRUPTED,
+    UNRECORDED,
     Judgement,
     clearly_stronger,
     judge_match,
@@ -95,18 +106,16 @@ def _describe_run(entry: AnchorEntry) -> str:
     return entry.outcome
 
 
-def _prepare(lab: Lab) -> _Prepared:
-    """The checks, which raise Refused, and the opponents."""
+def _prepare(lab: Lab, tip: str) -> _Prepared:
+    """The rest of the checks, which raise Refused, and the opponents."""
     git = lab.git
-    require_identity(git)
-    tip = require_lab_main(git)
-    require_not_checked_out(git)
     require_engine_only(git, tip)
     ledger = read_ledger(git, tip)
     require_runner(lab.repo)
     tree = git.tree(tip, ENGINE_DIR)
     if tree is None:
         raise Refused("lab-main", f"{LAB_MAIN_BRANCH} has no {ENGINE_DIR}/")
+    require_lab_tip(git, tip, ledger)
     earlier = ledger.anchor_for_tree(tree)
     if earlier is not None:
         raise Refused(
@@ -120,6 +129,8 @@ def _prepare(lab: Lab) -> _Prepared:
     opponents += [
         _Opponent(f"milestone {m.milestone}", f"{ENGINE_ID}:{m.version}") for m in milestones
     ]
+    require_no_runner_worktrees(lab.repo, [tip, harness.commit, *(m.version for m in milestones)])
+    require_creatable(git, tip, [(PENDING_REF, "pending")], "before the first match")
     return _Prepared(
         id=ledger.next_id(),
         tip=tip,
@@ -240,18 +251,23 @@ def _entry(
     )
 
 
-def _record(lab: Lab, prepared: _Prepared, entry: AnchorEntry) -> Outcome:
-    """Commit the ledger line on lab/main's tip."""
-    text = prepared.ledger.append(entry)
+def _record(lab: Lab, prepared: _Prepared, entry: AnchorEntry, pending: str) -> Outcome:
+    """Commit the ledger line on lab/main's tip, and clear refs/lab/pending in the same go."""
     result = "failed" if entry.outcome == "failed" else _describe_run(entry)
     summary = f"lab: record anchor run {entry.id}, {result}"
     try:
+        text = prepared.ledger.append(entry)
         commit = lab.git.commit_file(prepared.tip, LEDGER_PATH, text, f"{summary}\n")
-        lab.git.update_refs([RefUpdate(LAB_MAIN, commit, prepared.tip)], summary)
-    except GitError as e:
+        lab.git.update_refs(
+            [RefUpdate(LAB_MAIN, commit, prepared.tip), RefUpdate(PENDING_REF, None, pending)],
+            summary,
+        )
+    except (GitError, LedgerError, ValueError) as e:
         return Outcome(
             "failed",
-            f"anchor run {entry.id} was {entry.outcome}, but the lab couldn't record it: {e}",
+            f"anchor run {entry.id} was {entry.outcome}, but the lab couldn't record it: {e}. "
+            f"{PENDING_REF} still records it as failed, for the next lab attempt or lab anchor "
+            f"to put on {LAB_MAIN_BRANCH}",
             "record",
             entry,
         )
@@ -268,16 +284,30 @@ async def run_anchor(lab: Lab, stop: asyncio.Event) -> Outcome:
     Returns:
         ``milestone``, ``flagged`` or ``failed`` with the entry recorded;
         ``refused``; or ``failed`` with nothing recorded, when a signal or a
-        harness change stopped the run before its first match.
+        harness change stopped the run before its first match. Any of them
+        may first record what an earlier command left in refs/lab/pending,
+        and its message then starts by saying so.
     """
     started_at = lab.now()
+    first = ""
     try:
-        prepared = _prepare(lab)
+        tip, recovered = recover_pending(lab.git)
+        first = recorded_first(recovered)
+        prepared = _prepare(lab, tip)
     except Refused as e:
-        return Outcome("refused", e.message, e.check)
+        return Outcome("refused", first + e.message, e.check)
+    outcome = await _play(lab, prepared, stop, started_at)
+    return replace(outcome, message=first + outcome.message) if first else outcome
+
+
+async def _play(
+    lab: Lab, prepared: _Prepared, stop: asyncio.Event, started_at: datetime
+) -> Outcome:
+    """The matches, and the record."""
     settings = lab.config.anchor
     matches: list[MatchRecord] = []
     stopped: _Stopped | None = None
+    pending: str | None = None
     for opponent in prepared.opponents:
         change = harness_change(lab.git, lab.repo, lab.config.book, prepared.harness)
         if change is not None:
@@ -290,6 +320,21 @@ async def run_anchor(lab: Lab, stop: asyncio.Event) -> Outcome:
                 [INTERRUPTED], f"stopped by a signal before the match against {opponent.name}"
             )
             break
+        if pending is None:
+            # Right before the first match: from here on, the run counts.
+            unrecorded = _Stopped(
+                [UNRECORDED], "the lab stopped during its matches without recording them"
+            )
+            entry = _entry(lab, prepared, [], unrecorded, started_at)
+            try:
+                pending = write_pending(lab.git, prepared.tip, prepared.ledger, entry)
+            except (GitError, LedgerError, ValueError) as e:
+                return Outcome(
+                    "refused",
+                    f"the lab couldn't write {PENDING_REF}, which records the run as failed in "
+                    f"case the lab stops before it records it, so it played nothing: {e}",
+                    "pending",
+                )
         request = RunRequest(
             label=f"anchor {prepared.id}: {LAB_MAIN_BRANCH} vs {opponent.name}",
             base=opponent.spec,
@@ -310,6 +355,8 @@ async def run_anchor(lab: Lab, stop: asyncio.Event) -> Outcome:
                 f"the match against {opponent.name} failed: {judgement.message}",
             )
             break
-    if stopped is not None and not matches:
+    if pending is None:
+        # Stopped before the first match, by a signal or a harness change.
+        assert stopped is not None
         return Outcome("failed", f"{stopped.message}; nothing was recorded")
-    return _record(lab, prepared, _entry(lab, prepared, matches, stopped, started_at))
+    return _record(lab, prepared, _entry(lab, prepared, matches, stopped, started_at), pending)

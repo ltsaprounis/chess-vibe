@@ -10,6 +10,7 @@ from lab.report import render_report, report_text
 
 from tests.entries import anchor, attempt, match, stage
 from tests.fake_repo import FakeRepo
+from tests.history import record_anchor, record_attempt
 
 TIP = "a" * 40
 
@@ -177,6 +178,14 @@ def test_a_failed_run_is_named_as_such() -> None:
     assert "Milestones: none yet\n" in text
 
 
+def test_a_run_recorded_without_its_matches() -> None:
+    unrecorded = anchor(1, milestone=None, outcome="failed", reasons=["unrecorded"], matches=[])
+
+    text = render_report(_ledger(unrecorded), TIP, [])
+
+    assert "Latest anchor run, 1: lab/main at ffffffffffff, failed (unrecorded)\n\n" in text
+
+
 def test_breakdowns_list_reasons_by_name() -> None:
     ledger = _ledger(
         attempt(1, engine_tree="1" * 40, verdict="rejected", reasons=["time_losses", "h0"]),
@@ -219,12 +228,13 @@ def _lab_repo() -> tuple[FakeRepo, str, str]:
     return git, head, root
 
 
-def _record(git: FakeRepo, parent: str, *entries: AttemptEntry | AnchorEntry) -> None:
-    """Put ``entries`` in lab/main's ledger, in a commit on ``parent``."""
-    text = ""
+def _record(git: FakeRepo, *entries: AttemptEntry | AnchorEntry) -> None:
+    """Record ``entries`` on lab/main in turn, as the lab would."""
     for entry in entries:
-        text = Ledger.parse(text).append(entry)
-    git.refs[LAB_MAIN] = git.add_commit({LEDGER_PATH: text}, [parent])
+        if isinstance(entry, AttemptEntry):
+            record_attempt(git, entry)
+        else:
+            record_anchor(git, entry)
 
 
 def _warnings(git: FakeRepo) -> list[str]:
@@ -240,18 +250,75 @@ JUDGED = ", so results on either side weren't judged the same way."
 
 class TestWarnings:
     def test_none_for_lab_main_as_lab_init_starts_it(self) -> None:
-        git, head, root = _lab_repo()
-        _record(git, root, attempt(1, harness=head), anchor(2, harness=head))
+        git, head, _ = _lab_repo()
+        _record(git, attempt(1, harness=head), anchor(2, harness=head))
 
         assert _warnings(git) == []
 
     def test_lab_main_holding_more_than_the_engine_and_its_ledger(self) -> None:
         git, _, root = _lab_repo()
-        git.refs[LAB_MAIN] = git.add_commit({"engines.json": "[]\n", "notes.md": "n\n"}, [root])
+        tip = git.add_commit({"engines.json": "[]\n", "notes.md": "n\n"}, [root])
+        git.refs[LAB_MAIN] = tip
 
         assert _warnings(git) == [
             "lab/main holds files besides engines/lab-engine/ and lab/ledger.jsonl: "
-            "engines.json, notes.md. lab attempt and lab anchor refuse it."
+            "engines.json, notes.md. lab attempt and lab anchor refuse it.",
+            f"lab/main's tip, {tip[:12]}, isn't a commit the lab made: it has no ledger "
+            "entries, so it should be the commit `lab init` started lab/main with, which has "
+            "no parent, but it has one. lab attempt and lab anchor refuse it.",
+        ]
+
+    def test_a_tip_the_lab_did_not_make(self) -> None:
+        git, _, root = _lab_repo()
+        tuned = git.add_commit({f"{ENGINE_DIR}/engine.py": "hand-tuned\n"}, [root])
+        git.refs[LAB_MAIN] = tuned
+
+        (warning,) = _warnings(git)
+
+        assert warning.startswith(f"lab/main's tip, {tuned[:12]}, isn't a commit the lab made")
+        assert warning.endswith("lab attempt and lab anchor refuse it.")
+
+    def test_a_record_left_for_the_next_command(self) -> None:
+        git, _, root = _lab_repo()
+        record_attempt(git, attempt(1, verdict="failed", reasons=["unrecorded"], stages=[]))
+        git.refs["refs/lab/pending"] = git.refs[LAB_MAIN]
+        git.refs[LAB_MAIN] = root
+
+        assert _warnings(git) == [
+            "refs/lab/pending holds the record of attempt 1 as failed: either it's still "
+            "running, or it stopped before it recorded how it ended, and the next lab attempt "
+            "or lab anchor puts it on lab/main."
+        ]
+
+    def test_a_record_left_that_no_longer_fits(self) -> None:
+        git, _, root = _lab_repo()
+        record_attempt(git, attempt(1, verdict="failed", reasons=["unrecorded"], stages=[]))
+        git.refs["refs/lab/pending"] = git.refs[LAB_MAIN]
+        git.refs[LAB_MAIN] = root
+        record_attempt(git, attempt(1, verdict="rejected", reasons=["h0"]))
+
+        (warning,) = _warnings(git)
+
+        assert warning.startswith("refs/lab/pending holds the record of attempt 1 as failed, but")
+        assert "which has moved" in warning
+        assert warning.endswith("lab attempt and lab anchor refuse until it's sorted out.")
+
+    def test_a_pending_ref_at_a_missing_commit(self) -> None:
+        git, _, _ = _lab_repo()
+        git.refs["refs/lab/pending"] = "0" * 40
+
+        (warning,) = _warnings(git)
+
+        assert warning.startswith("refs/lab/pending holds the record of a lab command as failed")
+        assert "it can't be read" in warning
+
+    def test_a_pending_ref_at_lab_mains_tip(self) -> None:
+        git, _, root = _lab_repo()
+        git.refs["refs/lab/pending"] = root
+
+        assert _warnings(git) == [
+            "refs/lab/pending points at lab/main's tip, which already records it: the next lab "
+            "attempt or lab anchor clears it."
         ]
 
     def test_an_engine_in_the_checkout_the_lab_never_saw(self) -> None:
@@ -267,16 +334,16 @@ class TestWarnings:
         ]
 
     def test_an_older_lab_main_version_in_the_checkout_is_known(self) -> None:
-        git, _, root = _lab_repo()
-        git.refs[LAB_MAIN] = git.add_commit({f"{ENGINE_DIR}/engine.py": "v2\n"}, [root])
+        git, _, _ = _lab_repo()
+        record_attempt(git, attempt(1), engine="v2\n")
 
         assert _warnings(git) == []
 
     def test_an_engine_the_lab_rejected_is_still_flagged(self) -> None:
-        git, head, root = _lab_repo()
+        git, head, _ = _lab_repo()
         git.head_commit = git.add_commit({f"{ENGINE_DIR}/engine.py": "tried\n"}, [head])
         tree = git.tree(git.head_commit, ENGINE_DIR)
-        _record(git, root, attempt(1, engine_tree=tree, verdict="rejected", reasons=["h0"]))
+        record_attempt(git, attempt(1, verdict="rejected", reasons=["h0"]), engine="tried\n")
 
         assert tree is not None
         assert _warnings(git) == [
@@ -286,10 +353,10 @@ class TestWarnings:
         ]
 
     def test_an_engine_whose_attempt_failed_is_flagged_too(self) -> None:
-        git, head, root = _lab_repo()
+        git, head, _ = _lab_repo()
         git.head_commit = git.add_commit({f"{ENGINE_DIR}/engine.py": "cut short\n"}, [head])
-        tree = git.tree(git.head_commit, ENGINE_DIR)
-        _record(git, root, attempt(1, engine_tree=tree, verdict="failed", reasons=["interrupted"]))
+        failed = attempt(1, verdict="failed", reasons=["interrupted"])
+        record_attempt(git, failed, engine="cut short\n")
 
         (warning,) = _warnings(git)
 
@@ -302,34 +369,31 @@ class TestWarnings:
         assert _warnings(git) == []
 
     def test_a_harness_change_between_entries(self) -> None:
-        git, head, root = _lab_repo()
+        git, head, _ = _lab_repo()
         later = git.add_commit({"shared/lib.py": "changed\n"}, [head])
-        _record(git, root, attempt(1, harness=head), attempt(2, harness=later))
+        _record(git, attempt(1, harness=head), attempt(2, harness=later))
 
         assert _warnings(git) == [f"The harness changed between entry 1 and entry 2{JUDGED}"]
 
     @pytest.mark.parametrize("path", ["engines.json", "uv.toml"])
     def test_a_build_settings_change_is_a_harness_change(self, path: str) -> None:
-        git, head, root = _lab_repo()
+        git, head, _ = _lab_repo()
         later = git.add_commit({path: "changed\n"}, [head])
-        _record(git, root, anchor(1, harness=head), attempt(2, harness=later))
+        _record(git, anchor(1, harness=head), attempt(2, harness=later))
 
         assert _warnings(git) == [f"The harness changed between entry 1 and entry 2{JUDGED}"]
 
     def test_new_commits_that_leave_the_harness_alone(self) -> None:
-        git, head, root = _lab_repo()
+        git, head, _ = _lab_repo()
         later = git.add_commit({"frontend/app.tsx": "new ui\n"}, [head])
-        _record(
-            git, root, attempt(1, harness=head), attempt(2, harness=later), anchor(3, harness=later)
-        )
+        _record(git, attempt(1, harness=head), attempt(2, harness=later), anchor(3, harness=later))
 
         assert _warnings(git) == []
 
     def test_book_and_config_changes(self) -> None:
-        git, head, root = _lab_repo()
+        git, head, _ = _lab_repo()
         _record(
             git,
-            root,
             attempt(1, harness=head),
             attempt(2, harness=head, book_sha256="f" * 64),
             attempt(3, harness=head, book_sha256="f" * 64, config_sha256="c1" * 32),
@@ -341,11 +405,10 @@ class TestWarnings:
         ]
 
     def test_everything_changing_at_once(self) -> None:
-        git, head, root = _lab_repo()
+        git, head, _ = _lab_repo()
         later = git.add_commit({"shared/lib.py": "changed\n"}, [head])
         _record(
             git,
-            root,
             attempt(1, harness=head),
             attempt(2, harness=later, book_sha256="f" * 64, config_sha256="c1" * 32),
         )
@@ -356,26 +419,26 @@ class TestWarnings:
 
     def test_two_different_missing_harness_commits_count_as_a_change(self) -> None:
         # Neither can be compared, so the warning errs on the side of saying so.
-        git, _, root = _lab_repo()
-        _record(git, root, attempt(1, harness="0" * 40), attempt(2, harness="1" * 40))
+        git, _, _ = _lab_repo()
+        _record(git, attempt(1, harness="0" * 40), attempt(2, harness="1" * 40))
 
         assert _warnings(git) == [f"The harness changed between entry 1 and entry 2{JUDGED}"]
 
     def test_a_harness_commit_missing_from_the_repository_counts_as_a_change(self) -> None:
-        git, head, root = _lab_repo()
-        _record(git, root, attempt(1, harness=head), attempt(2, harness="0" * 40))
+        git, head, _ = _lab_repo()
+        _record(git, attempt(1, harness=head), attempt(2, harness="0" * 40))
 
         assert _warnings(git) == [f"The harness changed between entry 1 and entry 2{JUDGED}"]
 
 
 class TestReportText:
     def test_reads_lab_main(self) -> None:
-        git = FakeRepo()
-        text = Ledger.parse("").append(attempt(1))
-        tip = git.add_commit({"lab/ledger.jsonl": text})
-        git.refs["refs/heads/lab/main"] = tip
+        git, _, _ = _lab_repo()
+        record_attempt(git, attempt(1), engine="v1\n")
+        tip = git.refs[LAB_MAIN]
+        ledger = Ledger.parse(git.read_file(tip, LEDGER_PATH) or "")
 
-        assert report_text(git) == render_report(Ledger.parse(text), tip, [])
+        assert report_text(git) == render_report(ledger, tip, [])
 
     def test_refuses_without_lab_main(self) -> None:
         with pytest.raises(Refused) as caught:

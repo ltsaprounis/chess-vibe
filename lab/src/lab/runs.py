@@ -220,7 +220,9 @@ def runner_command(repo: Path, request: RunRequest) -> list[str]:
     """Build the runner's command line, to run from the repository root.
 
     The seed is left to the runner, which picks one at random and reports it
-    on its ``start`` line.
+    on its ``start`` line. Each value goes in the same argument as its flag,
+    so the runner's argparse can't take a value starting with ``-``, such as
+    ``-5e-05``, for a flag of its own.
 
     Args:
         repo: The repository root.
@@ -229,21 +231,24 @@ def runner_command(repo: Path, request: RunRequest) -> list[str]:
     Returns:
         The argv.
     """
+    values = {
+        "--base": request.base,
+        "--test": request.test,
+        "--tc": request.tc,
+        "--elo0": str(request.elo0),
+        "--elo1": str(request.elo1),
+        "--alpha": str(request.alpha),
+        "--beta": str(request.beta),
+        "--concurrency": str(request.concurrency),
+        "--book": request.book,
+        "--max-games": str(request.max_games),
+    }
     argv = [
         str(repo / RUNNER_PYTHON),
         "-m",
         "sprt_runner",
         "run",
-        *("--base", request.base),
-        *("--test", request.test),
-        *("--tc", request.tc),
-        *("--elo0", str(request.elo0)),
-        *("--elo1", str(request.elo1)),
-        *("--alpha", str(request.alpha)),
-        *("--beta", str(request.beta)),
-        *("--concurrency", str(request.concurrency)),
-        *("--book", request.book),
-        *("--max-games", str(request.max_games)),
+        *(f"{flag}={value}" for flag, value in values.items()),
     ]
     if not request.early_stop:
         argv.append("--no-early-stop")
@@ -514,14 +519,22 @@ class RunnerDriver:
         logger.info("%s: %s vs %s at %s", request.label, request.test, request.base, request.tc)
         started = self._clock()
         report = RunReport(ending="exited", timeout_s=request.timeout_s)
-        with tempfile.TemporaryFile() as stderr:
+
+        def start_failed(error: str) -> RunReport:
+            logger.error("%s: the runner couldn't start: %s", request.label, error)
+            report.start_error = error
+            report.duration_s = self._clock() - started
+            return report
+
+        with contextlib.ExitStack() as files:
+            try:
+                stderr = files.enter_context(tempfile.TemporaryFile())
+            except OSError as e:
+                return start_failed(f"no temporary file for its stderr: {e}")
             try:
                 process = await self._spawn(argv, self._repo, stderr, clean_environment())
             except OSError as e:
-                logger.error("%s: the runner couldn't start: %s", request.label, e)
-                report.start_error = str(e)
-                report.duration_s = self._clock() - started
-                return report
+                return start_failed(str(e))
             stop_wait = asyncio.create_task(stop.wait())
             run: _Run | None = None
             try:

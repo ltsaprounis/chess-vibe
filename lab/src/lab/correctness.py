@@ -62,18 +62,23 @@ class CorrectnessResult:
         stopped: Whether a stop request ended them.
         duration_s: Wall-clock time, from checkout to cleanup.
         message: What happened, for a person.
+        ran: False if the checks couldn't run at all, for reasons that aren't
+            the candidate's: its worktree couldn't be made, or a command
+            couldn't start, as when ``uv`` isn't on the PATH.
     """
 
     passed: bool
     stopped: bool
     duration_s: float
     message: str
+    ran: bool = True
 
 
 @dataclass(frozen=True)
 class _Failure:
     stopped: bool
     message: str
+    ran: bool = True
 
 
 def _limit(minutes: float) -> str:
@@ -91,6 +96,11 @@ def _environment() -> dict[str, str]:
 def _tail(data: bytes) -> list[str]:
     lines = [line.rstrip() for line in data.decode(errors="replace").splitlines()]
     return [line for line in lines if line][-OUTPUT_TAIL_LINES:]
+
+
+def _warn_unremoved(function: Callable[..., object], path: str, error: BaseException) -> None:
+    """Log what the cleanup couldn't delete, and let it go on with the rest."""
+    logger.warning("correctness: couldn't remove %s: %s", path, error)
 
 
 def _signal_group(pid: int, sig: signal.Signals) -> None:
@@ -159,7 +169,7 @@ async def _run(
                 env=environment,
             )
         except OSError as e:
-            return _Failure(False, f"`{shown}` couldn't start: {e}")
+            return _Failure(False, f"`{shown}` couldn't start: {e}", ran=False)
         logger.info("correctness: running `%s`", shown)
         ending = await _wait(process, deadline, stop)
         if ending is not None:
@@ -207,14 +217,14 @@ async def check_correctness(
     workspace = Path(tempfile.mkdtemp(prefix="lab-correctness-", dir=scratch))
     tree = workspace / "candidate"
 
-    def result(passed: bool, stopped: bool, message: str) -> CorrectnessResult:
-        return CorrectnessResult(passed, stopped, clock() - started, message)
+    def result(passed: bool, stopped: bool, message: str, ran: bool = True) -> CorrectnessResult:
+        return CorrectnessResult(passed, stopped, clock() - started, message, ran)
 
     try:
         try:
             git.add_worktree(tree, candidate)
         except GitError as e:
-            return result(False, False, f"couldn't check out the candidate: {e}")
+            return result(False, False, f"couldn't check out the candidate: {e}", ran=False)
         config = git.repo / UV_CONFIG
         if config.is_file():
             shutil.copyfile(config, tree / UV_CONFIG)
@@ -229,7 +239,7 @@ async def check_correctness(
                 command, tree / ENGINE_DIR, environment, deadline, limit, stop, grace_s
             )
             if failure is not None:
-                return result(False, failure.stopped, failure.message)
+                return result(False, failure.stopped, failure.message, failure.ran)
         count = len(settings.commands)
         noun = "command" if count == 1 else "commands"
         return result(True, False, f"{count} {noun} passed in {clock() - started:.1f} s")
@@ -239,4 +249,4 @@ async def check_correctness(
                 git.remove_worktree(tree)
             except GitError as e:
                 logger.warning("correctness: couldn't remove the worktree at %s: %s", tree, e)
-        shutil.rmtree(workspace, ignore_errors=True)
+        shutil.rmtree(workspace, onexc=_warn_unremoved)

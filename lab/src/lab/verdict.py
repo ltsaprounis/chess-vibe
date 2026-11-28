@@ -36,6 +36,10 @@ INTERRUPTED = "interrupted"
 HARNESS_CHANGED = "harness_changed"
 UNEXPECTED_RESULT = "unexpected_result"
 
+# Why a command that had started its runs counts as failed when the lab
+# never got to record how they ended: it was killed, or it crashed.
+UNRECORDED = "unrecorded"
+
 SPRT_RESULTS = ("H0", "H1", "inconclusive")
 FIXED_RESULT = "fixed"
 

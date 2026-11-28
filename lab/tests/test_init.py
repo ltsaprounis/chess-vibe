@@ -40,6 +40,34 @@ def _refused(git: FakeRepo, source: str = "HEAD") -> Refused:
     return caught.value
 
 
+class TestBuildSettings:
+    @pytest.mark.parametrize(
+        ("name", "text", "named"),
+        [
+            pytest.param(
+                "uv.toml", 'python-preference = "only-managed"\n', "uv.toml", id="uv.toml"
+            ),
+            pytest.param(".python-version", "3.12\n", ".python-version", id="pin"),
+            pytest.param(
+                "pyproject.toml",
+                '[project]\nname = "e"\n\n[tool.uv]\nconstraint-dependencies = []\n',
+                "[tool.uv]",
+                id="tool-uv",
+            ),
+        ],
+    )
+    def test_an_engine_with_uv_settings_of_its_own(self, name: str, text: str, named: str) -> None:
+        git, _, head = _repo()
+        git.head_commit = git.add_commit({f"{ENGINE_DIR}/{name}": text}, [head])
+
+        refused = _refused(git)
+
+        assert refused.check == "source"
+        assert named in refused.message
+        assert "uv.toml" in refused.message
+        assert LAB_MAIN not in git.refs
+
+
 class TestStart:
     def test_lab_main_holds_only_the_checkouts_engine(self) -> None:
         git, _, head = _repo()
@@ -124,6 +152,32 @@ class TestRefusals:
         assert refused.check == "rejected-ref"
         assert "refs/lab/rejected/1, refs/lab/rejected/3" in refused.message
         assert "refs/lab/old/" in refused.message
+        assert LAB_MAIN not in git.refs
+
+    def test_a_record_left_from_an_earlier_lab_main(self) -> None:
+        git, first, _ = _repo()
+        git.refs["refs/lab/pending"] = first
+
+        refused = _refused(git)
+
+        assert refused.check == "pending"
+        assert refused.message.startswith(
+            "refs/lab/pending holds the record of a command on an earlier lab/main"
+        )
+        assert LAB_MAIN not in git.refs
+
+    @pytest.mark.parametrize(
+        ("ref", "check"),
+        [("refs/lab/rejected", "rejected-ref"), ("refs/lab/pending/1", "pending")],
+    )
+    def test_a_ref_in_the_way_of_the_ones_the_lab_writes(self, ref: str, check: str) -> None:
+        git, first, _ = _repo()
+        git.refs[ref] = first
+
+        refused = _refused(git)
+
+        assert refused.check == check
+        assert ref in refused.message
         assert LAB_MAIN not in git.refs
 
     def test_refs_moved_aside_dont_block_it(self) -> None:

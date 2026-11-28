@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
 import logging
+import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -49,9 +51,13 @@ def _request(**changes: object) -> RunRequest:
 
 
 def _flags(argv: list[str]) -> dict[str, str]:
-    """The ``--flag value`` pairs after ``run``."""
-    pairs = argv[4:]
-    return dict(zip(pairs[::2], pairs[1::2], strict=True))
+    """The ``--flag=value`` arguments after ``run``."""
+    flags: dict[str, str] = {}
+    for argument in argv[4:]:
+        flag, equals, value = argument.partition("=")
+        assert equals, f"{argument} isn't --flag=value"
+        flags[flag] = value
+    return flags
 
 
 class TestRunnerCommand:
@@ -86,6 +92,41 @@ class TestRunnerCommand:
 
         assert argv[-1] == "--no-early-stop"
         assert _flags(argv[:-1])["--max-games"] == "50"
+
+    @pytest.mark.parametrize(
+        ("elo0", "elo1"),
+        [pytest.param(-5e-05, 5.0, id="elo0"), pytest.param(-0.5, -5e-05, id="elo1")],
+    )
+    def test_a_bound_that_looks_like_a_flag_reaches_the_runner_as_a_value(
+        self, tmp_path: Path, elo0: float, elo1: float
+    ) -> None:
+        # str() writes -0.00005 as -5e-05, which argparse takes for a flag
+        # rather than for the value before it.
+        argv = runner_command(tmp_path, _request(elo0=elo0, elo1=elo1))
+
+        parsed = _parse_like_the_runner(argv)
+
+        assert (parsed.elo0, parsed.elo1) == (elo0, elo1)
+
+    def test_a_book_whose_name_starts_with_a_dash_reaches_the_runner_as_a_value(
+        self, tmp_path: Path
+    ) -> None:
+        argv = runner_command(tmp_path, _request(book="-books/test.epd"))
+
+        assert _parse_like_the_runner(argv).book == "-books/test.epd"
+
+
+def _parse_like_the_runner(argv: list[str]) -> argparse.Namespace:
+    """Read the flags after ``run`` with argparse, as the runner reads them."""
+    parser = argparse.ArgumentParser(exit_on_error=False)
+    for flag in ("--base", "--test", "--tc", "--book"):
+        parser.add_argument(flag)
+    for flag in ("--elo0", "--elo1", "--alpha", "--beta"):
+        parser.add_argument(flag, type=float)
+    for flag in ("--concurrency", "--max-games"):
+        parser.add_argument(flag, type=int)
+    parser.add_argument("--no-early-stop", action="store_true")
+    return parser.parse_args(argv[4:])
 
 
 class TestFailure:
@@ -370,6 +411,25 @@ class TestDriver:
 
         assert report.succeeded
         assert "longer than" in caplog.text
+
+    async def test_no_temporary_file_for_its_stderr_is_a_start_failure(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def no_space(*args: object, **kwargs: object) -> IO[bytes]:
+            raise OSError(28, "No space left on device")
+
+        monkeypatch.setattr(tempfile, "TemporaryFile", no_space)
+        spawn = FakeSpawn(FakeProcess([fakes.start(), fakes.complete()]))
+        driver = RunnerDriver(tmp_path, spawn=spawn)
+
+        report = await driver.run(_request(), asyncio.Event())
+
+        assert spawn.calls == []
+        assert not report.succeeded
+        failure = report.failure()
+        assert failure is not None
+        assert failure.startswith("the runner couldn't start")
+        assert "No space left on device" in failure
 
     async def test_an_unexpected_error_still_stops_the_runner(self, tmp_path: Path) -> None:
         process = FakeProcess([fakes.start()], hang=True, fail_read=RuntimeError("a bug"))

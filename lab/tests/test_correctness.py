@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import sys
 import time
@@ -15,7 +16,7 @@ from lab.git import Git
 
 from tests.repos import commit_files, git, init_repo
 
-pytestmark = pytest.mark.integration
+pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
 PYTHON = sys.executable
 
@@ -40,7 +41,7 @@ def scratch(tmp_path: Path) -> Path:
     return path
 
 
-def _check(
+async def _check(
     repo: tuple[Path, str],
     scratch: Path,
     commands: list[list[str]],
@@ -53,15 +54,12 @@ def _check(
     root, default_candidate = repo
     settings = CorrectnessSettings(commands=commands, timeout_minutes=minutes)
 
-    async def go() -> CorrectnessResult:
-        event = stop or asyncio.Event()
-        if stop_after_s is not None:
-            asyncio.get_running_loop().call_later(stop_after_s, event.set)
-        return await check_correctness(
-            Git(root), candidate or default_candidate, settings, event, scratch=scratch, grace_s=2.0
-        )
-
-    return asyncio.run(go())
+    event = stop or asyncio.Event()
+    if stop_after_s is not None:
+        asyncio.get_running_loop().call_later(stop_after_s, event.set)
+    return await check_correctness(
+        Git(root), candidate or default_candidate, settings, event, scratch=scratch, grace_s=2.0
+    )
 
 
 def _alive(pid: int) -> bool:
@@ -81,12 +79,12 @@ def _wait_until_gone(pid: int, seconds: float = 5.0) -> bool:
     return False
 
 
-def test_runs_in_the_engine_directory_at_the_candidate(
+async def test_runs_in_the_engine_directory_at_the_candidate(
     repo: tuple[Path, str], scratch: Path
 ) -> None:
     probe = "import pathlib, sys; sys.exit(pathlib.Path('engine.py').read_text() != 'v2\\n')"
 
-    result = _check(repo, scratch, [[PYTHON, "-c", probe], [PYTHON, "-c", "pass"]])
+    result = await _check(repo, scratch, [[PYTHON, "-c", probe], [PYTHON, "-c", "pass"]])
 
     assert result.passed
     assert not result.stopped
@@ -94,7 +92,7 @@ def test_runs_in_the_engine_directory_at_the_candidate(
     assert result.duration_s > 0
 
 
-def test_a_failing_command_fails_the_check(repo: tuple[Path, str], scratch: Path) -> None:
+async def test_a_failing_command_fails_the_check(repo: tuple[Path, str], scratch: Path) -> None:
     # The output is computed, so the command's own text, which the message
     # quotes, can't contain it.
     command = [
@@ -103,17 +101,20 @@ def test_a_failing_command_fails_the_check(repo: tuple[Path, str], scratch: Path
         "print('first line'); print('boom:', 1 + 2, 'tests failed'); raise SystemExit(3)",
     ]
 
-    result = _check(repo, scratch, [command])
+    result = await _check(repo, scratch, [command])
 
     assert not result.passed
     assert not result.stopped
+    assert result.ran
     assert result.message.endswith("` exited 3: boom: 3 tests failed")
 
 
-def test_stops_at_the_first_failure(repo: tuple[Path, str], scratch: Path, tmp_path: Path) -> None:
+async def test_stops_at_the_first_failure(
+    repo: tuple[Path, str], scratch: Path, tmp_path: Path
+) -> None:
     marker = tmp_path / "second-ran"
 
-    result = _check(
+    result = await _check(
         repo,
         scratch,
         [[PYTHON, "-c", "raise SystemExit(1)"], [PYTHON, "-c", f"open({str(marker)!r}, 'w')"]],
@@ -123,14 +124,15 @@ def test_stops_at_the_first_failure(repo: tuple[Path, str], scratch: Path, tmp_p
     assert not marker.exists()
 
 
-def test_a_command_that_cannot_start(repo: tuple[Path, str], scratch: Path) -> None:
-    result = _check(repo, scratch, [["no-such-command-for-the-lab"]])
+async def test_a_command_that_cannot_start(repo: tuple[Path, str], scratch: Path) -> None:
+    result = await _check(repo, scratch, [["no-such-command-for-the-lab"]])
 
     assert not result.passed
+    assert not result.ran
     assert "couldn't start" in result.message
 
 
-def test_the_time_limit_ends_the_command_and_its_children(
+async def test_the_time_limit_ends_the_command_and_its_children(
     repo: tuple[Path, str], scratch: Path, tmp_path: Path
 ) -> None:
     pids = tmp_path / "pids"
@@ -143,7 +145,7 @@ def test_the_time_limit_ends_the_command_and_its_children(
 
     started = time.monotonic()
 
-    result = _check(repo, scratch, [[PYTHON, "-c", script]], minutes=0.03)
+    result = await _check(repo, scratch, [[PYTHON, "-c", script]], minutes=0.03)
 
     assert time.monotonic() - started < 10
     assert not result.passed
@@ -154,7 +156,7 @@ def test_the_time_limit_ends_the_command_and_its_children(
     assert _wait_until_gone(child_pid)
 
 
-def test_the_time_limit_sends_sigterm_first(
+async def test_the_time_limit_sends_sigterm_first(
     repo: tuple[Path, str], scratch: Path, tmp_path: Path
 ) -> None:
     marker = tmp_path / "terminated"
@@ -167,25 +169,27 @@ def test_the_time_limit_sends_sigterm_first(
         "time.sleep(60)\n"
     )
 
-    result = _check(repo, scratch, [[PYTHON, "-c", script]], minutes=0.02)
+    result = await _check(repo, scratch, [[PYTHON, "-c", script]], minutes=0.02)
 
     assert not result.passed
     assert marker.read_text() == "SIGTERM"
 
 
 @pytest.mark.parametrize("name", ["VIRTUAL_ENV", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"])
-def test_the_checks_do_not_inherit_the_labs_environment(
+async def test_the_checks_do_not_inherit_the_labs_environment(
     repo: tuple[Path, str], scratch: Path, monkeypatch: pytest.MonkeyPatch, name: str
 ) -> None:
     monkeypatch.setenv(name, "/somewhere/else")
     probe = f"import os, sys; sys.exit({name!r} in os.environ)"
 
-    result = _check(repo, scratch, [[PYTHON, "-c", probe]])
+    result = await _check(repo, scratch, [[PYTHON, "-c", probe]])
 
     assert result.passed
 
 
-def test_the_checks_find_the_repositorys_uv_config(repo: tuple[Path, str], scratch: Path) -> None:
+async def test_the_checks_find_the_repositorys_uv_config(
+    repo: tuple[Path, str], scratch: Path
+) -> None:
     # The worktree sits outside the repository, where uv wouldn't find its
     # uv.toml: a copy at the worktree's root is found instead.
     root, _ = repo
@@ -194,16 +198,18 @@ def test_the_checks_find_the_repositorys_uv_config(repo: tuple[Path, str], scrat
     copy = "pathlib.Path('../../uv.toml')"
     probe = f"import pathlib, sys; sys.exit({copy}.read_text() != {config!r})"
 
-    assert _check(repo, scratch, [[PYTHON, "-c", probe]]).passed
+    assert (await _check(repo, scratch, [[PYTHON, "-c", probe]])).passed
 
 
-def test_without_a_uv_config_the_worktree_gets_none(repo: tuple[Path, str], scratch: Path) -> None:
+async def test_without_a_uv_config_the_worktree_gets_none(
+    repo: tuple[Path, str], scratch: Path
+) -> None:
     probe = "import pathlib, sys; sys.exit(pathlib.Path('../../uv.toml').exists())"
 
-    assert _check(repo, scratch, [[PYTHON, "-c", probe]]).passed
+    assert (await _check(repo, scratch, [[PYTHON, "-c", probe]])).passed
 
 
-def test_the_checks_dont_name_a_uv_config(
+async def test_the_checks_dont_name_a_uv_config(
     repo: tuple[Path, str], scratch: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Naming it in UV_CONFIG_FILE would make uv ignore the user's own config,
@@ -213,10 +219,10 @@ def test_the_checks_dont_name_a_uv_config(
     monkeypatch.delenv("UV_CONFIG_FILE", raising=False)
     probe = "import os, sys; sys.exit('UV_CONFIG_FILE' in os.environ)"
 
-    assert _check(repo, scratch, [[PYTHON, "-c", probe]]).passed
+    assert (await _check(repo, scratch, [[PYTHON, "-c", probe]])).passed
 
 
-def test_a_uv_config_the_environment_names_is_kept(
+async def test_a_uv_config_the_environment_names_is_kept(
     repo: tuple[Path, str], scratch: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     root, _ = repo
@@ -225,24 +231,24 @@ def test_a_uv_config_the_environment_names_is_kept(
     monkeypatch.setenv("UV_CONFIG_FILE", mine)
     probe = f"import os, sys; sys.exit(os.environ.get('UV_CONFIG_FILE') != {mine!r})"
 
-    assert _check(repo, scratch, [[PYTHON, "-c", probe]]).passed
+    assert (await _check(repo, scratch, [[PYTHON, "-c", probe]])).passed
 
 
-def test_a_stop_before_the_checks_runs_nothing(
+async def test_a_stop_before_the_checks_runs_nothing(
     repo: tuple[Path, str], scratch: Path, tmp_path: Path
 ) -> None:
     stop = asyncio.Event()
     stop.set()
     marker = tmp_path / "ran"
 
-    result = _check(repo, scratch, [[PYTHON, "-c", f"open({str(marker)!r}, 'w')"]], stop=stop)
+    result = await _check(repo, scratch, [[PYTHON, "-c", f"open({str(marker)!r}, 'w')"]], stop=stop)
 
     assert (result.passed, result.stopped) == (False, True)
     assert result.message == "stopped by a signal"
     assert not marker.exists()
 
 
-def test_a_command_that_ignores_sigterm_is_killed(
+async def test_a_command_that_ignores_sigterm_is_killed(
     repo: tuple[Path, str], scratch: Path, tmp_path: Path
 ) -> None:
     pid_file = tmp_path / "pid"
@@ -253,16 +259,16 @@ def test_a_command_that_ignores_sigterm_is_killed(
         "time.sleep(60)\n"
     )
 
-    result = _check(repo, scratch, [[PYTHON, "-c", script]], minutes=0.02)
+    result = await _check(repo, scratch, [[PYTHON, "-c", script]], minutes=0.02)
 
     assert not result.passed
     assert _wait_until_gone(int(pid_file.read_text()))
 
 
-def test_a_stop_request_ends_the_check(repo: tuple[Path, str], scratch: Path) -> None:
+async def test_a_stop_request_ends_the_check(repo: tuple[Path, str], scratch: Path) -> None:
     started = time.monotonic()
 
-    result = _check(
+    result = await _check(
         repo, scratch, [[PYTHON, "-c", "import time; time.sleep(60)"]], stop_after_s=0.5
     )
 
@@ -272,32 +278,56 @@ def test_a_stop_request_ends_the_check(repo: tuple[Path, str], scratch: Path) ->
     assert time.monotonic() - started < 20
 
 
-def test_leaves_nothing_behind(repo: tuple[Path, str], scratch: Path, tmp_path: Path) -> None:
+async def test_leaves_nothing_behind(repo: tuple[Path, str], scratch: Path, tmp_path: Path) -> None:
     root, _ = repo
 
-    _check(repo, scratch, [[PYTHON, "-c", "raise SystemExit(1)"]])
+    await _check(repo, scratch, [[PYTHON, "-c", "raise SystemExit(1)"]])
 
     assert list(scratch.iterdir()) == []
     assert (tmp_path / "keep.txt").read_text() == "keep\n"
     assert git(root, "worktree", "list", "--porcelain").count("worktree ") == 1
 
 
-def test_files_the_checks_leave_are_removed_with_the_worktree(
+async def test_files_the_checks_leave_are_removed_with_the_worktree(
     repo: tuple[Path, str], scratch: Path
 ) -> None:
     root, _ = repo
     leave = "import pathlib; pathlib.Path('.venv').mkdir(); pathlib.Path('.venv/x').write_text('x')"
 
-    result = _check(repo, scratch, [[PYTHON, "-c", leave]])
+    result = await _check(repo, scratch, [[PYTHON, "-c", leave]])
 
     assert result.passed
     assert list(scratch.iterdir()) == []
     assert git(root, "worktree", "list", "--porcelain").count("worktree ") == 1
 
 
-def test_a_candidate_that_cannot_be_checked_out(repo: tuple[Path, str], scratch: Path) -> None:
-    result = _check(repo, scratch, [[PYTHON, "-c", "pass"]], candidate="0" * 40)
+async def test_a_candidate_that_cannot_be_checked_out(
+    repo: tuple[Path, str], scratch: Path
+) -> None:
+    result = await _check(repo, scratch, [[PYTHON, "-c", "pass"]], candidate="0" * 40)
 
     assert not result.passed
+    assert not result.ran
     assert "couldn't check out" in result.message
     assert list(scratch.iterdir()) == []
+
+
+async def test_a_workspace_that_cannot_be_removed_is_logged(
+    repo: tuple[Path, str], scratch: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    # A check leaves a directory beside the worktree that it then makes
+    # read-only, so its file can't be deleted.
+    stuck = (
+        "import os, pathlib; d = pathlib.Path('../../../stuck'); d.mkdir(); "
+        "(d / 'file').write_text('x'); os.chmod(d, 0o500)"
+    )
+    try:
+        with caplog.at_level(logging.WARNING, logger="lab.correctness"):
+            result = await _check(repo, scratch, [[PYTHON, "-c", stuck]])
+
+        assert result.passed
+        assert "couldn't remove" in caplog.text
+        assert str(Path("stuck") / "file") in caplog.text
+    finally:
+        for directory in scratch.glob("*/stuck"):
+            directory.chmod(0o700)

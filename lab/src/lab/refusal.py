@@ -1,4 +1,4 @@
-"""Refusals: a lab command stopping before it plays or records anything."""
+"""Refusals: a lab command stopping before it plays or records anything of its own."""
 
 from __future__ import annotations
 
@@ -14,23 +14,27 @@ Check = Literal[
     "lab-main",
     "source",
     "layout",
+    "tip",
     "checked-out",
     "unknown-commit",
     "base",
     "one-commit",
     "ledger",
     "rejected-ref",
+    "pending",
     "runner",
+    "worktree",
     "scope",
     "retry",
     "harness",
     "book",
     "correctness",
+    "environment",
 ]
 
 
 class Refused(Exception):
-    """A check failed before anything was played or recorded.
+    """A check failed before the command played or recorded anything of its own.
 
     Attributes:
         check: Which check refused.

@@ -62,13 +62,23 @@ class RefUpdate:
 
     Attributes:
         ref: The full ref name, such as ``refs/heads/lab/main``.
-        new: The commit it should point at.
+        new: The commit it should point at, or None to delete it.
         old: The commit it must point at now, or None if it must not exist.
     """
 
     ref: str
-    new: str
+    new: str | None
     old: str | None
+
+    def command(self) -> str:
+        """The line that makes this update in ``git update-ref --stdin``."""
+        if self.new is None:
+            if self.old is None:
+                raise ValueError(f"deleting {self.ref} needs the commit it points at")
+            return f"delete {self.ref} {self.old}"
+        if self.old is None:
+            return f"create {self.ref} {self.new}"
+        return f"update {self.ref} {self.new} {self.old}"
 
 
 class Repo(Protocol):
@@ -126,6 +136,10 @@ class Repo(Protocol):
         """Changed or untracked files under the given paths."""
         ...
 
+    def unwatched(self, paths: Sequence[str]) -> list[str]:
+        """Tracked files under the given paths whose changes git status doesn't show."""
+        ...
+
     def checked_out_branches(self) -> set[str]:
         """Every branch checked out in a worktree."""
         ...
@@ -140,6 +154,10 @@ class Repo(Protocol):
 
     def update_refs(self, updates: Sequence[RefUpdate], message: str) -> None:
         """Write refs in one transaction."""
+        ...
+
+    def check_updates(self, updates: Sequence[RefUpdate]) -> None:
+        """Check that a transaction would go through, and write nothing."""
         ...
 
 
@@ -199,6 +217,9 @@ class Git:
         environment = clean_environment()
         if env is not None:
             environment.update(env)
+        # Each command runs in a session of its own, so a Ctrl-C or a hangup
+        # sent to the lab's process group, as the lab stops, can't kill git
+        # half-way through recording what the lab is stopping for.
         try:
             return subprocess.run(
                 ["git", "-C", str(self.repo), *args],
@@ -210,10 +231,13 @@ class Git:
                 timeout=self._timeout_s,
                 env=environment,
                 check=False,
+                start_new_session=True,
+                stdin=subprocess.DEVNULL if stdin is None else None,
             )
-        except (subprocess.TimeoutExpired, OSError) as e:
-            # A hung or missing git is a failure the lab reports, like any
-            # other git error, rather than a crash after hours of games.
+        except (subprocess.TimeoutExpired, OSError, UnicodeError) as e:
+            # A hung or missing git, or text git can't be given, is a failure
+            # the lab reports, like any other git error, rather than a crash
+            # after hours of games.
             raise GitError(f"git {' '.join(args)} failed: {e}") from e
 
     def run(
@@ -303,9 +327,12 @@ class Git:
         """Every path that differs between two commits.
 
         Renames aren't detected, so a file moved between directories names
-        both its old and its new path.
+        both its old and its new path. A submodule counts too, whatever the
+        user's ``diff.ignoreSubmodules`` or a ``.gitmodules`` file says.
         """
-        output = self.run("diff", "--name-only", "--no-renames", "-z", old, new, "--")
+        output = self.run(
+            "diff", "--name-only", "--no-renames", "--ignore-submodules=none", "-z", old, new, "--"
+        )
         return [path for path in output.split("\0") if path]
 
     def _entry(self, commit: str, path: str) -> tuple[str, str] | None:
@@ -382,6 +409,20 @@ class Git:
         )
         return parse_status(output)
 
+    def unwatched(self, paths: Sequence[str]) -> list[str]:
+        """Tracked files under the given paths whose changes git status doesn't show.
+
+        They're flagged ``--skip-worktree`` (which ``ls-files -v`` tags ``S``)
+        or ``--assume-unchanged`` (tagged in lower case), as a local tweak to a
+        tracked file is often kept out of commits.
+        """
+        output = self.run("ls-files", "-v", "-z", "--", *paths)
+        return [
+            entry[2:]
+            for entry in output.split("\0")
+            if entry and (entry[0] == "S" or entry[0].islower())
+        ]
+
     def checked_out_branches(self) -> set[str]:
         """Every branch checked out in any of the repository's worktrees, as full ref names."""
         return parse_worktree_branches(self.run("worktree", "list", "--porcelain"))
@@ -446,12 +487,21 @@ class Git:
 
         Raises:
             GitError: If any ref doesn't hold its expected old value, which
-                includes a ref to be created that already exists.
+                includes a ref to be created that already exists, or another
+                ref is in the way of one to be created, as ``refs/lab/rejected``
+                is of ``refs/lab/rejected/1``.
         """
-        lines = [
-            f"create {u.ref} {u.new}" if u.old is None else f"update {u.ref} {u.new} {u.old}"
-            for u in updates
-        ]
-        self.run(
-            "update-ref", "-m", message, "--stdin", stdin="".join(f"{line}\n" for line in lines)
-        )
+        lines = "".join(f"{update.command()}\n" for update in updates)
+        self.run("update-ref", "-m", message, "--stdin", stdin=lines)
+
+    def check_updates(self, updates: Sequence[RefUpdate]) -> None:
+        """Check that a transaction would go through, as :meth:`update_refs`, and write nothing.
+
+        git prepares it, which locks each ref and so finds any ref in the
+        way, then aborts it.
+
+        Raises:
+            GitError: If it wouldn't go through.
+        """
+        lines = "".join(f"{update.command()}\n" for update in updates)
+        self.run("update-ref", "--stdin", stdin=f"start\n{lines}prepare\nabort\n")

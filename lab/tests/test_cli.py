@@ -13,9 +13,11 @@ import lab.cli as cli
 import pytest
 from lab.anchor import run_anchor
 from lab.attempt import AttemptRequest, run_attempt
-from lab.cli import Session, app, with_signals
+from lab.cli import Session, app, open_repo, with_signals
+from lab.git import Git
 from lab.lock import exclusive
 from lab.outcome import Outcome
+from lab.refusal import Refused
 from typer.testing import CliRunner
 
 from tests.doubles import World, broken, finished, make_world
@@ -81,6 +83,15 @@ class TestUsage:
             pytest.param(
                 ["attempt", "--repo", "r", "--base", "b", "--candidate", "c", "--hypothesis", " "],
                 id="blank-hypothesis",
+            ),
+            pytest.param(
+                # Python decodes bytes in argv that aren't UTF-8, such as a
+                # Latin-1 é or a character cut in half, as lone surrogates.
+                [
+                    *("attempt", "--repo", "r", "--base", "b", "--candidate", "c"),
+                    *("--hypothesis", "caf\udce9 first"),
+                ],
+                id="hypothesis-not-utf-8",
             ),
             pytest.param(
                 ["attempt", "--base", "b", "--candidate", "c", "--hypothesis", "h"], id="r"
@@ -307,6 +318,44 @@ class TestInit:
         assert json.loads(result.stdout)["check"] == "repo"
 
 
+class TestOpenRepo:
+    def test_the_top_level_spelt_another_way_is_the_repository(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # On a case-insensitive filesystem, as macOS's is by default, git spells
+        # the top-level directory in its case on disk, whatever case --repo used.
+        repo = tmp_path / "repo"
+        (repo / "sub").mkdir(parents=True)
+        as_git_spells_it = repo / "sub" / ".."
+
+        def toplevel(self: Git) -> Path:
+            return as_git_spells_it
+
+        monkeypatch.setattr(Git, "toplevel", toplevel)
+
+        opened = open_repo(repo)
+
+        assert isinstance(opened, Git)
+        assert opened.repo == as_git_spells_it
+
+    def test_a_subdirectory_is_refused(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        repo = tmp_path / "repo"
+        (repo / "sub").mkdir(parents=True)
+
+        def toplevel(self: Git) -> Path:
+            return repo
+
+        monkeypatch.setattr(Git, "toplevel", toplevel)
+
+        with pytest.raises(Refused) as refused:
+            open_repo(repo / "sub")
+
+        assert refused.value.check == "repo"
+        assert "top-level" in refused.value.message
+
+
 class TestReport:
     def test_prints_the_report(self, monkeypatch: pytest.MonkeyPatch) -> None:
         git = FakeRepo()
@@ -335,6 +384,7 @@ class TestReport:
         assert json.loads(result.stdout)["check"] == "lab-main"
 
 
+@pytest.mark.asyncio
 class TestSignals:
     """Each test signals pytest itself, and only after checking a handler is in place."""
 
@@ -343,7 +393,7 @@ class TestSignals:
         return signal.getsignal(sig) not in (signal.SIG_DFL, signal.SIG_IGN, None)
 
     @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT, signal.SIGHUP])
-    def test_a_signal_sets_the_stop_request(self, sig: signal.Signals) -> None:
+    async def test_a_signal_sets_the_stop_request(self, sig: signal.Signals) -> None:
         if signal.getsignal(sig) == signal.SIG_IGN:
             pytest.skip(f"pytest itself runs ignoring {sig.name}, as under nohup")
 
@@ -359,12 +409,14 @@ class TestSignals:
             await asyncio.wait_for(stop.wait(), 5)
             return Outcome("failed", "stopped")
 
-        outcome = asyncio.run(with_signals(work))
+        outcome = await with_signals(work)
 
         assert outcome.kind == "failed"
 
     @pytest.mark.parametrize("command", ["attempt", "anchor"])
-    def test_a_signal_during_the_checks_starts_nothing(self, tmp_path: Path, command: str) -> None:
+    async def test_a_signal_during_the_checks_starts_nothing(
+        self, tmp_path: Path, command: str
+    ) -> None:
         """A signal sent while the lab runs its git checks, before anything awaits, still counts.
 
         asyncio sets the stop request only when its loop next runs, so the lab
@@ -389,7 +441,7 @@ class TestSignals:
                 return await run_attempt(world.lab, request, stop)
             return await run_anchor(world.lab, stop)
 
-        outcome = asyncio.run(with_signals(work))
+        outcome = await with_signals(work)
 
         assert sent == [True]
         assert (outcome.kind, outcome.entry) == ("failed", None)
@@ -397,7 +449,7 @@ class TestSignals:
         assert world.runner.requests == []
         assert world.git.refs["refs/heads/lab/main"] == world.base
 
-    def test_a_signal_at_the_end_of_the_checks_starts_no_sprt(self, tmp_path: Path) -> None:
+    async def test_a_signal_at_the_end_of_the_checks_starts_no_sprt(self, tmp_path: Path) -> None:
         """A signal sent as step 4 ends, with nothing awaited since, stops the attempt.
 
         The checks pass, and the fake doesn't await, so only the lab's own
@@ -416,23 +468,23 @@ class TestSignals:
                 world.lab, AttemptRequest("h", world.base, world.candidate), stop
             )
 
-        outcome = asyncio.run(with_signals(work))
+        outcome = await with_signals(work)
 
         assert (outcome.kind, outcome.entry) == ("failed", None)
         assert world.check.calls == [world.candidate]
         assert world.runner.requests == []
         assert world.git.refs["refs/heads/lab/main"] == world.base
 
-    def test_handlers_are_removed_afterwards(self) -> None:
+    async def test_handlers_are_removed_afterwards(self) -> None:
         async def work(stop: asyncio.Event) -> Outcome:
             return Outcome("accepted", "done")
 
         before = signal.getsignal(signal.SIGTERM)
-        asyncio.run(with_signals(work))
+        await with_signals(work)
 
         assert signal.getsignal(signal.SIGTERM) == before
 
-    def test_handlers_go_when_the_work_ends_not_when_the_loop_closes(self) -> None:
+    async def test_handlers_go_when_the_work_ends_not_when_the_loop_closes(self) -> None:
         async def work(stop: asyncio.Event) -> Outcome:
             return Outcome("accepted", "done")
 
@@ -440,18 +492,29 @@ class TestSignals:
             await with_signals(work)
             return signal.getsignal(signal.SIGTERM)
 
-        assert asyncio.run(outer()) == signal.SIG_DFL
+        assert await outer() == signal.SIG_DFL
 
-    def test_an_ignored_hangup_stays_ignored(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        previous = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    @pytest.mark.parametrize(
+        "sig",
+        [
+            pytest.param(signal.SIGHUP, id="hangup-as-under-nohup"),
+            pytest.param(signal.SIGINT, id="interrupt-as-a-scripts-background-job"),
+            pytest.param(signal.SIGTERM, id="terminate"),
+        ],
+    )
+    async def test_a_signal_ignored_at_the_start_stays_ignored(self, sig: signal.Signals) -> None:
+        previous = signal.signal(sig, signal.SIG_IGN)
         try:
 
             async def work(stop: asyncio.Event) -> Outcome:
-                assert signal.getsignal(signal.SIGHUP) == signal.SIG_IGN
+                assert signal.getsignal(sig) == signal.SIG_IGN, f"{sig.name} is handled"
+                os.kill(os.getpid(), sig)
+                await asyncio.sleep(0.05)
+                assert not stop.is_set()
                 return Outcome("accepted", "done")
 
-            asyncio.run(with_signals(work))
+            await with_signals(work)
 
-            assert signal.getsignal(signal.SIGHUP) == signal.SIG_IGN
+            assert signal.getsignal(sig) == signal.SIG_IGN
         finally:
-            signal.signal(signal.SIGHUP, previous)
+            signal.signal(sig, previous)

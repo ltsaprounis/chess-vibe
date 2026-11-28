@@ -11,9 +11,9 @@ read checks both, so a ledger that lost or reordered a line is refused rather
 than trusted.
 
 An attempt is recorded once its candidate has reached the SPRT, and an
-anchor run once its first match has started, whatever happens next. So the
-same engine code can't be tested again, or anchored again, in the hope of a
-better result.
+anchor run once its first match has started, whatever happens next, the lab
+dying included (see :mod:`lab.pending`). So the same engine code can't be
+tested again, or anchored again, in the hope of a better result.
 """
 
 from __future__ import annotations
@@ -223,7 +223,8 @@ class AnchorEntry(_Record):
         max_time_losses: Most games either side could lose on time in a match.
         config_sha256: The config file's SHA-256.
         matches: The matches played, random-engine first, then the
-            milestones, oldest first. A failed run stops at its failed match.
+            milestones, oldest first. A failed run stops at its failed match,
+            and one the lab never got to record has none.
         previous: The opponent the version had to be clearly stronger than:
             the newest milestone, or random-engine before there is one.
         outcome: ``milestone``, ``flagged``, or ``failed`` when a match failed
@@ -259,6 +260,8 @@ class AnchorEntry(_Record):
     def _milestone_only_when_frozen(self) -> Self:
         if (self.outcome == "milestone") != (self.milestone is not None):
             raise ValueError(f"a {self.outcome} run with milestone {self.milestone}")
+        if self.outcome != "failed" and not self.matches:
+            raise ValueError(f"a {self.outcome} run with no matches")
         return self
 
     @property

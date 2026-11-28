@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -138,6 +138,17 @@ def make_world(tmp_path: Path, *reports: RunReport, **config: Any) -> World:
     The repository directory holds what the lab looks for on disk: the
     runner's interpreter and the book.
     """
+    return make_world_with_engine_files(tmp_path, {}, *reports, **config)
+
+
+def make_world_with_engine_files(
+    tmp_path: Path, engine_files: Mapping[str, str], *reports: RunReport, **config: Any
+) -> World:
+    """Build a world as :func:`make_world` does, with more files in the engine.
+
+    ``engine_files`` adds them to the engine on main, and so on lab/main, by
+    their paths under the engine.
+    """
     repo = tmp_path / "repo"
     interpreter = repo / "sprt-runner" / ".venv" / "bin" / "python"
     interpreter.parent.mkdir(parents=True)
@@ -155,6 +166,7 @@ def make_world(tmp_path: Path, *reports: RunReport, **config: Any) -> World:
             "shared/lib.py": "s\n",
             "books/test.epd": BOOK_TEXT,
             "frontend/app.tsx": "ui\n",
+            **{f"engines/lab-engine/{name}": text for name, text in engine_files.items()},
         },
         message="main, with the baseline engine",
     )

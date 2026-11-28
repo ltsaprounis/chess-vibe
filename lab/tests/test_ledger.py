@@ -183,6 +183,20 @@ class TestRefusesACorruptLedger:
         with pytest.raises(LedgerError, match="line 1"):
             Ledger.parse(json.dumps(data) + "\n")
 
+    @pytest.mark.parametrize("milestone", [1, None], ids=["frozen", "flagged"])
+    def test_a_run_that_was_judged_has_matches(self, milestone: int | None) -> None:
+        data = json.loads(_line(anchor(1, milestone=milestone)))
+        data["matches"] = []
+
+        with pytest.raises(LedgerError, match=r"line 1.*no matches"):
+            Ledger.parse(json.dumps(data) + "\n")
+
+    def test_a_failed_run_may_have_no_matches(self) -> None:
+        # The lab doesn't know what a run it never got to record had played.
+        entry = anchor(1, milestone=None, outcome="failed", reasons=["unrecorded"], matches=[])
+
+        assert Ledger.parse(_line(entry) + "\n").entries == (entry,)
+
     def test_milestones_must_count_up_from_one(self) -> None:
         text = _line(anchor(1, milestone=2)) + "\n"
 

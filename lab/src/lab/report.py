@@ -7,9 +7,10 @@ Machine hours are wall-clock hours from each command's start to its record,
 since the lab runs one command at a time and each keeps the machine busy.
 
 It ends with warnings about what could make those results mislead: lab/main
-holding more than the engine and its ledger, an engine in the checkout that
-has never been on lab/main, and the harness, the book or the config changing
-between two entries.
+holding more than the engine and its ledger, or a tip the lab didn't make; a
+record a command left in ``refs/lab/pending``, not yet on lab/main; an engine
+in the checkout that has never been on lab/main; and the harness, the book or
+the config changing between two entries.
 
 The layout is fixed, so the researcher agent can read it as reliably as a
 person.
@@ -25,7 +26,14 @@ from lab.elo import describe_elo
 from lab.git import Repo
 from lab.layout import ENGINE_DIR, HARNESS_PATHS, LAB_MAIN_BRANCH
 from lab.ledger import LEDGER_PATH, AnchorEntry, AttemptEntry, Ledger, StageRecord
-from lab.preflight import lab_main_extras, list_paths, read_ledger, require_lab_main
+from lab.pending import pending_warning
+from lab.preflight import (
+    lab_main_extras,
+    lab_tip_problem,
+    list_paths,
+    read_ledger,
+    require_lab_main,
+)
 
 VERDICTS = ("accepted", "rejected", "failed")
 SECONDS_PER_HOUR = 3600.0
@@ -102,7 +110,7 @@ def _latest_anchor(anchors: list[AnchorEntry]) -> list[str]:
     else:
         result = f"{entry.outcome} ({', '.join(entry.reasons)})"
     lines = [f"Latest anchor run, {entry.id}: {LAB_MAIN_BRANCH} at {entry.version[:12]}, {result}"]
-    width = max(len(m.opponent) for m in entry.matches)
+    width = max((len(m.opponent) for m in entry.matches), default=0)
     for m in entry.matches:
         tally = f"W {m.wins} L {m.losses} D {m.draws}"
         reasons = f"  ({', '.join(m.reasons)})" if m.reasons else ""
@@ -249,6 +257,15 @@ def warnings(git: Repo, tip: str, ledger: Ledger) -> list[str]:
             f"{LAB_MAIN_BRANCH} holds files besides {ENGINE_DIR}/ and {LEDGER_PATH}: "
             f"{list_paths(extras)}. lab attempt and lab anchor refuse it."
         )
+    problem = lab_tip_problem(git, tip, ledger)
+    if problem is not None:
+        found.append(
+            f"{LAB_MAIN_BRANCH}'s tip, {tip[:12]}, isn't a commit the lab made: {problem}. "
+            "lab attempt and lab anchor refuse it."
+        )
+    pending = pending_warning(git, tip)
+    if pending is not None:
+        found.append(pending)
     unaccepted = _unaccepted_engine(git, tip, ledger)
     if unaccepted is not None:
         found.append(unaccepted)

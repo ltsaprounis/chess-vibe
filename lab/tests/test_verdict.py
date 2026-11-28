@@ -35,9 +35,9 @@ def _request(*, early_stop: bool = True, timeout_s: float = 30.0) -> RunRequest:
     )
 
 
-def _report(tmp_path: Path, process: FakeProcess, *, early_stop: bool = True) -> RunReport:
+async def _report(tmp_path: Path, process: FakeProcess, *, early_stop: bool = True) -> RunReport:
     driver = RunnerDriver(tmp_path, spawn=FakeSpawn(process), grace_s=0.05)
-    return asyncio.run(driver.run(_request(early_stop=early_stop, timeout_s=0.1), asyncio.Event()))
+    return await driver.run(_request(early_stop=early_stop, timeout_s=0.1), asyncio.Event())
 
 
 SPRT_CASES: list[Any] = [
@@ -85,7 +85,8 @@ SPRT_CASES: list[Any] = [
 @pytest.mark.parametrize(
     ("lines", "exit_code", "max_time_losses", "outcome", "reasons"), SPRT_CASES
 )
-def test_judge_sprt(
+@pytest.mark.asyncio
+async def test_judge_sprt(
     tmp_path: Path,
     lines: list[Line],
     exit_code: int,
@@ -93,15 +94,16 @@ def test_judge_sprt(
     outcome: str,
     reasons: tuple[str, ...],
 ) -> None:
-    report = _report(tmp_path, FakeProcess([fakes.start(), *lines], exit_code))
+    report = await _report(tmp_path, FakeProcess([fakes.start(), *lines], exit_code))
 
     judgement = judge_sprt(report, max_time_losses)
 
     assert (judgement.outcome, judgement.reasons) == (outcome, reasons)
 
 
-def test_a_run_stopped_at_its_time_limit_fails(tmp_path: Path) -> None:
-    report = _report(tmp_path, FakeProcess([fakes.start()], hang=True))
+@pytest.mark.asyncio
+async def test_a_run_stopped_at_its_time_limit_fails(tmp_path: Path) -> None:
+    report = await _report(tmp_path, FakeProcess([fakes.start()], hang=True))
 
     judgement = judge_sprt(report, 0)
 
@@ -109,33 +111,38 @@ def test_a_run_stopped_at_its_time_limit_fails(tmp_path: Path) -> None:
     assert "time limit" in judgement.message
 
 
-def test_a_run_stopped_by_a_signal_fails(tmp_path: Path) -> None:
+@pytest.mark.asyncio
+async def test_a_run_stopped_by_a_signal_fails(tmp_path: Path) -> None:
     process = FakeProcess([fakes.start()], hang=True, on_terminate=[fakes.interrupted(4)])
     driver = RunnerDriver(tmp_path, spawn=FakeSpawn(process), grace_s=0.05)
     stop = asyncio.Event()
     stop.set()
 
-    report = asyncio.run(driver.run(_request(), stop))
+    report = await driver.run(_request(), stop)
     judgement = judge_sprt(report, 0)
 
     assert (judgement.outcome, judgement.reasons) == ("fail", ("interrupted",))
 
 
 class TestMessages:
-    def _judge(self, tmp_path: Path, line: Line, max_time_losses: int = 0) -> Judgement:
-        return judge_sprt(_report(tmp_path, FakeProcess([fakes.start(), line])), max_time_losses)
+    async def _judge(self, tmp_path: Path, line: Line, max_time_losses: int = 0) -> Judgement:
+        return judge_sprt(
+            await _report(tmp_path, FakeProcess([fakes.start(), line])), max_time_losses
+        )
 
-    def test_a_pass_gives_the_decision_and_the_tally(self, tmp_path: Path) -> None:
+    @pytest.mark.asyncio
+    async def test_a_pass_gives_the_decision_and_the_tally(self, tmp_path: Path) -> None:
         line = fakes.complete("H1", wins=50, losses=30, draws=20, llr=2.96)
 
-        message = self._judge(tmp_path, line).message
+        message = (await self._judge(tmp_path, line)).message
 
         assert message == "H1 after 100 games: W 50 L 30 D 20, LLR 2.96"
 
-    def test_each_reason_is_explained(self, tmp_path: Path) -> None:
+    @pytest.mark.asyncio
+    async def test_each_reason_is_explained(self, tmp_path: Path) -> None:
         line = fakes.complete("H0", engine_crash=2, errors=1, timeout=3, llr=-2.95)
 
-        message = self._judge(tmp_path, line, max_time_losses=1).message
+        message = (await self._judge(tmp_path, line, max_time_losses=1)).message
 
         assert message.startswith("H0 after 100 games")
         assert "2 games ended in engine_crash" in message
@@ -143,13 +150,15 @@ class TestMessages:
         assert "3 games lost on time, more than the 1 allowed" in message
         assert "SPRT accepted H0" in message
 
-    def test_inconclusive_is_explained(self, tmp_path: Path) -> None:
-        message = self._judge(tmp_path, fakes.complete("inconclusive")).message
+    @pytest.mark.asyncio
+    async def test_inconclusive_is_explained(self, tmp_path: Path) -> None:
+        message = (await self._judge(tmp_path, fakes.complete("inconclusive"))).message
 
         assert "no SPRT decision by the game limit" in message
 
-    def test_a_failure_quotes_the_runner(self, tmp_path: Path) -> None:
-        report = _report(tmp_path, FakeProcess([fakes.error("engine build failed")], 1))
+    @pytest.mark.asyncio
+    async def test_a_failure_quotes_the_runner(self, tmp_path: Path) -> None:
+        report = await _report(tmp_path, FakeProcess([fakes.error("engine build failed")], 1))
 
         message = judge_sprt(report, 0).message
 
@@ -173,7 +182,8 @@ MATCH_CASES: list[Any] = [
 @pytest.mark.parametrize(
     ("lines", "exit_code", "max_time_losses", "outcome", "reasons"), MATCH_CASES
 )
-def test_judge_match(
+@pytest.mark.asyncio
+async def test_judge_match(
     tmp_path: Path,
     lines: list[Line],
     exit_code: int,
@@ -182,7 +192,7 @@ def test_judge_match(
     reasons: tuple[str, ...],
 ) -> None:
     process = FakeProcess([fakes.start(), *lines], exit_code)
-    report = _report(tmp_path, process, early_stop=False)
+    report = await _report(tmp_path, process, early_stop=False)
 
     judgement = judge_match(report, max_time_losses)
 
