@@ -12,12 +12,13 @@ flags, 3 refused, 4 rejected or flagged, 5 failed, and 1 only for a crash of
 the lab itself. ``lab report`` prints the report, or a refusal's JSON line
 with exit code 3.
 
-SIGTERM, SIGINT and SIGHUP stop a command cleanly: the runner is stopped,
-and an attempt that had reached the SPRT, or an anchor run that had started a
-match, is recorded as failed. A signal the command started ignoring stays
-ignored, as SIGHUP does under nohup and SIGINT does for a script's background
-job. If the lab dies instead, the next command records it (see
-:mod:`lab.pending`).
+SIGTERM, SIGINT and SIGHUP stop ``lab attempt`` and ``lab anchor`` cleanly:
+the runner is stopped, and an attempt that had reached the SPRT, or an anchor
+run that had started a match, is recorded as failed. A signal the command
+started ignoring stays ignored, as SIGHUP does under nohup and SIGINT does
+for a script's background job. If the lab dies instead, the next command
+records it (see :mod:`lab.pending`). ``lab init`` finishes writing lab/main
+first.
 """
 
 from __future__ import annotations
@@ -101,7 +102,14 @@ def open_repo(path: Path) -> Repo:
         top = Git(resolved).toplevel()
     except GitError as e:
         raise Refused("repo", f"--repo {path} isn't in a git repository: {e}") from e
-    if not top.samefile(resolved):
+    try:
+        same = top.samefile(resolved)
+    except OSError as e:
+        raise Refused(
+            "repo",
+            f"--repo {path}: git names the top-level directory {top}, which can't be read: {e}",
+        ) from e
+    if not same:
         raise Refused(
             "repo", f"--repo must be the repository's top-level directory, {top}, not {path}"
         )

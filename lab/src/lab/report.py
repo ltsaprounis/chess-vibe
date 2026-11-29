@@ -26,12 +26,13 @@ from lab.elo import describe_elo
 from lab.git import Repo
 from lab.layout import ENGINE_DIR, HARNESS_PATHS, LAB_MAIN_BRANCH
 from lab.ledger import LEDGER_PATH, AnchorEntry, AttemptEntry, Ledger, StageRecord
-from lab.pending import pending_warning
+from lab.pending import moved_onto_pending, pending_warning
 from lab.preflight import (
     lab_main_extras,
     lab_tip_problem,
     list_paths,
     read_ledger,
+    recorded_problem,
     require_lab_main,
 )
 
@@ -257,7 +258,13 @@ def warnings(git: Repo, tip: str, ledger: Ledger) -> list[str]:
             f"{LAB_MAIN_BRANCH} holds files besides {ENGINE_DIR}/ and {LEDGER_PATH}: "
             f"{list_paths(extras)}. lab attempt and lab anchor refuse it."
         )
-    problem = lab_tip_problem(git, tip, ledger)
+    moved = recorded_problem(git, tip)
+    # Moved by hand onto refs/lab/pending's record, which the next command
+    # finishes recording, as the pending warning below says.
+    onto_pending = moved_onto_pending(git, tip)
+    if moved is not None and not onto_pending:
+        found.append(f"{moved}. lab attempt and lab anchor refuse it.")
+    problem = None if moved is not None else lab_tip_problem(git, tip, ledger)
     if problem is not None:
         found.append(
             f"{LAB_MAIN_BRANCH}'s tip, {tip[:12]}, isn't a commit the lab made: {problem}. "

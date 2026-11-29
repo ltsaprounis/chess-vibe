@@ -8,7 +8,14 @@ from typing import Any
 
 import lab.git
 import pytest
-from lab.git import Git, GitError, parse_ls_tree, parse_status, parse_worktree_branches
+from lab.git import (
+    Git,
+    GitError,
+    parse_ls_tree,
+    parse_status,
+    parse_worktree_branches,
+    parse_worktree_paths,
+)
 
 
 class TestFailuresToRun:
@@ -62,18 +69,25 @@ class TestParseStatus:
         assert parse_status("") == []
 
 
+# As ``git worktree list --porcelain -z`` prints it: each line ends with a NUL.
+_WORKTREES = (
+    "worktree /repo\0HEAD 1111\0branch refs/heads/main\0\0"
+    "worktree /wt\0HEAD 2222\0detached\0\0"
+    "worktree /odd\rname\nhere\0HEAD 3333\0branch refs/heads/lab/main\0locked\0\0"
+)
+
+
 class TestParseWorktreeBranches:
     def test_branches_only(self) -> None:
-        output = (
-            "worktree /repo\nHEAD 1111\nbranch refs/heads/main\n\n"
-            "worktree /wt\nHEAD 2222\ndetached\n\n"
-            "worktree /lab\nHEAD 3333\nbranch refs/heads/lab/main\nlocked\n\n"
-        )
-
-        assert parse_worktree_branches(output) == {"refs/heads/main", "refs/heads/lab/main"}
+        assert parse_worktree_branches(_WORKTREES) == {"refs/heads/main", "refs/heads/lab/main"}
 
     def test_a_bare_repository(self) -> None:
-        assert parse_worktree_branches("worktree /repo.git\nbare\n\n") == set()
+        assert parse_worktree_branches("worktree /repo.git\0bare\0\0") == set()
+
+
+class TestParseWorktreePaths:
+    def test_paths_whatever_they_hold(self) -> None:
+        assert parse_worktree_paths(_WORKTREES) == ["/repo", "/wt", "/odd\rname\nhere"]
 
 
 class TestParseLsTree:

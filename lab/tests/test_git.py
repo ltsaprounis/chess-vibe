@@ -3,11 +3,19 @@
 from __future__ import annotations
 
 import os
+import re
+import shlex
+import shutil
 import sys
+import tempfile
+import threading
 from pathlib import Path
 
+import lab.git as lab_git
 import pytest
 from lab.git import Git, GitError, RefUpdate
+from lab.preflight import harness_state, require_lockable
+from lab.refusal import Refused
 
 from tests.repos import commit_files, git, init_repo
 
@@ -66,6 +74,18 @@ class TestLookups:
 
         assert lab.head() == git(repo, "rev-parse", "HEAD").strip()
         assert lab.toplevel() == repo.resolve()
+
+    @pytest.mark.parametrize("end", [" ", "\t"])
+    def test_paths_whose_names_end_in_whitespace(self, tmp_path: Path, end: str) -> None:
+        # git ends each path with a newline, and only the newline is git's.
+        work = tmp_path / f"work{end}"
+        work.mkdir()
+        store = tmp_path / f"store{end}"
+        git(work, "init", "-q", f"--separate-git-dir={store}")
+        lab = Git(work)
+
+        assert lab.toplevel() == work.resolve()
+        assert lab.common_dir() == store.resolve()
 
     def test_common_dir_is_shared_by_worktrees(self, repo: Path, tmp_path: Path) -> None:
         linked = tmp_path / "linked"
@@ -273,6 +293,31 @@ class TestDirty:
     def test_a_clean_tree(self, repo: Path) -> None:
         assert Git(repo).dirty(["shared", "sprt-runner"]) == []
 
+    @pytest.mark.parametrize(
+        "setting",
+        [
+            pytest.param("config", id="diff.ignoreSubmodules"),
+            pytest.param("gitmodules", id="gitmodules-ignore"),
+        ],
+    )
+    def test_a_changed_submodule_counts_whatever_the_settings(
+        self, repo: Path, setting: str
+    ) -> None:
+        # Its checkout has moved on from the commit the repository records.
+        sub = init_repo(repo / "sprt-runner" / "sub")
+        recorded = commit_files(sub, {"f": "1\n"}, "one")
+        commit_files(sub, {"f": "2\n"}, "two")
+        git(repo, "update-index", "--add", "--cacheinfo", f"160000,{recorded},sprt-runner/sub")
+        commit_files(repo, {}, "add a submodule")
+        if setting == "config":
+            git(repo, "config", "diff.ignoreSubmodules", "all")
+        else:
+            (repo / ".gitmodules").write_text(
+                '[submodule "sub"]\n\tpath = sprt-runner/sub\n\turl = ./sub\n\tignore = all\n'
+            )
+
+        assert Git(repo).dirty(["sprt-runner"]) == ["sprt-runner/sub"]
+
     def test_lists_changes_under_the_paths_only(self, repo: Path) -> None:
         (repo / "shared/lib.py").write_text("edited\n")
         (repo / "shared/new.py").write_text("new\n")
@@ -302,6 +347,20 @@ class TestDirty:
         git(repo, "update-index", "--no-skip-worktree", "shared/lib.py")
         assert lab.unwatched(["shared"]) == []
 
+    def test_the_harness_refusal_says_how_to_clear_both_flags(self, repo: Path) -> None:
+        # Run as the refusal gives them, its commands clear both flags.
+        git(repo, "update-index", "--skip-worktree", "shared/lib.py")
+        git(repo, "update-index", "--assume-unchanged", "shared/lib.py")
+        with pytest.raises(Refused) as refused:
+            harness_state(Git(repo), repo, "book.epd")
+        commands = re.findall(r"`(git [^`]*)`", refused.value.message)
+
+        assert commands
+        for command in commands:
+            git(repo, *shlex.split(command.replace("<file>", "shared/lib.py"))[1:])
+
+        assert Git(repo).unwatched(["shared"]) == []
+
 
 class TestLeavesTheIndexAlone:
     def test_status_does_not_rewrite_the_index(self, repo: Path) -> None:
@@ -325,6 +384,17 @@ class TestWorktrees:
         git(repo, "worktree", "add", "-q", "--detach", str(tmp_path / "detached"), "HEAD")
 
         assert Git(repo).checked_out_branches() == {"refs/heads/main", "refs/heads/lab/main"}
+
+    def test_worktree_paths_whose_names_hold_a_carriage_return(
+        self, repo: Path, tmp_path: Path
+    ) -> None:
+        # git ends each line of its porcelain output with a newline, but a path
+        # can hold other characters that Python's splitlines counts as line ends.
+        odd = tmp_path / "odd\rname"
+        git(repo, "worktree", "add", "-q", "--detach", str(odd), "HEAD")
+        shutil.rmtree(odd)
+
+        assert odd.resolve() in {Path(p).resolve() for p in Git(repo).worktree_paths()}
 
     def test_add_and_remove_a_detached_worktree(self, repo: Path, tmp_path: Path) -> None:
         base = git(repo, "rev-parse", "HEAD").strip()
@@ -398,6 +468,18 @@ class TestWriting:
         commit = Git(repo).commit_subtree("HEAD", "engines/lab-engine", "start\n")
 
         assert git(repo, "cat-file", "-p", commit).count("gpgsig") == 0
+
+    def test_a_temporary_directory_that_cannot_be_made(
+        self, repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # A full disk, or a TMPDIR that's gone, as the lab writes its record.
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "gone"))
+        lab = Git(repo)
+
+        with pytest.raises(GitError, match="temporary directory"):
+            lab.commit_file("HEAD", "lab/ledger.jsonl", "x\n", "record")
+        with pytest.raises(GitError, match="temporary directory"):
+            lab.commit_subtree("HEAD", "engines/lab-engine", "start\n")
 
     def test_commit_subtree_of_a_missing_directory_fails(self, repo: Path) -> None:
         with pytest.raises(GitError, match="read-tree"):
@@ -505,6 +587,48 @@ class TestEnvironment:
         assert int(session) != os.getsid(0)
         assert no_input == "True"
 
+    def test_messages_git_prints_in_another_encoding(
+        self, repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Translated for a locale, git's messages on stderr needn't be UTF-8: a
+        # warning doesn't fail the command, and an error keeps what can be read.
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        stand_in = bin_dir / "git"
+        stand_in.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "sys.stderr.buffer.write(b'warnung: \\xfcber\\n')\n"
+            "print('out')\n"
+            "sys.exit(int(sys.argv[-1]))\n"
+        )
+        stand_in.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+        lab = Git(repo)
+
+        assert lab.run("status", "0") == "out\n"
+        with pytest.raises(GitError, match="warnung"):
+            lab.run("status", "1")
+
+    def test_is_symbolic_names_gits_error(
+        self, repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # An exit other than 0 or 1 is an error, quoted in whatever language git uses.
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        stand_in = bin_dir / "git"
+        stand_in.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "sys.stderr.write('fatal: the stand-in failed\\n')\n"
+            "sys.exit(128)\n"
+        )
+        stand_in.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+
+        with pytest.raises(GitError, match="the stand-in failed"):
+            Git(repo).is_symbolic("refs/lab/pending")
+
     def test_text_git_cannot_take_is_a_git_error(self, repo: Path) -> None:
         # A lone surrogate, as Python decodes bytes in argv that aren't UTF-8.
         with pytest.raises(GitError, match="git hash-object"):
@@ -560,3 +684,95 @@ class TestRefTransactions:
             Git(repo).check_updates([RefUpdate(created, head, None)])
 
         assert git(repo, "for-each-ref", "--format=%(refname)", "refs/lab").split() == [existing]
+
+    def test_a_ref_given_its_own_value_is_verified_and_left_alone(self, repo: Path) -> None:
+        head = git(repo, "rev-parse", "HEAD").strip()
+        moved = commit_files(repo, {"a.txt": "a\n"})
+        git(repo, "update-ref", "refs/heads/lab/main", head)
+        lab = Git(repo)
+
+        lab.update_refs([RefUpdate("refs/heads/lab/main", head, head)], "lab")
+
+        with pytest.raises(GitError):
+            lab.update_refs([RefUpdate("refs/heads/lab/main", moved, moved)], "lab")
+        assert git(repo, "rev-parse", "refs/heads/lab/main").strip() == head
+        assert "lab" not in git(repo, "reflog", "--format=%gs", "refs/heads/lab/main")
+
+    def test_a_symbolic_ref_is_deleted_itself_never_what_it_points_at(self, repo: Path) -> None:
+        head = git(repo, "rev-parse", "HEAD").strip()
+        git(repo, "update-ref", "refs/heads/lab/main", head)
+        git(repo, "symbolic-ref", "refs/lab/pending", "refs/heads/lab/main")
+        lab = Git(repo)
+        assert lab.is_symbolic("refs/lab/pending")
+        assert not lab.is_symbolic("refs/heads/lab/main")
+
+        lab.update_refs([RefUpdate("refs/lab/pending", None, head)], "lab")
+
+        assert git(repo, "rev-parse", "refs/heads/lab/main").strip() == head
+        assert not lab.is_symbolic("refs/lab/pending")
+
+    def test_update_refs_waits_out_a_lock_another_git_holds_briefly(self, repo: Path) -> None:
+        head = git(repo, "rev-parse", "HEAD").strip()
+        moved = commit_files(repo, {"a.txt": "a\n"})
+        git(repo, "update-ref", "refs/heads/lab/main", head)
+        lock = repo / ".git" / "refs" / "heads" / "lab" / "main.lock"
+        lock.write_text("")
+        releaser = threading.Timer(0.5, lock.unlink)
+        releaser.start()
+        try:
+            Git(repo).update_refs([RefUpdate("refs/heads/lab/main", moved, head)], "lab")
+        finally:
+            releaser.join()
+
+        assert git(repo, "rev-parse", "refs/heads/lab/main").strip() == moved
+
+    def test_worktree_paths_include_ones_deleted_by_hand(self, repo: Path, tmp_path: Path) -> None:
+        kept, gone = tmp_path / "kept", tmp_path / "gone"
+        git(repo, "worktree", "add", "-q", "--detach", str(kept), "HEAD")
+        git(repo, "worktree", "add", "-q", "--detach", str(gone), "HEAD")
+        shutil.rmtree(gone)
+
+        paths = {Path(p).resolve() for p in Git(repo).worktree_paths()}
+
+        assert {kept.resolve(), gone.resolve(), repo.resolve()} <= paths
+
+    def test_entries_name_a_directorys_children_with_their_modes(self, repo: Path) -> None:
+        (repo / "engines" / "lab-engine" / "src").mkdir(parents=True)
+        (repo / "engines" / "lab-engine" / "src" / "a.py").write_text("a\n")
+        (repo / "engines" / "lab-engine" / "pyproject.toml").symlink_to("../elsewhere.toml")
+        git(repo, "add", "-A")
+        commit = commit_files(repo, {}, "entries")
+
+        assert Git(repo).entries(commit, "engines/lab-engine") == [
+            ("engine.py", "100644"),
+            ("pyproject.toml", "120000"),
+            ("src", "040000"),
+        ]
+
+    def test_a_held_packed_refs_lock_is_found_by_a_dry_run_of_the_deletes(
+        self, repo: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # A delete takes packed-refs.lock, which a git killed while holding it
+        # leaves behind. A create doesn't, so only a dry run of the deletes finds it.
+        head = git(repo, "rev-parse", "HEAD").strip()
+        git(repo, "update-ref", "refs/heads/lab/main", head)
+        git(repo, "update-ref", "refs/lab/recorded", head)
+        brief = ("-c", "core.filesRefLockTimeout=100", "-c", "core.packedRefsTimeout=100")
+        monkeypatch.setattr(lab_git, "_REF_LOCK_WAIT", brief)
+        lock = repo / ".git" / "packed-refs.lock"
+        lock.write_text("")
+        lab = Git(repo)
+        lab.check_updates([RefUpdate("refs/lab/pending", head, None)])
+
+        with pytest.raises(Refused) as refused:
+            require_lockable(lab, head)
+
+        assert refused.value.check == "ref-lock"
+        assert "packed-refs.lock" in refused.value.message
+        lock.unlink()
+        require_lockable(lab, head)
+        assert git(repo, "rev-parse", "refs/heads/lab/main", "refs/lab/recorded").split() == [
+            head,
+            head,
+        ]
+        assert "refs/lab/pending" not in git(repo, "for-each-ref", "--format=%(refname)")

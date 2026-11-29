@@ -224,7 +224,7 @@ def _lab_repo() -> tuple[FakeRepo, str, str]:
     )
     git.head_commit = head
     root = git.commit_subtree(head, ENGINE_DIR, "start")
-    git.refs[LAB_MAIN] = root
+    git.refs[LAB_MAIN] = git.refs["refs/lab/recorded"] = root
     return git, head, root
 
 
@@ -263,9 +263,8 @@ class TestWarnings:
         assert _warnings(git) == [
             "lab/main holds files besides engines/lab-engine/ and lab/ledger.jsonl: "
             "engines.json, notes.md. lab attempt and lab anchor refuse it.",
-            f"lab/main's tip, {tip[:12]}, isn't a commit the lab made: it has no ledger "
-            "entries, so it should be the commit `lab init` started lab/main with, which has "
-            "no parent, but it has one. lab attempt and lab anchor refuse it.",
+            f"lab/main is at {tip[:12]}, but the lab's last record is {root[:12]}: it was "
+            "moved by hand. lab attempt and lab anchor refuse it.",
         ]
 
     def test_a_tip_the_lab_did_not_make(self) -> None:
@@ -273,16 +272,35 @@ class TestWarnings:
         tuned = git.add_commit({f"{ENGINE_DIR}/engine.py": "hand-tuned\n"}, [root])
         git.refs[LAB_MAIN] = tuned
 
+        assert _warnings(git) == [
+            f"lab/main is at {tuned[:12]}, but the lab's last record is {root[:12]}: it was "
+            "moved by hand. lab attempt and lab anchor refuse it."
+        ]
+
+    def test_a_record_and_lab_main_both_moved_by_hand(self) -> None:
+        git, _, root = _lab_repo()
+        tuned = git.add_commit({f"{ENGINE_DIR}/engine.py": "hand-tuned\n"}, [root])
+        git.refs[LAB_MAIN] = git.refs["refs/lab/recorded"] = tuned
+
         (warning,) = _warnings(git)
 
         assert warning.startswith(f"lab/main's tip, {tuned[:12]}, isn't a commit the lab made")
+        assert warning.endswith("lab attempt and lab anchor refuse it.")
+
+    def test_without_the_ref_to_the_labs_last_record(self) -> None:
+        git, _, _ = _lab_repo()
+        del git.refs["refs/lab/recorded"]
+
+        (warning,) = _warnings(git)
+
+        assert "refs/lab/recorded" in warning
         assert warning.endswith("lab attempt and lab anchor refuse it.")
 
     def test_a_record_left_for_the_next_command(self) -> None:
         git, _, root = _lab_repo()
         record_attempt(git, attempt(1, verdict="failed", reasons=["unrecorded"], stages=[]))
         git.refs["refs/lab/pending"] = git.refs[LAB_MAIN]
-        git.refs[LAB_MAIN] = root
+        git.refs[LAB_MAIN] = git.refs["refs/lab/recorded"] = root
 
         assert _warnings(git) == [
             "refs/lab/pending holds the record of attempt 1 as failed: either it's still "
@@ -300,7 +318,7 @@ class TestWarnings:
         (warning,) = _warnings(git)
 
         assert warning.startswith("refs/lab/pending holds the record of attempt 1 as failed, but")
-        assert "which has moved" in warning
+        assert "it doesn't build on the lab's last record" in warning
         assert warning.endswith("lab attempt and lab anchor refuse until it's sorted out.")
 
     def test_a_pending_ref_at_a_missing_commit(self) -> None:
@@ -311,6 +329,58 @@ class TestWarnings:
 
         assert warning.startswith("refs/lab/pending holds the record of a lab command as failed")
         assert "it can't be read" in warning
+
+    def test_lab_main_moved_onto_a_record_left_for_the_next_command(self) -> None:
+        git, _, root = _lab_repo()
+        record_attempt(git, attempt(1, verdict="failed", reasons=["unrecorded"], stages=[]))
+        git.refs["refs/lab/pending"] = git.refs[LAB_MAIN]
+        git.refs["refs/lab/recorded"] = root
+
+        assert _warnings(git) == [
+            "lab/main was moved onto refs/lab/pending's record of attempt 1 by hand: the next "
+            "lab attempt or lab anchor finishes recording it."
+        ]
+
+    def test_lab_main_on_a_record_left_pending_without_the_ref_to_the_last_record(self) -> None:
+        git, _, _ = _lab_repo()
+        record_attempt(git, attempt(1, verdict="failed", reasons=["unrecorded"], stages=[]))
+        git.refs["refs/lab/pending"] = git.refs[LAB_MAIN]
+        del git.refs["refs/lab/recorded"]
+
+        (warning,) = _warnings(git)
+
+        assert "refs/lab/recorded" in warning
+        assert "is missing" in warning
+        assert warning.endswith("lab attempt and lab anchor refuse it.")
+
+    def test_a_pending_ref_at_the_last_record_with_lab_main_moved_off_it(self) -> None:
+        git, _, root = _lab_repo()
+        git.refs["refs/lab/pending"] = root
+        tuned = git.add_commit({f"{ENGINE_DIR}/engine.py": "hand-tuned\n"}, [root])
+        git.refs[LAB_MAIN] = tuned
+
+        assert _warnings(git) == [
+            f"lab/main is at {tuned[:12]}, but the lab's last record is {root[:12]}: it was "
+            "moved by hand. lab attempt and lab anchor refuse it.",
+            f"refs/lab/pending points at the lab's last record, {root[:12]}, which already "
+            "records it: once lab/main is back there, the next lab attempt or lab anchor "
+            "clears it.",
+        ]
+
+    def test_lab_main_moved_with_a_symbolic_pending_ref_to_it(self) -> None:
+        # git reads the ref through to lab/main's tip, but there's no record to finish.
+        git, _, root = _lab_repo()
+        tuned = git.add_commit({f"{ENGINE_DIR}/engine.py": "hand-tuned\n"}, [root])
+        git.refs[LAB_MAIN] = git.refs["refs/lab/pending"] = tuned
+        git.symbolic.add("refs/lab/pending")
+
+        moved, pending = _warnings(git)
+
+        assert moved == (
+            f"lab/main is at {tuned[:12]}, but the lab's last record is {root[:12]}: it was "
+            "moved by hand. lab attempt and lab anchor refuse it."
+        )
+        assert "it's a symbolic ref" in pending
 
     def test_a_pending_ref_at_lab_mains_tip(self) -> None:
         git, _, root = _lab_repo()

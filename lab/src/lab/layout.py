@@ -31,6 +31,12 @@ LAB_MAIN_BRANCH = "lab/main"
 # Where a candidate that wasn't accepted is kept, by its attempt's id.
 REJECTED_PREFIX = "refs/lab/rejected/"
 
+# The newest commit the lab recorded on lab/main, moved in the same transaction
+# as lab/main every time. lab/main must be exactly there: a lab/main moved by
+# hand, back past a record or forward onto a commit the lab didn't make, is
+# refused until it's put back.
+RECORDED_REF = "refs/lab/recorded"
+
 # Where an attempt or anchor run keeps, from its first run until it records
 # how it ended, the commit that records it as failed instead: if the lab is
 # killed or crashes first, the next command records it from there.

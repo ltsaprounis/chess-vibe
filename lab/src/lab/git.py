@@ -13,13 +13,18 @@ none.
 
 from __future__ import annotations
 
+import contextlib
+import logging
 import os
+import shutil
 import subprocess
 import tempfile
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
+
+logger = logging.getLogger(__name__)
 
 # Variables that make git use a repository, index or object store other than
 # the one ``-C`` names. A git hook, for one, runs with GIT_DIR set.
@@ -37,6 +42,22 @@ REPOSITORY_VARIABLES = (
 # How long one git command may take. They all take milliseconds, apart from
 # adding a worktree, which checks out every file.
 DEFAULT_TIMEOUT_S = 120.0
+
+# How long a ref transaction waits for a lock another git command holds, such
+# as packed-refs.lock while `git gc` packs refs, before it fails. git's own
+# defaults are a tenth of a second for a ref and a second for packed-refs.
+REF_LOCK_TIMEOUT_MS = 10_000
+
+
+# The options that make a ref transaction wait for a lock. Every transaction
+# also runs with --no-deref, so it never follows a symbolic ref: deleting a
+# symbolic refs/lab/pending would otherwise delete whatever it points at.
+_REF_LOCK_WAIT = (
+    "-c",
+    f"core.filesRefLockTimeout={REF_LOCK_TIMEOUT_MS}",
+    "-c",
+    f"core.packedRefsTimeout={REF_LOCK_TIMEOUT_MS}",
+)
 
 
 class GitError(Exception):
@@ -71,7 +92,12 @@ class RefUpdate:
     old: str | None
 
     def command(self) -> str:
-        """The line that makes this update in ``git update-ref --stdin``."""
+        """The line that makes this update in ``git update-ref --stdin``.
+
+        A ref given its own value as new and old is only verified.
+        """
+        if self.new is not None and self.new == self.old:
+            return f"verify {self.ref} {self.old}"
         if self.new is None:
             if self.old is None:
                 raise ValueError(f"deleting {self.ref} needs the commit it points at")
@@ -124,6 +150,10 @@ class Repo(Protocol):
         """Every file in a commit."""
         ...
 
+    def entries(self, commit: str, path: str) -> list[tuple[str, str]]:
+        """A directory's entries at a commit: each one's name and git file mode, sorted."""
+        ...
+
     def trees_in_history(self, tip: str, path: str) -> set[str]:
         """Every tree a directory has had in the commits reachable from ``tip``."""
         ...
@@ -144,6 +174,10 @@ class Repo(Protocol):
         """Every branch checked out in a worktree."""
         ...
 
+    def worktree_paths(self) -> list[str]:
+        """Every path git has as a worktree, whether or not it's still there."""
+        ...
+
     def commit_file(self, parent: str, path: str, content: str, message: str) -> str:
         """A new commit changing one file."""
         ...
@@ -154,6 +188,10 @@ class Repo(Protocol):
 
     def update_refs(self, updates: Sequence[RefUpdate], message: str) -> None:
         """Write refs in one transaction."""
+        ...
+
+    def is_symbolic(self, name: str) -> bool:
+        """Whether a ref is a symbolic ref, pointing at another ref."""
         ...
 
     def check_updates(self, updates: Sequence[RefUpdate]) -> None:
@@ -182,10 +220,19 @@ def parse_status(output: str) -> list[str]:
     return paths
 
 
+def parse_worktree_paths(output: str) -> list[str]:
+    """Read every worktree's path from ``git worktree list --porcelain -z``.
+
+    Each line ends with a NUL, so a path can hold any other character.
+    """
+    prefix = "worktree "
+    return [line[len(prefix) :] for line in output.split("\0") if line.startswith(prefix)]
+
+
 def parse_worktree_branches(output: str) -> set[str]:
-    """Read the branches checked out in any worktree from ``git worktree list --porcelain``."""
+    """Read the branches checked out in any worktree from ``git worktree list --porcelain -z``."""
     prefix = "branch "
-    return {line[len(prefix) :] for line in output.splitlines() if line.startswith(prefix)}
+    return {line[len(prefix) :] for line in output.split("\0") if line.startswith(prefix)}
 
 
 def parse_ls_tree(output: str) -> tuple[str, str] | None:
@@ -196,6 +243,30 @@ def parse_ls_tree(output: str) -> tuple[str, str] | None:
     info = entry.split("\t", 1)[0]
     _, kind, obj = info.split(" ")
     return kind, obj
+
+
+def _warn_unremoved(function: Callable[..., object], path: str, error: BaseException) -> None:
+    """Log what a cleanup couldn't delete, and let it go on with the rest."""
+    logger.warning("git: couldn't remove %s: %s", path, error)
+
+
+@contextlib.contextmanager
+def _scratch_index() -> Iterator[dict[str, str]]:
+    """An index file of the lab's own, in a new temporary directory, as git's environment.
+
+    Raises:
+        GitError: If the directory can't be made, as on a full disk, so a
+            caller recording a result reports it as it does any git failure.
+    """
+    try:
+        scratch = tempfile.mkdtemp(prefix="lab-index-")
+    except OSError as e:
+        raise GitError(f"couldn't make a temporary directory for git's index: {e}") from e
+    try:
+        yield {"GIT_INDEX_FILE": str(Path(scratch) / "index")}
+    finally:
+        # The commit is made by then: a directory left behind can't undo it.
+        shutil.rmtree(scratch, onexc=_warn_unremoved)
 
 
 class Git:
@@ -221,18 +292,26 @@ class Git:
         # sent to the lab's process group, as the lab stops, can't kill git
         # half-way through recording what the lab is stopping for.
         try:
-            return subprocess.run(
+            result = subprocess.run(
                 ["git", "-C", str(self.repo), *args],
                 cwd=self.repo,
-                input=stdin,
+                input=None if stdin is None else stdin.encode("utf-8"),
                 capture_output=True,
-                text=True,
-                encoding="utf-8",
                 timeout=self._timeout_s,
                 env=environment,
                 check=False,
                 start_new_session=True,
                 stdin=subprocess.DEVNULL if stdin is None else None,
+            )
+            # Decoded here, not in text mode, which would turn every \r into
+            # \n: a path git prints can hold a \r. stderr is only ever quoted,
+            # and git translates it into the locale's encoding, which needn't
+            # be UTF-8, so what can't be read doesn't fail the command.
+            return subprocess.CompletedProcess(
+                result.args,
+                result.returncode,
+                result.stdout.decode("utf-8"),
+                result.stderr.decode("utf-8", errors="replace"),
             )
         except (subprocess.TimeoutExpired, OSError, UnicodeError) as e:
             # A hung or missing git, or text git can't be given, is a failure
@@ -307,14 +386,20 @@ class Git:
         """The commit checked out, or None on an unborn branch."""
         return self._lookup("rev-parse", "--verify", "--quiet", "HEAD")
 
+    def _path(self, *args: str) -> Path:
+        """The path a command prints, which ends with git's newline and nothing else of git's.
+
+        A directory's name can end in a space or a tab, so only the newline goes.
+        """
+        return Path(self.run(*args).removesuffix("\n")).resolve()
+
     def toplevel(self) -> Path:
         """The top-level directory of the repository or worktree."""
-        return Path(self.run("rev-parse", "--show-toplevel").strip()).resolve()
+        return self._path("rev-parse", "--show-toplevel")
 
     def common_dir(self) -> Path:
         """The git directory every worktree of the repository shares."""
-        output = self.run("rev-parse", "--path-format=absolute", "--git-common-dir")
-        return Path(output.strip()).resolve()
+        return self._path("rev-parse", "--path-format=absolute", "--git-common-dir")
 
     def can_commit(self) -> bool:
         """Whether git has an author and committer identity to commit with."""
@@ -361,6 +446,21 @@ class Git:
         output = self.run("ls-tree", "-r", "-z", "--name-only", commit, "--")
         return [path for path in output.split("\0") if path]
 
+    def entries(self, commit: str, path: str) -> list[tuple[str, str]]:
+        """A directory's entries at a commit: each one's name and git file mode, sorted.
+
+        The mode is 040000 for a directory, 120000 for a symlink, and 100644
+        or 100755 for a file. Empty if there's no directory at that path.
+        """
+        prefix = f"{path}/"
+        output = self.run("ls-tree", "-z", commit, "--", prefix)
+        found: list[tuple[str, str]] = []
+        for entry in output.split("\0"):
+            if entry:
+                info, name = entry.split("\t", 1)
+                found.append((name.removeprefix(prefix), info.split(" ", 1)[0]))
+        return sorted(found)
+
     def trees_in_history(self, tip: str, path: str) -> set[str]:
         """Every tree a directory has had in the commits reachable from ``tip``.
 
@@ -394,7 +494,8 @@ class Git:
     def dirty(self, paths: Sequence[str]) -> list[str]:
         """Changed or untracked files under the given paths of the working tree.
 
-        Ignored files don't count.
+        Ignored files don't count. A changed submodule does, whatever the
+        user's ``diff.ignoreSubmodules`` or a ``.gitmodules`` file says.
         """
         # Without optional locks, status doesn't refresh and rewrite the
         # index, which a concurrent git command of the user's might hold.
@@ -404,6 +505,7 @@ class Git:
             "--porcelain=v1",
             "-z",
             "--untracked-files=all",
+            "--ignore-submodules=none",
             "--",
             *paths,
         )
@@ -423,9 +525,17 @@ class Git:
             if entry and (entry[0] == "S" or entry[0].islower())
         ]
 
+    def worktree_paths(self) -> list[str]:
+        """Every path git has as one of the repository's worktrees.
+
+        A worktree deleted by hand stays on the list, as prunable, until
+        ``git worktree prune``, and git won't add another at its path.
+        """
+        return parse_worktree_paths(self.run("worktree", "list", "--porcelain", "-z"))
+
     def checked_out_branches(self) -> set[str]:
         """Every branch checked out in any of the repository's worktrees, as full ref names."""
-        return parse_worktree_branches(self.run("worktree", "list", "--porcelain"))
+        return parse_worktree_branches(self.run("worktree", "list", "--porcelain", "-z"))
 
     def add_worktree(self, path: Path, commit: str) -> None:
         """Check out a commit, detached, in a new worktree at ``path``."""
@@ -448,8 +558,7 @@ class Git:
         Returns:
             The new commit. No ref points at it yet.
         """
-        with tempfile.TemporaryDirectory(prefix="lab-index-") as scratch:
-            env = {"GIT_INDEX_FILE": str(Path(scratch) / "index")}
+        with _scratch_index() as env:
             self.run("read-tree", parent, env=env)
             blob = self.run("hash-object", "-w", "--stdin", stdin=content).strip()
             self.run("update-index", "--add", "--cacheinfo", f"100644,{blob},{path}", env=env)
@@ -476,8 +585,7 @@ class Git:
         Raises:
             GitError: If ``path`` isn't a directory at ``source``.
         """
-        with tempfile.TemporaryDirectory(prefix="lab-index-") as scratch:
-            env = {"GIT_INDEX_FILE": str(Path(scratch) / "index")}
+        with _scratch_index() as env:
             self.run("read-tree", f"--prefix={path}/", f"{source}:{path}", env=env)
             tree = self.run("write-tree", env=env).strip()
         return self.run("commit-tree", "--no-gpg-sign", tree, stdin=message).strip()
@@ -492,7 +600,7 @@ class Git:
                 is of ``refs/lab/rejected/1``.
         """
         lines = "".join(f"{update.command()}\n" for update in updates)
-        self.run("update-ref", "-m", message, "--stdin", stdin=lines)
+        self.run(*_REF_LOCK_WAIT, "update-ref", "--no-deref", "-m", message, "--stdin", stdin=lines)
 
     def check_updates(self, updates: Sequence[RefUpdate]) -> None:
         """Check that a transaction would go through, as :meth:`update_refs`, and write nothing.
@@ -504,4 +612,19 @@ class Git:
             GitError: If it wouldn't go through.
         """
         lines = "".join(f"{update.command()}\n" for update in updates)
-        self.run("update-ref", "--stdin", stdin=f"start\n{lines}prepare\nabort\n")
+        self.run(
+            *_REF_LOCK_WAIT,
+            "update-ref",
+            "--no-deref",
+            "--stdin",
+            stdin=f"start\n{lines}prepare\nabort\n",
+        )
+
+    def is_symbolic(self, name: str) -> bool:
+        """Whether a ref is a symbolic ref, pointing at another ref, which the lab never writes."""
+        result = self._result(["symbolic-ref", "-q", name], None, None)
+        if result.returncode not in (0, 1):
+            raise GitError(
+                f"git symbolic-ref -q {name} failed ({result.returncode}): {result.stderr.strip()}"
+            )
+        return result.returncode == 0

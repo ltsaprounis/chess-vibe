@@ -157,7 +157,11 @@ async def _run(
 ) -> _Failure | None:
     """Run one command to the end: None if it exits 0, else why it failed."""
     shown = shlex.join(command)
-    with tempfile.TemporaryFile() as output:
+    with contextlib.ExitStack() as files:
+        try:
+            output = files.enter_context(tempfile.TemporaryFile())
+        except OSError as e:
+            return _Failure(False, f"couldn't make a file for `{shown}`'s output: {e}", ran=False)
         try:
             process = await asyncio.create_subprocess_exec(
                 *command,
@@ -214,20 +218,29 @@ async def check_correctness(
         Whether every command exited 0 in time.
     """
     started = clock()
-    workspace = Path(tempfile.mkdtemp(prefix="lab-correctness-", dir=scratch))
-    tree = workspace / "candidate"
 
     def result(passed: bool, stopped: bool, message: str, ran: bool = True) -> CorrectnessResult:
         return CorrectnessResult(passed, stopped, clock() - started, message, ran)
 
+    # A full disk, or a temporary directory that's gone, is nothing the
+    # candidate did: like a command that can't start, the checks didn't run.
+    try:
+        workspace = Path(tempfile.mkdtemp(prefix="lab-correctness-", dir=scratch))
+    except OSError as e:
+        return result(False, False, f"couldn't make a directory for the checks: {e}", ran=False)
+    tree = workspace / "candidate"
     try:
         try:
             git.add_worktree(tree, candidate)
         except GitError as e:
             return result(False, False, f"couldn't check out the candidate: {e}", ran=False)
         config = git.repo / UV_CONFIG
-        if config.is_file():
-            shutil.copyfile(config, tree / UV_CONFIG)
+        try:
+            if config.is_file():
+                shutil.copyfile(config, tree / UV_CONFIG)
+        except OSError as e:
+            message = f"couldn't copy {UV_CONFIG} into the candidate's worktree: {e}"
+            return result(False, False, message, ran=False)
         environment = _environment()
         loop = asyncio.get_running_loop()
         deadline = loop.time() + settings.timeout_minutes * 60.0

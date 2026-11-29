@@ -355,6 +355,23 @@ class TestOpenRepo:
         assert refused.value.check == "repo"
         assert "top-level" in refused.value.message
 
+    def test_a_top_level_the_lab_cannot_look_at_is_refused(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        repo = tmp_path / "repo"
+        repo.mkdir()
+
+        def toplevel(self: Git) -> Path:
+            return tmp_path / "gone"
+
+        monkeypatch.setattr(Git, "toplevel", toplevel)
+
+        with pytest.raises(Refused) as refused:
+            open_repo(repo)
+
+        assert refused.value.check == "repo"
+        assert "gone" in refused.value.message
+
 
 class TestReport:
     def test_prints_the_report(self, monkeypatch: pytest.MonkeyPatch) -> None:

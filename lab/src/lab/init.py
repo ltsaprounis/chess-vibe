@@ -13,10 +13,24 @@ the root commit's message names it instead.
 
 from __future__ import annotations
 
+import contextlib
+import logging
+import signal
+from collections.abc import Iterator
+from types import FrameType
+
 from lab.git import GitError, RefUpdate, Repo
-from lab.layout import ENGINE_DIR, LAB_MAIN, LAB_MAIN_BRANCH, PENDING_REF, REJECTED_PREFIX
+from lab.layout import (
+    ENGINE_DIR,
+    LAB_MAIN,
+    LAB_MAIN_BRANCH,
+    PENDING_REF,
+    RECORDED_REF,
+    REJECTED_PREFIX,
+)
 from lab.outcome import Outcome
 from lab.preflight import (
+    ProjectFileError,
     engine_uv_settings,
     list_paths,
     require_creatable,
@@ -25,6 +39,33 @@ from lab.preflight import (
     resolve_commit,
 )
 from lab.refusal import Refused
+
+logger = logging.getLogger(__name__)
+
+# The signals a terminal, or whatever runs the lab, stops it with.
+_HELD_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+
+@contextlib.contextmanager
+def _holding_signals() -> Iterator[None]:
+    """Log SIGINT, SIGTERM and SIGHUP rather than stop, until lab/main is written.
+
+    Left to Python, a Ctrl-C raises KeyboardInterrupt, on which
+    ``subprocess.run`` kills git half-way through its ref transaction, and
+    the lock file git leaves refuses the next ``lab init``. The write takes
+    a moment, and init ends as soon as it's done.
+    """
+
+    def on_signal(signum: int, frame: FrameType | None) -> None:
+        name = signal.Signals(signum).name
+        logger.warning("Received %s while writing %s, which finishes first", name, LAB_MAIN_BRANCH)
+
+    previous = {sig: signal.signal(sig, on_signal) for sig in _HELD_SIGNALS}
+    try:
+        yield
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
 
 
 def run_init(git: Repo, source: str) -> Outcome:
@@ -62,6 +103,12 @@ def run_init(git: Repo, source: str) -> Outcome:
             f"ids, which count from 1 again: {list_paths(leftovers)}. Move them aside "
             "first, for example under refs/lab/old/",
         )
+    if git.ref(RECORDED_REF) is not None:
+        raise Refused(
+            "lab-main",
+            f"{RECORDED_REF} is left from an earlier {LAB_MAIN_BRANCH}, where it pointed at "
+            "the lab's last record: move it aside first, for example under refs/lab/old/",
+        )
     if git.ref(PENDING_REF) is not None:
         raise Refused(
             "pending",
@@ -77,7 +124,12 @@ def run_init(git: Repo, source: str) -> Outcome:
             f"--from {source!r} ({commit[:12]}) has no {ENGINE_DIR}/ to start "
             f"{LAB_MAIN_BRANCH} from",
         )
-    settings = engine_uv_settings(git, commit)
+    try:
+        settings = engine_uv_settings(git, commit)
+    except ProjectFileError as e:
+        raise Refused(
+            "source", f"--from {source!r}: {e}, so the lab can't tell how uv would build it"
+        ) from e
     if settings:
         raise Refused(
             "source",
@@ -93,17 +145,21 @@ def run_init(git: Repo, source: str) -> Outcome:
         [(PENDING_REF, "pending"), (f"{REJECTED_PREFIX}1", "rejected-ref")],
         "for the commands on lab/main",
     )
-    root = git.commit_subtree(
-        commit, ENGINE_DIR, f"lab: start {LAB_MAIN_BRANCH} from {ENGINE_DIR}/ at {commit}\n"
-    )
     try:
-        git.update_refs(
-            [RefUpdate(LAB_MAIN, root, None)],
-            f"lab init: start {LAB_MAIN_BRANCH} from {commit[:12]}",
-        )
+        with _holding_signals():
+            root = git.commit_subtree(
+                commit,
+                ENGINE_DIR,
+                f"lab: start {LAB_MAIN_BRANCH} from {ENGINE_DIR}/ at {commit}\n",
+            )
+            git.update_refs(
+                [RefUpdate(LAB_MAIN, root, None), RefUpdate(RECORDED_REF, root, None)],
+                f"lab init: start {LAB_MAIN_BRANCH} from {commit[:12]}",
+            )
     except GitError as e:
-        # Another command created it after the check above, or git refuses
-        # the name, as it does beside a branch called "lab". The root commit
+        # The commit couldn't be written, as on a full disk; another command
+        # created the branch after the check above; or git refuses the name,
+        # as it does beside a branch called "lab". A root commit written
         # stays unreachable, for git's garbage collection.
         raise Refused("lab-main", f"{LAB_MAIN_BRANCH} couldn't be created: {e}") from e
     return Outcome(

@@ -22,6 +22,7 @@ Check = Literal[
     "ledger",
     "rejected-ref",
     "pending",
+    "ref-lock",
     "runner",
     "worktree",
     "scope",

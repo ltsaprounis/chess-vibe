@@ -28,16 +28,21 @@ their settings from `lab/lab.toml` in that repository, or from `--config`.
 Only one `attempt` or `anchor` runs at a time in a repository (a lock in its
 git directory refuses a second). The runner builds every `ENGINE:COMMIT` in
 `.worktrees/<commit>` and the first run to finish removes it, so don't start
-SPRT tests from the web UI while the lab runs either. It also reuses a
-`.worktrees/<commit>` that's already there, whatever it holds, so `attempt`
-and `anchor` refuse (`worktree`) while one exists for a commit they'd hand it.
-A runner killed before it cleaned up leaves its worktrees there: once no
-runner is running, remove each with `git worktree remove <path>`, which git
-refuses while it holds changes.
-And don't change or commit anything under `sprt-runner/`, `shared/` or `lab/`,
-or `engines.json` or `uv.toml`, in that checkout while a command runs: the
-harness is checked again before every SPRT and match, and a change fails the
-run, which is recorded.
+SPRT tests from the web UI while the lab runs either. It also reuses whatever
+has a `.git` entry at `.worktrees/<commit>`, through a symlink too, whatever
+it holds, deletes a directory there without one, and fails on anything else,
+so before every SPRT and match `attempt` and `anchor` look at the path of each
+commit they'd hand it. Something there refuses the command (`worktree`) before
+its first run, and fails it, recorded, after that. A runner killed before it
+cleaned up leaves its worktrees there: once no runner is running, remove each
+with `git worktree remove <path>`, which git refuses while it holds changes. A
+worktree deleted by hand stays registered, and in the way, until `git worktree
+prune`. Anything else at the path, such as a directory or a symlink, has to be
+moved out of `.worktrees/`. And don't change or commit anything under
+`sprt-runner/`, `shared/` or `lab/`, or `engines.json` or `uv.toml`, in that
+checkout while a command runs: the harness is checked again before every SPRT
+and match. A change found before the first one fails the command and records
+nothing. After that, it fails the run, which is recorded.
 
 ## lab/main, the ledger and the rejected refs
 
@@ -59,6 +64,8 @@ run, which is recorded.
 - **`refs/lab/pending`** exists only while an attempt or anchor run is under
   way: from its first run until it records how it ended, it points at the
   commit that would record it as failed instead (see below).
+- **`refs/lab/recorded`** points at the lab's last record, and moves with
+  lab/main in every record. `lab init` creates it with lab/main.
 
 Why only the engine: the runner, the shared library and the lab itself run
 from the checkout, never from lab/main. The runner checks each lab/main
@@ -74,14 +81,27 @@ since lab/main has no root one.
 The lab builds only on commits it made itself: `lab init`'s, and ledger
 commits that add one line to the ledger, on the commit that line names (an
 accepted candidate, another attempt's base, or an anchor run's version).
-`attempt` and `anchor` refuse any other tip (`tip`), and `report` warns, so an
-engine change committed straight onto lab/main, or a ledger line dropped by a
-stale checkout, can't slip in as a version the lab never tested. The same goes
-for the uv settings every version is built with: `lab init` and `lab attempt`
-refuse an engine that carries its own (a `uv.toml` or `.python-version` in
-`engines/lab-engine/`, or a `[tool.uv]` table in its `pyproject.toml`), since
-uv would read them instead of the checkout's `uv.toml` and could build it on
-another Python.
+lab/main must also be at the lab's last record, `refs/lab/recorded`: moved
+back to an older one, it would drop the ledger lines after it, and with them
+the attempts that keep those engine trees from being tried again. `attempt`
+and `anchor` refuse any other tip (`tip`), saying how to move lab/main back,
+and `report` warns. So an engine change committed straight onto lab/main, or
+a ledger line dropped by a stale checkout, can't slip in as a version the lab
+never tested.
+
+The same goes for the uv settings every version is built with. `lab init` and
+`lab attempt` refuse an engine that carries its own, since uv would read them
+instead of the checkout's `uv.toml` and could build it on another Python:
+
+- a `uv.toml`, `.python-version` or `.python-versions` in
+  `engines/lab-engine/`, in any letter case, as uv opens `Uv.toml` as
+  `uv.toml` where case doesn't matter, as on macOS;
+- a `pyproject.toml` there in another letter case, or one that's a symlink,
+  since uv reads the file it points at;
+- a `[tool.uv]` table in its `pyproject.toml`.
+
+They also refuse a `pyproject.toml` the lab can't read, as a file or as TOML,
+since the lab then can't tell how uv would build the engine.
 
 lab/main mustn't be checked out anywhere, since the lab moves it without
 updating a checkout. Build candidates on a detached HEAD instead, for example
@@ -113,8 +133,9 @@ step stops the attempt if it fails:
 1. **Scope:** the candidate changes only files under `engines/lab-engine/`
    (renames count as a deletion and an addition, so nothing moves in from
    elsewhere, and a submodule counts whatever git is told to ignore), and
-   changes something. It carries no uv settings of its own and keeps its
-   base's `requires-python`, so it's built on the same Python.
+   changes something. It carries no uv settings of its own, its
+   `pyproject.toml` is readable, and it keeps its base's `requires-python`,
+   so it's built on the same Python.
 2. **No retries:** the tree of `engines/lab-engine/` at the candidate isn't in
    the ledger. The same engine code gets one attempt, whatever its verdict.
 3. **Harness:** `sprt-runner/`, `shared/`, `lab/` (the lab's own code and
@@ -142,7 +163,8 @@ What's recorded:
 - **A refusal**, by a check before step 1 or by steps 1 to 4, records
   nothing: nothing about the candidate's strength was measured. When step 4
   can't run at all, for a reason that isn't the candidate's (`uv` missing,
-  say), the refusal's check is `environment`, not `correctness`.
+  or a full disk, say), the refusal's check is `environment`, not
+  `correctness`.
 - **Once the candidate reaches the SPRT**, the attempt is recorded whatever
   happens next, including a harness failure or a signal, so the same engine
   code can't be tested again in the hope of a pass.
@@ -151,20 +173,26 @@ What's recorded:
     candidate is kept as `refs/lab/rejected/<id>`.
 
   The refs move in one transaction: all or none.
-- **Even if the lab dies.** Right before the fast SPRT, the attempt writes
-  the commit that records it as failed, for the reason `unrecorded`, and
-  points `refs/lab/pending` at it, with `refs/lab/rejected/<id>` in the same
-  transaction. Its own record deletes `refs/lab/pending`. If the lab is
-  killed first (SIGKILL, SIGQUIT from `Ctrl-\`, or the system running out of
-  memory), or crashes, the ref is still there, and the next `attempt` or
-  `anchor` records it before anything else, by moving lab/main to that
-  commit, and its message starts by saying so. A result the lab can't write
-  (exit 5 with `check` set to `record`) is left that way too: its JSON line
-  holds the entry, and `refs/lab/pending` records it as failed. If the lab
-  can't write `refs/lab/pending` in the first place, the attempt plays
-  nothing and is refused (`pending`). Killed alone, the lab leaves its runner
-  to stop by itself, which it does, cleaning up, the next time it writes a
-  line, usually within a game: wait for that before the next command.
+- **Even if the lab dies.** Right before the fast SPRT, the attempt writes the
+  commit that records it as failed, for the reason `unrecorded`, and points
+  `refs/lab/pending` at it, with `refs/lab/rejected/<id>` in the same
+  transaction. Its own record deletes `refs/lab/pending`. If the lab is killed
+  first (SIGKILL, SIGQUIT from `Ctrl-\`, or the system running out of memory),
+  or crashes, the ref is still there, and the next `attempt` or `anchor`
+  records it before anything else, by moving lab/main to that commit, and its
+  message starts by saying so. A result the lab can't write (exit 5 with
+  `check` set to `record`) is left that way too: its JSON line holds the
+  entry, and `refs/lab/pending` records it as failed. If lab/main was moved
+  meanwhile, the next command first refuses (`tip`) and says how to move it
+  back: a commit made on it isn't the lab's, and an engine change in one can
+  come back as a candidate. If the lab can't write `refs/lab/pending` in the
+  first place, the attempt plays nothing and is refused (`pending`). A signal
+  while it's written takes it back: the attempt plays nothing, and records
+  nothing. If git can't take it back, the attempt counts, as the pending
+  record would have it: it's recorded as failed (`interrupted`), with git's
+  error. Killed alone, the lab leaves its runner to stop by itself, which it
+  does, cleaning up, the next time it writes a line, usually within a game:
+  wait for that before the next command.
 
 ## `lab anchor`
 
@@ -195,7 +223,8 @@ during counts only up to its first run, when it wrote its record as failed.
 It ends with warnings, or `Warnings: none`:
 
 - lab/main holds more than the engine and its ledger;
-- lab/main's tip isn't a commit the lab made;
+- lab/main's tip isn't a commit the lab made, or isn't the lab's last record
+  (`refs/lab/recorded`), or that ref is missing;
 - `refs/lab/pending` holds a command's record as failed: it's still
   running, or it stopped before it recorded how it ended and the next
   `attempt` or `anchor` will record it, or it can't be recorded, which the
@@ -224,36 +253,47 @@ prints its text, or a refusal's JSON line.
 | 0 | `created` (by `init`), `accepted`, or `milestone` | yes, apart from `created` |
 | 1 | the lab itself crashed: a traceback, not an outcome | no |
 | 2 | bad flags | no |
-| 3 | `refused`: `check` says which check | nothing of this command's; it may first record what an earlier one left in `refs/lab/pending`, and then its message starts by saying so |
+| 3 | `refused`: `check` says which check | nothing of this command's |
 | 4 | `rejected`, or `flagged` | yes |
-| 5 | `failed`: the harness failed, or a signal stopped the command | an attempt that reached the SPRT, or an anchor run that started a match, yes; with `check` set to `record`, by the next command, from `refs/lab/pending`; otherwise no |
+| 5 | `failed`: the harness failed, or a signal stopped the command | an attempt that reached the SPRT, or an anchor run that started a match, yes (with `check` set to `record`, by the next command, from `refs/lab/pending`); nothing else of this command's |
+
+Once the checks on the repository, its config, the lock and lab/main itself
+pass, `attempt` or `anchor` first records what an earlier command left in
+`refs/lab/pending`, whatever its own outcome after that, and its message then
+starts by saying so.
 
 The checks a refusal can name: `repo`, `config`, `busy` (another lab command
-holds the lock), `identity` (git can't commit), `lab-main` (missing, already
-there for `init`, or without the engine), `source` (`init`'s commit has no
-engine, or one with uv settings of its own), `layout` (lab/main holds more
-than the engine and its ledger), `tip` (lab/main's tip isn't a commit the lab
-made), `checked-out`, `unknown-commit`, `base` (not lab/main's tip),
-`one-commit`, `ledger` (unreadable), `rejected-ref` (the next id's ref already
-exists or has a ref in its way, or, for `init`, rejected refs are left from an
-earlier lab/main), `pending` (`refs/lab/pending` holds a record that doesn't
-fit lab/main's tip, is left from an earlier lab/main, has a ref in its way, or
-can't be written; if lab/main has moved since, the message says which commit
-to move it back to, and deleting the ref instead would lose the record),
-`runner` (its venv isn't built), `worktree` (the runner would reuse a
-`.worktrees/<commit>`), `scope`, `retry` (the engine tree has had its attempt,
-or its anchor run), `harness`, `book`, `correctness` and `environment` (step 4
-couldn't run). A `failed` outcome with `check` set to `record` means the
-result couldn't be written; its `entry` holds what would have been recorded,
-and `refs/lab/pending` records it as failed for the next command.
+holds the lock), `identity` (git can't commit), `lab-main` (missing, or
+without the engine; for `init`, already there, left from an earlier lab/main
+in `refs/lab/recorded`, or not written), `source` (`init`'s commit has no
+engine, or one with uv settings of its own or a `pyproject.toml` the lab can't
+read), `layout` (lab/main holds more than the engine and its ledger), `tip`
+(lab/main's tip isn't a commit the lab made, or isn't its last record),
+`checked-out`, `unknown-commit`, `base` (not lab/main's tip), `one-commit`,
+`ledger` (unreadable), `rejected-ref` (the next id's ref already exists, most
+likely because lab/main and `refs/lab/recorded` were both moved back past its
+attempt, or has a ref in its way; or, for `init`, rejected refs are left from
+an earlier lab/main), `pending` (`refs/lab/pending` holds a record that
+doesn't build on the lab's last record, isn't one the lab writes, or is a
+symbolic ref; or it has a ref in its way, or can't be written or recorded),
+`ref-lock` (git can't lock the refs the lab records with, as when a killed git
+command left a lock file), `runner` (its venv isn't built), `worktree`
+(something is at the `.worktrees/<commit>` of a commit the runner would
+build), `scope`, `retry` (the engine tree has had its attempt, or its anchor
+run), `harness`, `book`, `correctness` and `environment` (step 4 couldn't
+run). A `failed` outcome with `check` set to `record` means the result
+couldn't be written; its `entry` holds what would have been recorded, and
+`refs/lab/pending` records it as failed for the next command.
 
-SIGTERM, SIGINT and SIGHUP stop a command cleanly: the runner is stopped, and
-an attempt that had reached the SPRT, or an anchor run that had started a
-match, is recorded as failed (`interrupted`). A signal the command started
-ignoring stays ignored, as SIGHUP does under `nohup` and SIGINT does for a
-script's background job. However a run ends, the lab doesn't leave the runner
-running. Each git command runs in a session of its own, so a second Ctrl-C
-can't kill one half-way through writing the record.
+SIGTERM, SIGINT and SIGHUP stop `attempt` and `anchor` cleanly: the runner is
+stopped, and an attempt that had reached the SPRT, or an anchor run that had
+started a match, is recorded as failed (`interrupted`). A signal the command
+started ignoring stays ignored, as SIGHUP does under `nohup` and SIGINT does
+for a script's background job. However a run ends, the lab stops the runner,
+unless the lab itself is killed (see `lab attempt`). Each git command runs in
+a session of its own, so a second Ctrl-C can't kill one half-way through
+writing the record. While `lab init` writes lab/main, it logs these signals
+and finishes the write.
 
 The lab, the runner it starts and step 4's checks all run without `GIT_DIR`
 and the other variables that would point git at another repository, as a git

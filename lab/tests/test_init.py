@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import logging
+import os
+import signal
 from collections.abc import Sequence
 
 import pytest
-from lab.git import RefUpdate
+from lab.git import GitError, RefUpdate
 from lab.init import run_init
-from lab.layout import ENGINE_DIR, LAB_MAIN
+from lab.layout import ENGINE_DIR, LAB_MAIN, RECORDED_REF
 from lab.refusal import Refused
 
 from tests.fake_repo import FakeRepo
+
+RECORDED = RECORDED_REF
 
 
 def _repo() -> tuple[FakeRepo, str, str]:
@@ -20,7 +25,7 @@ def _repo() -> tuple[FakeRepo, str, str]:
         {
             "engines.json": "[]\n",
             f"{ENGINE_DIR}/engine.py": "v1\n",
-            f"{ENGINE_DIR}/pyproject.toml": "p\n",
+            f"{ENGINE_DIR}/pyproject.toml": '[project]\nname = "lab-engine"\n',
             "engines/lab-engine-notes/readme.md": "n\n",
             "shared/lib.py": "s\n",
         },
@@ -48,6 +53,7 @@ class TestBuildSettings:
                 "uv.toml", 'python-preference = "only-managed"\n', "uv.toml", id="uv.toml"
             ),
             pytest.param(".python-version", "3.12\n", ".python-version", id="pin"),
+            pytest.param("Uv.toml", "", "Uv.toml", id="uv.toml-in-another-case"),
             pytest.param(
                 "pyproject.toml",
                 '[project]\nname = "e"\n\n[tool.uv]\nconstraint-dependencies = []\n',
@@ -67,6 +73,16 @@ class TestBuildSettings:
         assert "uv.toml" in refused.message
         assert LAB_MAIN not in git.refs
 
+    def test_an_engine_whose_project_file_cannot_be_read(self) -> None:
+        git, _, head = _repo()
+        git.head_commit = git.add_commit({f"{ENGINE_DIR}/pyproject.toml": "[project\n"}, [head])
+
+        refused = _refused(git)
+
+        assert refused.check == "source"
+        assert "isn't valid TOML" in refused.message
+        assert LAB_MAIN not in git.refs
+
 
 class TestStart:
     def test_lab_main_holds_only_the_checkouts_engine(self) -> None:
@@ -81,6 +97,7 @@ class TestStart:
             None,
         )
         root = git.refs[LAB_MAIN]
+        assert git.refs["refs/lab/recorded"] == root
         assert git.parents(root) == []
         assert git.files(root) == [f"{ENGINE_DIR}/engine.py", f"{ENGINE_DIR}/pyproject.toml"]
         assert git.tree(root, ENGINE_DIR) == git.tree(head, ENGINE_DIR)
@@ -112,7 +129,8 @@ class TestStart:
 
         run_init(git, "HEAD")
 
-        assert {k: v for k, v in git.refs.items() if k != LAB_MAIN} == refs
+        assert {k: v for k, v in git.refs.items() if k not in (LAB_MAIN, RECORDED)} == refs
+        assert git.refs[RECORDED] == git.refs[LAB_MAIN]
         assert git.head_commit == head
 
 
@@ -153,6 +171,19 @@ class TestRefusals:
         assert "refs/lab/rejected/1, refs/lab/rejected/3" in refused.message
         assert "refs/lab/old/" in refused.message
         assert LAB_MAIN not in git.refs
+
+    def test_the_ref_to_an_earlier_lab_mains_last_record(self) -> None:
+        git, first, _ = _repo()
+        git.refs["refs/lab/recorded"] = first
+        commits = len(git.commits)
+
+        refused = _refused(git)
+
+        assert refused.check == "lab-main"
+        assert "refs/lab/recorded is left from an earlier lab/main" in refused.message
+        assert "move it aside" in refused.message
+        assert LAB_MAIN not in git.refs
+        assert len(git.commits) == commits
 
     def test_a_record_left_from_an_earlier_lab_main(self) -> None:
         git, first, _ = _repo()
@@ -233,3 +264,48 @@ class TestRefusals:
         assert refused.check == "lab-main"
         assert "couldn't be created" in refused.message
         assert git.refs[LAB_MAIN] == first
+
+    @pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
+    def test_a_signal_while_it_writes_waits_for_the_write(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, sig: signal.Signals
+    ) -> None:
+        # Raised in the lab, a Ctrl-C would make subprocess.run kill git half-way
+        # through the ref transaction, leaving a lock file that refuses the next init.
+        git, _, _ = _repo()
+        update_refs = git.update_refs
+        handlers: list[object] = []
+
+        def signalled(updates: Sequence[RefUpdate], message: str) -> None:
+            handler = signal.getsignal(sig)
+            handlers.append(handler)
+            # Signal pytest itself only while the lab's own handler holds the signal.
+            if getattr(handler, "__module__", None) == "lab.init":
+                os.kill(os.getpid(), sig)
+            update_refs(updates, message)
+
+        monkeypatch.setattr(git, "update_refs", signalled)
+        before = signal.getsignal(sig)
+
+        with caplog.at_level(logging.WARNING, logger="lab.init"):
+            outcome = run_init(git, "HEAD")
+
+        assert [getattr(h, "__module__", None) for h in handlers] == ["lab.init"]
+        assert outcome.kind == "created"
+        assert LAB_MAIN in git.refs
+        assert f"Received {sig.name}" in caplog.text
+        assert signal.getsignal(sig) == before
+
+    def test_a_commit_that_cannot_be_written(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # A full disk, or a TMPDIR that's gone, which Git reports as a GitError.
+        git, _, _ = _repo()
+
+        def no_space(source: str, path: str, message: str) -> str:
+            raise GitError("couldn't make a temporary directory: No space left on device")
+
+        monkeypatch.setattr(git, "commit_subtree", no_space)
+
+        refused = _refused(git)
+
+        assert refused.check == "lab-main"
+        assert "No space left on device" in refused.message
+        assert LAB_MAIN not in git.refs

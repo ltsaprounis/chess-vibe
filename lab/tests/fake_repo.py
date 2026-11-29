@@ -39,6 +39,14 @@ class FakeRepo:
     checked_out: set[str] = field(default_factory=lambda: {"refs/heads/main"})
     identity: bool = True
     ref_messages: list[str] = field(default_factory=lambda: list[str]())
+    # Refs whose lock git can't take, as a stale ``.lock`` file stops it, and
+    # "packed-refs" for packed-refs.lock, which any delete needs.
+    locked: set[str] = field(default_factory=lambda: set[str]())
+    symbolic: set[str] = field(default_factory=lambda: set[str]())
+    # Paths git has as worktrees, whether or not they're still there.
+    worktrees: set[str] = field(default_factory=lambda: set[str]())
+    # File modes other than 100644, by commit and path, such as 120000 for a symlink.
+    modes: dict[tuple[str, str], str] = field(default_factory=lambda: dict[tuple[str, str], str]())
 
     def add_commit(
         self, files: Mapping[str, str | None], parents: Sequence[str] = (), message: str = "c"
@@ -104,6 +112,17 @@ class FakeRepo:
             return hashlib.sha1(f"blob {files[path]}".encode()).hexdigest()
         return self.tree(commit, path)
 
+    def entries(self, commit: str, path: str) -> list[tuple[str, str]]:
+        prefix = f"{path}/"
+        found: dict[str, str] = {}
+        for name in self._get(commit).files:
+            if name.startswith(prefix):
+                rest = name[len(prefix) :]
+                child = rest.split("/", 1)[0]
+                mode = "040000" if "/" in rest else self.modes.get((commit, name), "100644")
+                found[child] = mode
+        return sorted(found.items())
+
     def files(self, commit: str) -> list[str]:
         return sorted(self._get(commit).files)
 
@@ -134,6 +153,9 @@ class FakeRepo:
     def unwatched(self, paths: Sequence[str]) -> list[str]:
         return _under(self.unwatched_paths, paths)
 
+    def worktree_paths(self) -> list[str]:
+        return sorted(self.worktrees)
+
     def checked_out_branches(self) -> set[str]:
         return set(self.checked_out)
 
@@ -147,8 +169,14 @@ class FakeRepo:
             raise GitError(f"{path} isn't a directory at {source}")
         return self.add_commit(inside, (), message)
 
+    def is_symbolic(self, name: str) -> bool:
+        return name in self.symbolic
+
     def check_updates(self, updates: Sequence[RefUpdate]) -> None:
         for update in updates:
+            if update.ref in self.locked or (update.new is None and "packed-refs" in self.locked):
+                held = "packed-refs" if update.ref not in self.locked else update.ref
+                raise GitError(f"Unable to create '{held}.lock': File exists")
             current = self.refs.get(update.ref)
             if current != update.old:
                 raise GitError(f"{update.ref} is {current}, expected {update.old}")
@@ -163,6 +191,7 @@ class FakeRepo:
         for update in updates:
             if update.new is None:
                 del self.refs[update.ref]
-            else:
+                self.symbolic.discard(update.ref)
+            elif update.new != update.old:
                 self.refs[update.ref] = update.new
         self.ref_messages.append(message)
