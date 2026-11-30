@@ -51,6 +51,7 @@ from sprt_runner.runner import (
     _play_single_game,  # type: ignore[reportPrivateUsage]
     run_sprt,
 )
+from sprt_runner.worktree import REPOSITORY_VARIABLES
 
 pytestmark = pytest.mark.integration
 
@@ -809,6 +810,507 @@ class TestRepeatableBuilds:
             _kill_session(proc.pid)
             with contextlib.suppress(subprocess.TimeoutExpired):
                 proc.wait(timeout=10)
+
+
+def _git(root: Path, *args: str) -> str:
+    """Run git in ``root``, with a throwaway identity, and return its stdout."""
+    return subprocess.run(
+        [
+            *("git", "-C", str(root), "-c", "user.name=test", "-c", "user.email=test@invalid"),
+            *("-c", "commit.gpgsign=false", *args),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    ).stdout
+
+
+def _registered(root: Path) -> dict[Path, list[str]]:
+    """The repository's worktrees, by resolved path, each with its porcelain lines."""
+    worktrees: dict[Path, list[str]] = {}
+    for block in _git(root, "worktree", "list", "--porcelain").strip().split("\n\n"):
+        path, *rest = block.splitlines()
+        worktrees[Path(path.removeprefix("worktree ")).resolve()] = rest
+    return worktrees
+
+
+@pytest.fixture
+def worktree_repo(tmp_path: Path) -> tuple[Path, str]:
+    """A git repository registering a scripted engine that needs no build.
+
+    Returns its root and its only commit. ``build/`` is ignored, as an
+    engine's build output would be.
+    """
+    root = tmp_path / "repo"
+    (root / "engines" / "scripted").mkdir(parents=True)
+    (root / "engines" / "scripted" / "notes.txt").write_text("committed\n")
+    entry = {
+        "id": "scripted",
+        "name": "scripted",
+        "dir": "engines/scripted",
+        "build": None,
+        "run": shlex.join([sys.executable, str(_SCRIPTED_ENGINE)]),
+    }
+    (root / "engines.json").write_text(json.dumps([entry]))
+    (root / ".gitignore").write_text(".worktrees/\nbuild/\n")
+    _git(root, "init", "-q")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-qm", "the engine")
+    _add_initial_position_book(root)
+    return root, _git(root, "rev-parse", "HEAD").strip()
+
+
+class TestWorktreesAlreadyThere:
+    """The runner reuses a ``.worktrees/<commit>`` only if it's a clean checkout of that commit.
+
+    Anything else there could be someone's work: the runner refuses to play
+    it as the commit, and leaves it as it was.
+    """
+
+    _ONLY_IT_HOLDS = "it holds commits that no branch, tag or other worktree's HEAD holds"
+
+    @staticmethod
+    def _run(root: Path, spec: str) -> tuple[int, list[dict[str, object]]]:
+        return _run_cli(
+            root,
+            60,
+            *("--base", "scripted", "--test", f"scripted:{spec}"),
+            *("--tc", "movetime=10", "--max-games", "2"),
+        )
+
+    @staticmethod
+    def _assert_refused(
+        code: int, messages: list[dict[str, object]], commit: str, reason: str
+    ) -> None:
+        assert code == 1, messages
+        assert [m for m in messages if m["type"] in ("game_result", "complete")] == []
+        last = messages[-1]
+        assert last["type"] == "error"
+        assert f".worktrees/{commit} already exists" in str(last["message"])
+        assert reason in str(last["message"])
+
+    def test_uncommitted_work_is_neither_played_nor_removed(
+        self, worktree_repo: tuple[Path, str]
+    ) -> None:
+        root, commit = worktree_repo
+        tree = root / ".worktrees" / commit
+        _git(root, "worktree", "add", "--detach", str(tree), commit)
+        (tree / "engines" / "scripted" / "notes.txt").write_text("my unsaved work\n")
+
+        code, messages = self._run(root, commit)
+
+        self._assert_refused(code, messages, commit, "uncommitted changes")
+        assert (tree / "engines" / "scripted" / "notes.txt").read_text() == "my unsaved work\n"
+        assert tree.resolve() in _registered(root)
+
+    def test_an_untracked_file_counts_as_a_change(self, worktree_repo: tuple[Path, str]) -> None:
+        root, commit = worktree_repo
+        tree = root / ".worktrees" / commit
+        _git(root, "worktree", "add", "--detach", str(tree), commit)
+        (tree / "draft.py").write_text("# not committed yet\n")
+
+        code, messages = self._run(root, commit)
+
+        self._assert_refused(code, messages, commit, "uncommitted changes")
+        assert (tree / "draft.py").read_text() == "# not committed yet\n"
+
+    def test_a_directory_git_does_not_know_is_left_alone(
+        self, worktree_repo: tuple[Path, str]
+    ) -> None:
+        root, commit = worktree_repo
+        tree = root / ".worktrees" / commit
+        tree.mkdir(parents=True)
+        (tree / "mine.txt").write_text("not a worktree\n")
+
+        code, messages = self._run(root, commit)
+
+        self._assert_refused(code, messages, commit, "isn't a worktree of this repository")
+        assert (tree / "mine.txt").read_text() == "not a worktree\n"
+
+    def test_a_worktree_with_a_branch_checked_out_is_left_alone(
+        self, worktree_repo: tuple[Path, str]
+    ) -> None:
+        root, commit = worktree_repo
+        tree = root / ".worktrees" / commit
+        _git(root, "worktree", "add", "-q", "-b", "mine", str(tree), commit)
+
+        code, messages = self._run(root, commit)
+
+        self._assert_refused(code, messages, commit, "has branch mine checked out")
+        assert "branch refs/heads/mine" in _registered(root)[tree.resolve()]
+
+    def test_a_checkout_of_another_commit_is_left_alone(
+        self, worktree_repo: tuple[Path, str]
+    ) -> None:
+        root, commit = worktree_repo
+        (root / "engines" / "scripted" / "notes.txt").write_text("changed\n")
+        _git(root, "commit", "-qam", "a later commit")
+        later = _git(root, "rev-parse", "HEAD").strip()
+        tree = root / ".worktrees" / commit
+        _git(root, "worktree", "add", "--detach", str(tree), later)
+
+        code, messages = self._run(root, commit)
+
+        self._assert_refused(code, messages, commit, f"is at {later[:12]}")
+        assert f"HEAD {later}" in _registered(root)[tree.resolve()]
+
+    def test_a_worktree_someone_locked_is_left_alone(self, worktree_repo: tuple[Path, str]) -> None:
+        root, commit = worktree_repo
+        tree = root / ".worktrees" / commit
+        _git(root, "worktree", "add", "--detach", str(tree), commit)
+        _git(root, "worktree", "lock", "--reason", "mine", str(tree))
+
+        code, messages = self._run(root, commit)
+
+        self._assert_refused(code, messages, commit, "it's locked")
+        assert "locked mine" in _registered(root)[tree.resolve()]
+
+    def test_a_bisect_under_way_is_left_alone(self, worktree_repo: tuple[Path, str]) -> None:
+        # Its HEAD is the commit and its status is clean: only git's own
+        # state shows the bisect.
+        root, commit = worktree_repo
+        tree = root / ".worktrees" / commit
+        _git(root, "worktree", "add", "--detach", str(tree), commit)
+        _git(tree, "bisect", "start")
+
+        code, messages = self._run(root, commit)
+
+        self._assert_refused(code, messages, commit, "it has a bisect in progress")
+        assert (tree / _git(tree, "rev-parse", "--git-path", "BISECT_LOG").strip()).exists()
+
+    def test_a_bisect_that_has_moved_head_is_left_alone(
+        self, worktree_repo: tuple[Path, str]
+    ) -> None:
+        # Bisecting checks out the commits it tests, so HEAD is elsewhere.
+        root, first = worktree_repo
+        for n in (2, 3):
+            (root / "engines" / "scripted" / "notes.txt").write_text(f"version {n}\n")
+            _git(root, "commit", "-qam", f"version {n}")
+        tip = _git(root, "rev-parse", "HEAD").strip()
+        tree = root / ".worktrees" / tip
+        _git(root, "worktree", "add", "--detach", str(tree), tip)
+        _git(tree, "bisect", "start")
+        _git(tree, "bisect", "bad", tip)
+        _git(tree, "bisect", "good", first)
+        assert _git(tree, "rev-parse", "HEAD").strip() not in (first, tip)
+
+        code, messages = self._run(root, tip)
+
+        self._assert_refused(code, messages, tip, "it has a bisect in progress")
+        assert (tree / _git(tree, "rev-parse", "--git-path", "BISECT_LOG").strip()).exists()
+
+    def test_other_commits_a_branch_holds_are_no_reason_to_refuse(
+        self, worktree_repo: tuple[Path, str]
+    ) -> None:
+        # Its HEAD was at a later commit of main for a while, then came back.
+        root, commit = worktree_repo
+        (root / "engines" / "scripted" / "notes.txt").write_text("later\n")
+        _git(root, "commit", "-qam", "later")
+        later = _git(root, "rev-parse", "HEAD").strip()
+        tree = root / ".worktrees" / commit
+        _git(root, "worktree", "add", "--detach", str(tree), commit)
+        _git(tree, "checkout", "-q", "--detach", later)
+        _git(tree, "checkout", "-q", "--detach", commit)
+
+        code, messages = self._run(root, commit)
+
+        assert code == 0, messages
+        assert messages[-1]["type"] == "complete"
+        assert not tree.exists()
+
+    def test_an_edit_git_is_told_not_to_see_is_left_alone(
+        self, worktree_repo: tuple[Path, str]
+    ) -> None:
+        root, commit = worktree_repo
+        tree = root / ".worktrees" / commit
+        _git(root, "worktree", "add", "--detach", str(tree), commit)
+        _git(tree, "update-index", "--skip-worktree", "engines/scripted/notes.txt")
+        (tree / "engines" / "scripted" / "notes.txt").write_text("my hidden work\n")
+
+        code, messages = self._run(root, commit)
+
+        self._assert_refused(code, messages, commit, "it has files git is told not to check")
+        assert (tree / "engines" / "scripted" / "notes.txt").read_text() == "my hidden work\n"
+
+    def test_a_commit_only_its_reflog_holds_is_left_alone(
+        self, worktree_repo: tuple[Path, str]
+    ) -> None:
+        # Committed there, then back at the commit: removing the worktree
+        # would delete the reflog, the commit's only reference.
+        root, commit = worktree_repo
+        tree = root / ".worktrees" / commit
+        _git(root, "worktree", "add", "--detach", str(tree), commit)
+        (tree / "engines" / "scripted" / "notes.txt").write_text("work in progress\n")
+        _git(tree, "commit", "-qam", "my work")
+        mine = _git(tree, "rev-parse", "HEAD").strip()
+        _git(tree, "checkout", "-q", "--detach", commit)
+
+        code, messages = self._run(root, commit)
+
+        self._assert_refused(code, messages, commit, self._ONLY_IT_HOLDS)
+        assert mine in _git(tree, "reflog", "--format=%H")
+
+    def test_the_commit_only_its_head_holds_is_left_alone(
+        self, worktree_repo: tuple[Path, str]
+    ) -> None:
+        # An earlier run kept it, then the commit's branch was deleted:
+        # removing the worktree would lose the commit.
+        root, _ = worktree_repo
+        main = _git(root, "rev-parse", "--abbrev-ref", "HEAD").strip()
+        _git(root, "switch", "-q", "-c", "feature")
+        (root / "engines" / "scripted" / "notes.txt").write_text("the feature\n")
+        _git(root, "commit", "-qam", "the feature")
+        feature = _git(root, "rev-parse", "HEAD").strip()
+        _git(root, "switch", "-q", main)
+        tree = root / ".worktrees" / feature
+        _git(root, "worktree", "add", "--detach", str(tree), feature)
+        _git(root, "branch", "-q", "-D", "feature")
+
+        code, messages = self._run(root, feature)
+
+        self._assert_refused(code, messages, feature, self._ONLY_IT_HOLDS)
+        assert f"HEAD {feature}" in _registered(root)[tree.resolve()]
+
+    def test_a_commit_only_its_own_refs_hold_is_left_alone(
+        self, worktree_repo: tuple[Path, str]
+    ) -> None:
+        # Refs under refs/worktree/ belong to the worktree, and go with it.
+        root, commit = worktree_repo
+        tree = root / ".worktrees" / commit
+        _git(root, "worktree", "add", "--detach", str(tree), commit)
+        (tree / "engines" / "scripted" / "notes.txt").write_text("work in progress\n")
+        _git(tree, "commit", "-qam", "my work")
+        mine = _git(tree, "rev-parse", "HEAD").strip()
+        _git(tree, "update-ref", "refs/worktree/keep", mine)
+        _git(tree, "checkout", "-q", "--detach", commit)
+
+        code, messages = self._run(root, commit)
+
+        self._assert_refused(code, messages, commit, self._ONLY_IT_HOLDS)
+        assert _git(tree, "rev-parse", "refs/worktree/keep").strip() == mine
+
+    @pytest.mark.parametrize("damage", ["damaged", "missing"])
+    def test_a_worktree_whose_head_git_cannot_read_is_left_alone(
+        self, worktree_repo: tuple[Path, str], damage: str
+    ) -> None:
+        # git can't run in it, nor remove it.
+        root, commit = worktree_repo
+        tree = root / ".worktrees" / commit
+        _git(root, "worktree", "add", "--detach", str(tree), commit)
+        (tree / "draft.py").write_text("# not committed yet\n")
+        head = Path(_git(tree, "rev-parse", "--absolute-git-dir").strip()) / "HEAD"
+        assert head.resolve().is_relative_to(root.resolve())
+        if damage == "damaged":
+            head.write_text("damaged\n")
+        else:
+            head.unlink()
+
+        code, messages = self._run(root, commit)
+
+        self._assert_refused(code, messages, commit, "git can't read its HEAD")
+        assert (tree / "draft.py").read_text() == "# not committed yet\n"
+        assert tree.resolve() in _registered(root)
+
+    @pytest.mark.parametrize("damage", ["git-directory", "no-git-file-locked", "garbage-git-file"])
+    def test_a_worktree_git_cannot_open_is_left_alone(
+        self, worktree_repo: tuple[Path, str], damage: str
+    ) -> None:
+        # Run in it, git would find the repository it sits in instead, and
+        # answer for that: the worktree would look clean whatever it holds.
+        root, commit = worktree_repo
+        tree = root / ".worktrees" / commit
+        _git(root, "worktree", "add", "--detach", str(tree), commit)
+        if damage == "no-git-file-locked":
+            _git(root, "worktree", "lock", "--reason", "on a drive", str(tree))
+        (tree / ".git").unlink()
+        if damage == "git-directory":
+            (tree / ".git").mkdir()
+        if damage == "garbage-git-file":
+            (tree / ".git").write_text("not a gitdir line\n")
+        (tree / "engines" / "scripted" / "notes.txt").write_text("not the commit's code\n")
+
+        code, messages = self._run(root, commit)
+
+        self._assert_refused(code, messages, commit, "git can't open it")
+        notes = tree / "engines" / "scripted" / "notes.txt"
+        assert notes.read_text() == "not the commit's code\n"
+        listed = _registered(root)[tree.resolve()]
+        assert ("locked on a drive" in listed) == (damage == "no-git-file-locked")
+
+    def test_a_worktree_moved_by_hand_is_left_alone(self, worktree_repo: tuple[Path, str]) -> None:
+        # git still lists it where it was, so it isn't listed where it is:
+        # deleting it would leave its reflog's commits to the next prune.
+        root, commit = worktree_repo
+        made_elsewhere = root / ".worktrees" / "mine"
+        _git(root, "worktree", "add", "--detach", str(made_elsewhere), commit)
+        (made_elsewhere / "draft.py").write_text("# not committed yet\n")
+        tree = root / ".worktrees" / commit
+        made_elsewhere.rename(tree)
+
+        code, messages = self._run(root, commit)
+
+        self._assert_refused(code, messages, commit, "git doesn't list it at this path")
+        assert (tree / "draft.py").read_text() == "# not committed yet\n"
+
+    def test_a_run_started_with_another_worktrees_git_variables_checks_this_one(
+        self, worktree_repo: tuple[Path, str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # As a git hook in another worktree of the repository starts a run:
+        # git would read that worktree's state for this one's, and pass it.
+        root, commit = worktree_repo
+        hook_tree = root.parent / "hook-tree"
+        _git(root, "worktree", "add", "--detach", str(hook_tree), commit)
+        hook_git_dir = _git(hook_tree, "rev-parse", "--absolute-git-dir").strip()
+        tree = root / ".worktrees" / commit
+        _git(root, "worktree", "add", "--detach", str(tree), commit)
+        (tree / "draft.py").write_text("# not committed yet\n")
+        monkeypatch.setenv("GIT_DIR", hook_git_dir)
+        monkeypatch.setenv("GIT_WORK_TREE", str(hook_tree))
+
+        code, messages = self._run(root, commit)
+
+        self._assert_refused(code, messages, commit, "uncommitted changes")
+        assert (tree / "draft.py").read_text() == "# not committed yet\n"
+
+    def test_a_worktree_of_another_repository_is_left_alone(
+        self, worktree_repo: tuple[Path, str], tmp_path: Path
+    ) -> None:
+        # A clone's worktree, put where this repository's was deleted by
+        # hand: this repository still lists its own there, at the commit,
+        # but the clone's is at another, which it would play as the commit.
+        root, commit = worktree_repo
+        tree = root / ".worktrees" / commit
+        _git(root, "worktree", "add", "--detach", str(tree), commit)
+        assert tree.resolve().is_relative_to(tmp_path.resolve())
+        shutil.rmtree(tree)
+        clone = tmp_path / "clone"
+        _git(tmp_path, "clone", "-q", str(root), str(clone))
+        (clone / "engines" / "scripted" / "notes.txt").write_text("the clone's\n")
+        _git(clone, "commit", "-qam", "the clone's")
+        theirs = _git(clone, "rev-parse", "HEAD").strip()
+        _git(root, "fetch", "-q", str(clone), "HEAD:refs/heads/from-the-clone")
+        _git(clone, "worktree", "add", "--detach", str(tree), theirs)
+
+        code, messages = self._run(root, commit)
+
+        self._assert_refused(code, messages, commit, "git can't open it")
+        assert (tree / "engines" / "scripted" / "notes.txt").read_text() == "the clone's\n"
+
+    def test_a_path_git_lists_twice_is_left_alone(self, worktree_repo: tuple[Path, str]) -> None:
+        # A worktree at another commit, moved by hand onto one whose
+        # directory was deleted, then repaired as git's docs say: git lists
+        # both there, and the one listed first needn't be the one git uses.
+        root, commit = worktree_repo
+        (root / "engines" / "scripted" / "notes.txt").write_text("later\n")
+        _git(root, "commit", "-qam", "later")
+        later = _git(root, "rev-parse", "HEAD").strip()
+        tree = root / ".worktrees" / commit
+        _git(root, "worktree", "add", "--detach", str(tree), commit)
+        assert tree.resolve().is_relative_to(root.resolve())
+        shutil.rmtree(tree)
+        moved = root / ".worktrees" / "x"
+        _git(root, "worktree", "add", "--detach", str(moved), later)
+        moved.rename(tree)
+        _git(root, "worktree", "repair", str(tree))
+
+        code, messages = self._run(root, commit)
+
+        self._assert_refused(
+            code, messages, commit, "git lists more than one worktree at this path"
+        )
+        assert (tree / "engines" / "scripted" / "notes.txt").read_text() == "later\n"
+
+    def test_the_runner_drops_every_variable_git_keeps_local_to_a_repository(
+        self, worktree_repo: tuple[Path, str]
+    ) -> None:
+        # git lists the variables a hook sets, which it may add to.
+        root, _ = worktree_repo
+        local = set(_git(root, "rev-parse", "--local-env-vars").split())
+
+        assert local
+        assert local <= set(REPOSITORY_VARIABLES)
+
+    def test_a_commit_only_its_own_ref_holds_is_left_alone(
+        self, worktree_repo: tuple[Path, str]
+    ) -> None:
+        # Made there without ever being checked out, so no reflog lists it.
+        root, commit = worktree_repo
+        tree = root / ".worktrees" / commit
+        _git(root, "worktree", "add", "--detach", str(tree), commit)
+        tree_object = _git(tree, "rev-parse", "HEAD^{tree}").strip()
+        mine = _git(tree, "commit-tree", "-p", "HEAD", "-m", "mine", tree_object).strip()
+        _git(tree, "update-ref", "refs/worktree/keep", mine)
+
+        code, messages = self._run(root, commit)
+
+        self._assert_refused(code, messages, commit, self._ONLY_IT_HOLDS)
+        assert _git(tree, "rev-parse", "refs/worktree/keep").strip() == mine
+
+    def test_a_commit_that_looks_like_an_option_is_refused(
+        self, worktree_repo: tuple[Path, str]
+    ) -> None:
+        # git worktree add would have read it as its --lock option.
+        root, _ = worktree_repo
+
+        code, messages = self._run(root, "--lock")
+
+        assert code == 1, messages
+        assert messages[-1]["type"] == "error"
+        assert "'--lock' doesn't name a commit in this repository" in str(messages[-1]["message"])
+        assert not (root / ".worktrees").exists()
+
+    def test_a_clean_checkout_of_the_commit_is_reused_then_removed(
+        self, worktree_repo: tuple[Path, str]
+    ) -> None:
+        root, commit = worktree_repo
+        tree = root / ".worktrees" / commit
+        _git(root, "worktree", "add", "--detach", str(tree), commit)
+        # Build output, which the repository ignores, doesn't count as a change.
+        (tree / "build").mkdir()
+        (tree / "build" / "engine.bin").write_text("built\n")
+
+        code, messages = self._run(root, commit)
+
+        assert code == 0, messages
+        assert messages[-1]["type"] == "complete"
+        assert not tree.exists()
+        assert tree.resolve() not in _registered(root)
+
+    def test_a_branch_is_checked_out_detached_at_its_commit(
+        self, worktree_repo: tuple[Path, str]
+    ) -> None:
+        # The branch is checked out in the repository's own worktree, which
+        # git refuses to check out again unless the new one is detached.
+        root, _ = worktree_repo
+        branch = _git(root, "rev-parse", "--abbrev-ref", "HEAD").strip()
+
+        code, messages = self._run(root, branch)
+
+        assert code == 0, messages
+        assert messages[-1]["type"] == "complete"
+        assert list((root / ".worktrees").iterdir()) == []
+
+    def test_a_name_whose_text_climbs_out_is_checked_out_inside_worktrees(
+        self, worktree_repo: tuple[Path, str]
+    ) -> None:
+        # HEAD^{/<regex>} names the newest commit whose message matches, so
+        # its text can hold .. components. Read as a path under .worktrees/,
+        # "HEAD^{/../../../victim}" leads to "victim}" beside the repository.
+        root, _ = worktree_repo
+        (root / "engines" / "scripted" / "notes.txt").write_text("matched\n")
+        _git(root, "commit", "-qam", "../../../victim")
+        victim = root.parent / "victim}"
+        victim.mkdir()
+        (victim / "precious.txt").write_text("keep me\n")
+
+        code, messages = self._run(root, "HEAD^{/../../../victim}")
+
+        assert code == 0, messages
+        assert messages[-1]["type"] == "complete"
+        assert sorted(p.name for p in victim.iterdir()) == ["precious.txt"]
+        assert (victim / "precious.txt").read_text() == "keep me\n"
+        assert not (root / ".worktrees" / "HEAD^{").exists()
 
 
 @pytest.fixture

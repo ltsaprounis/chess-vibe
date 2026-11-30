@@ -8,6 +8,25 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from sprt_runner.worktree import REPOSITORY_VARIABLES
+
+# Variables that point git at another repository, or change how it reads
+# one, as a git hook sets them: the runner drops them from its own git
+# calls, and tests drop them from the git they run themselves.
+GIT_REPOSITORY_VARIABLES = REPOSITORY_VARIABLES
+
+
+@pytest.fixture(autouse=True)
+def no_git_repository_variables(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run every test without the variables that point git at another repository.
+
+    Nor with the developer's own git config, whose hooks, filesystem monitor
+    or excludes file would otherwise reach the throwaway repositories.
+    """
+    for name in GIT_REPOSITORY_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
 
 
 def _repo_root() -> Path:

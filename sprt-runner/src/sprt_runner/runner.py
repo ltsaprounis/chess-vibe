@@ -769,28 +769,6 @@ def _terminate_all_workers(active_workers: list[multiprocessing.Process]) -> Non
         _kill_worker_group(w)
 
 
-def _collect_worktree_paths(
-    base_spec: EngineSpec, test_spec: EngineSpec, repo_root: Path
-) -> list[Path]:
-    """Return the list of worktree paths that would be created for the given specs.
-
-    Args:
-        base_spec: Parsed base engine specification.
-        test_spec: Parsed test engine specification.
-        repo_root: Path to the git repository root.
-
-    Returns:
-        List of worktree paths (may be empty if neither spec uses a commit).
-    """
-    paths: list[Path] = []
-    seen: set[str] = set()
-    for spec in (base_spec, test_spec):
-        if spec.commit is not None and spec.commit not in seen:
-            seen.add(spec.commit)
-            paths.append(repo_root / ".worktrees" / spec.commit)
-    return paths
-
-
 async def run_sprt(config: RunConfig) -> None:
     """Run a complete SPRT test.
 
@@ -803,8 +781,10 @@ async def run_sprt(config: RunConfig) -> None:
     decision, unless ``config.early_stop`` is off, or once
     ``config.max_games`` games are scored.
 
-    Worktrees created during engine resolution are cleaned up after the
-    test completes (or fails), unless ``config.keep_worktrees`` is True.
+    The worktrees engine resolution makes, or reuses as clean checkouts of
+    their commits, are removed however the run ends, unless
+    ``config.keep_worktrees`` is True. A ``.worktrees/<sha>`` it refuses to
+    reuse stops the run and is left as it was.
 
     On ``SIGTERM``, or ``SIGHUP`` unless the run started out ignoring it, the
     current asyncio task is cancelled, which triggers graceful worker
@@ -865,20 +845,24 @@ async def run_sprt(config: RunConfig) -> None:
     base_spec = parse_engine_spec(config.base)
     test_spec = parse_engine_spec(config.test)
 
-    # Determine which worktree paths may be created so we can clean them up later
-    worktree_paths = _collect_worktree_paths(base_spec, test_spec, config.repo_root)
+    # The worktrees this run makes, or reuses, which it removes at the end.
+    # Engine resolution adds each one, a new one before it's checked out, and
+    # never one it refuses, which could be someone's work.
+    owned: list[Path] = []
 
     try:
-        await _run_sprt_inner(config, base_spec, test_spec)
+        await _run_sprt_inner(config, base_spec, test_spec, owned)
     finally:
         for sig in registered:
             loop.remove_signal_handler(sig)
         if not config.keep_worktrees:
-            for wt_path in worktree_paths:
+            for wt_path in owned:
                 await cleanup_worktree(wt_path, repo_root=config.repo_root)
 
 
-async def _run_sprt_inner(config: RunConfig, base_spec: EngineSpec, test_spec: EngineSpec) -> None:
+async def _run_sprt_inner(
+    config: RunConfig, base_spec: EngineSpec, test_spec: EngineSpec, worktrees: list[Path]
+) -> None:
     """Execute the core SPRT loop.
 
     Extracted from ``run_sprt`` so the outer function can wrap it in a
@@ -888,13 +872,18 @@ async def _run_sprt_inner(config: RunConfig, base_spec: EngineSpec, test_spec: E
         config: Run configuration.
         base_spec: Parsed base engine specification.
         test_spec: Parsed test engine specification.
+        worktrees: The run's own worktrees, which engine resolution adds to.
 
     Raises:
         RunAbortedError: If the run stopped on a fatal error.
     """
     try:
-        base_run, base_dir = await resolve_engine_path(base_spec, repo_root=config.repo_root)
-        test_run, test_dir = await resolve_engine_path(test_spec, repo_root=config.repo_root)
+        base_run, base_dir = await resolve_engine_path(
+            base_spec, repo_root=config.repo_root, worktrees=worktrees
+        )
+        test_run, test_dir = await resolve_engine_path(
+            test_spec, repo_root=config.repo_root, worktrees=worktrees
+        )
     except Exception as e:
         _abort(f"Failed to resolve engines: {e}")
 
