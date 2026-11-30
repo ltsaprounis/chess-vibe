@@ -6,11 +6,13 @@ import argparse
 import asyncio
 import json
 import logging
+import os
+import sys
 import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import IO
+from typing import IO, cast
 
 import pytest
 from lab.runs import (
@@ -24,10 +26,11 @@ from lab.runs import (
     StartMessage,
     parse_line,
     runner_command,
+    spawn_process,
 )
 
 from tests import fakes
-from tests.fakes import FakeProcess, FakeSpawn
+from tests.fakes import FAKE_FD, FAKE_PID, FakeLock, FakeProcess, FakeSpawn
 
 
 def _request(**changes: object) -> RunRequest:
@@ -217,11 +220,189 @@ async def _drive(
     request: RunRequest | None = None,
     grace_s: float = 5.0,
     clock: Callable[[], float] = time.monotonic,
+    lock: FakeLock | None = None,
 ) -> tuple[RunReport, FakeSpawn]:
     spawn = FakeSpawn(process)
-    driver = RunnerDriver(tmp_path, spawn=spawn, grace_s=grace_s, clock=clock)
+    driver = RunnerDriver(tmp_path, spawn=spawn, grace_s=grace_s, clock=clock, lock=lock)
     report = await driver.run(request or _request(), stop or asyncio.Event())
     return report, spawn
+
+
+async def _cannot_start(
+    argv: Sequence[str],
+    cwd: Path,
+    stderr: IO[bytes],
+    env: Mapping[str, str],
+    pass_fds: Sequence[int],
+) -> FakeProcess:
+    raise FileNotFoundError(2, "No such file or directory", argv[0])
+
+
+@pytest.mark.asyncio
+class TestTheLock:
+    """Each runner holds the lab's lock too, and is named in it while it runs."""
+
+    async def test_the_runner_is_handed_the_lock(self, tmp_path: Path) -> None:
+        lock = FakeLock()
+
+        report, spawn = await _drive(
+            tmp_path, FakeProcess([fakes.start(), fakes.complete()]), lock=lock
+        )
+
+        assert report.succeeded
+        assert spawn.fds == [(lock.fd,)]
+        assert lock.record == [f"started {FAKE_PID}", "stopped"]
+
+    async def test_without_a_lock_nothing_is_handed_over(self, tmp_path: Path) -> None:
+        _, spawn = await _drive(tmp_path, FakeProcess([fakes.start(), fakes.complete()]))
+
+        assert spawn.fds == [()]
+
+    async def test_the_runner_is_named_from_its_start_until_it_exits(self, tmp_path: Path) -> None:
+        lock = FakeLock()
+        process = FakeProcess([], hang=True)
+        driver = RunnerDriver(tmp_path, spawn=FakeSpawn(process), grace_s=0.05, lock=lock)
+        stop = asyncio.Event()
+
+        run = asyncio.create_task(driver.run(_request(), stop))
+        for _ in range(100):
+            if lock.record:
+                break
+            await asyncio.sleep(0)
+
+        assert lock.record == [f"started {FAKE_PID}"]
+        assert not run.done()
+        assert process.returncode is None
+        stop.set()
+        report = await run
+        assert report.ending == "stopped"
+        assert lock.record == [f"started {FAKE_PID}", "stopped"]
+
+    async def test_every_run_is_handed_the_lock_and_named(self, tmp_path: Path) -> None:
+        # An attempt's confirmation SPRT, and each anchor match after the first,
+        # are later runs of the same driver; anchor matches play every game.
+        lock = FakeLock()
+        first = FakeProcess([fakes.start(), fakes.complete()])
+        second = FakeProcess([fakes.start(), fakes.complete("fixed")])
+        second.pid = FAKE_PID + 1
+        spawn = FakeSpawn(first, second)
+        driver = RunnerDriver(tmp_path, spawn=spawn, grace_s=0.05, lock=lock)
+
+        await driver.run(_request(), asyncio.Event())
+        await driver.run(_request(early_stop=False), asyncio.Event())
+
+        assert spawn.fds == [(lock.fd,), (lock.fd,)]
+        assert lock.record == [
+            f"started {FAKE_PID}",
+            "stopped",
+            f"started {FAKE_PID + 1}",
+            "stopped",
+        ]
+
+    async def test_a_runner_that_cannot_be_stopped_stays_named(self, tmp_path: Path) -> None:
+        lock = FakeLock()
+        process = FakeProcess([fakes.start()], hang=True, ignore_terminate=True, ignore_kill=True)
+
+        report, _ = await _drive(
+            tmp_path, process, request=_request(timeout_s=0.05), grace_s=0.05, lock=lock
+        )
+
+        assert report.exit_code is None
+        assert lock.record == [f"started {FAKE_PID}"]
+
+    async def test_a_runner_that_closed_its_output_but_wont_die_stays_named(
+        self, tmp_path: Path
+    ) -> None:
+        lock = FakeLock()
+        process = FakeProcess(
+            [fakes.start()], hang=True, close_output=True, ignore_terminate=True, ignore_kill=True
+        )
+
+        report, _ = await _drive(tmp_path, process, grace_s=0.05, lock=lock)
+
+        assert (report.ending, report.exit_code) == ("exited", None)
+        assert lock.record == [f"started {FAKE_PID}"]
+
+    async def test_a_runner_that_cannot_start_is_never_named(self, tmp_path: Path) -> None:
+        lock = FakeLock()
+        driver = RunnerDriver(tmp_path, spawn=_cannot_start, grace_s=0.05, lock=lock)
+
+        report = await driver.run(_request(), asyncio.Event())
+
+        assert report.start_error is not None
+        assert lock.record == []
+
+    async def test_a_runner_stopped_after_an_error_is_taken_out(self, tmp_path: Path) -> None:
+        lock = FakeLock()
+        process = FakeProcess([fakes.start()], hang=True, fail_read=RuntimeError("a bug"))
+
+        with pytest.raises(RuntimeError, match="a bug"):
+            await _drive(tmp_path, process, grace_s=0.05, lock=lock)
+
+        assert process.returncode is not None
+        assert lock.record == [f"started {FAKE_PID}", "stopped"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pass_fds", [(FAKE_FD,), ()])
+async def test_spawn_process_passes_on_only_the_descriptors_it_is_given(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pass_fds: tuple[int, ...]
+) -> None:
+    # The same as TestSpawnProcess below, without starting a process, so that
+    # the unit tests check it too.
+    seen: list[dict[str, object]] = []
+
+    async def create(*argv: str, **kwargs: object) -> FakeProcess:
+        seen.append(kwargs)
+        return FakeProcess()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", create)
+    with tempfile.TemporaryFile() as stderr:
+        await spawn_process(["runner"], tmp_path, stderr, {}, list(pass_fds))
+
+    (kwargs,) = seen
+    assert tuple(cast("Sequence[int]", kwargs["pass_fds"])) == pass_fds
+    # True, as by default, so every other descriptor is closed.
+    assert kwargs.get("close_fds", True) is True
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+class TestSpawnProcess:
+    @staticmethod
+    async def _received(tmp_path: Path, *, handed_over: bool) -> bytes:
+        """What reaches a pipe from a process that writes to its descriptor, handed it or not."""
+        read, write = os.pipe()
+        # Inheritable, so it would reach the process if spawn_process passed on
+        # every descriptor that can be.
+        os.set_inheritable(write, True)
+        try:
+            program = (
+                "import contextlib, os\n"
+                f"with contextlib.suppress(OSError):\n    os.write({write}, b'held')\n"
+            )
+            with tempfile.TemporaryFile() as stderr:
+                process = await spawn_process(
+                    [sys.executable, "-c", program],
+                    tmp_path,
+                    stderr,
+                    dict(os.environ),
+                    (write,) if handed_over else (),
+                )
+                assert await process.wait() == 0
+            os.close(write)
+            write = -1
+            return os.read(read, 16)
+        finally:
+            os.close(read)
+            if write != -1:
+                os.close(write)
+
+    async def test_hands_over_the_descriptors_it_is_given(self, tmp_path: Path) -> None:
+        assert await self._received(tmp_path, handed_over=True) == b"held"
+
+    async def test_hands_over_no_other_descriptor(self, tmp_path: Path) -> None:
+        assert await self._received(tmp_path, handed_over=False) == b""
 
 
 @pytest.mark.asyncio
@@ -464,12 +645,7 @@ class TestDriver:
         assert report.failure() == "the runner closed its output but didn't exit"
 
     async def test_a_runner_that_cannot_start(self, tmp_path: Path) -> None:
-        async def cannot_start(
-            argv: Sequence[str], cwd: Path, stderr: IO[bytes], env: Mapping[str, str]
-        ) -> FakeProcess:
-            raise FileNotFoundError(2, "No such file or directory", argv[0])
-
-        driver = RunnerDriver(tmp_path, spawn=cannot_start, grace_s=0.05)
+        driver = RunnerDriver(tmp_path, spawn=_cannot_start, grace_s=0.05)
         report = await driver.run(_request(), asyncio.Event())
 
         assert not report.succeeded

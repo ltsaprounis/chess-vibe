@@ -206,12 +206,38 @@ class FakeSpawn:
         self._processes = list(processes)
         self.calls: list[tuple[list[str], Path]] = []
         self.envs: list[dict[str, str]] = []
+        self.fds: list[tuple[int, ...]] = []
 
     async def __call__(
-        self, argv: Sequence[str], cwd: Path, stderr: IO[bytes], env: Mapping[str, str]
+        self,
+        argv: Sequence[str],
+        cwd: Path,
+        stderr: IO[bytes],
+        env: Mapping[str, str],
+        pass_fds: Sequence[int],
     ) -> FakeProcess:
         self.calls.append((list(argv), cwd))
         self.envs.append(dict(env))
+        self.fds.append(tuple(pass_fds))
         process = self._processes.pop(0)
         stderr.write(process.stderr_text)
         return process
+
+
+# Not a descriptor any process has open: a fake lock's, which only a fake
+# spawn ever receives.
+FAKE_FD = 999_999
+
+
+class FakeLock:
+    """Stands in for the lab's lock: a descriptor to hand over, and the runners named in it."""
+
+    def __init__(self) -> None:
+        self.fd = FAKE_FD
+        self.record: list[str] = []
+
+    def runner_started(self, pid: int) -> None:
+        self.record.append(f"started {pid}")
+
+    def runner_stopped(self) -> None:
+        self.record.append("stopped")

@@ -503,6 +503,46 @@ def _kill_session(sid: int) -> None:
             os.kill(pid, signal.SIGKILL)
 
 
+def _await_stderr(process: subprocess.Popen[str], marker: str, seconds: float) -> str:
+    """Read the process's stderr from its descriptor until ``marker`` has come; return it.
+
+    Not through the text wrapper's readline: a line it had already buffered
+    wouldn't wake select, and the process may write nothing more.
+    """
+    assert process.stderr is not None
+    fd = process.stderr.fileno()
+    seen = b""
+    deadline = time.monotonic() + seconds
+    while marker.encode() not in seen:
+        text = seen.decode(errors="replace")
+        assert time.monotonic() < deadline, f"no {marker!r} in time:\n{text}"
+        ready, _, _ = select.select([fd], [], [], 1.0)
+        if ready:
+            chunk = os.read(fd, 65536)
+            assert chunk, f"stderr closed before {marker!r}:\n{text}"
+            seen += chunk
+    return seen.decode(errors="replace")
+
+
+def _runner_in(sid: int) -> int | None:
+    """The pid of the runner in session ``sid``, or None if there's none."""
+    # -ww: never cut the command short, whatever the terminal's width.
+    out = subprocess.run(
+        ["ps", "-A", "-ww", "-o", "pid=,command="],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    ).stdout
+    for line in out.splitlines():
+        pid, _, command = line.strip().partition(" ")
+        if "-m sprt_runner run" in command:
+            with contextlib.suppress(OSError):
+                if os.getsid(int(pid)) == sid:
+                    return int(pid)
+    return None
+
+
 class TestProcess:
     def test_python_dash_m_lab(self) -> None:
         result = subprocess.run(
@@ -603,7 +643,8 @@ class TestProcess:
         self, lab_repo: LabRepo, tmp_path: Path
     ) -> None:
         # SIGKILL can't be handled: the lab dies at once, recording nothing and
-        # leaving its runner to play on, and its lock goes with it.
+        # leaving its runner to play on, holding the lab's lock. Here the whole
+        # session is killed, the runner with it, so the lock goes with them.
         slow_games = dict(CONFIG)
         slow_games["fast"] = dict(CONFIG["fast"], tc="wtime=60000,btime=60000,winc=0,binc=0")
         config = tmp_path / "slow-games.toml"
@@ -664,6 +705,68 @@ class TestProcess:
             code, printed = _attempt(lab_repo, pending, again, str(config))
 
             assert (code, printed["check"]) == (3, "retry"), printed
+        finally:
+            _kill_session(process.pid)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                process.wait(timeout=10)
+
+    def test_a_runner_left_by_a_killed_lab_holds_the_lock_until_it_stops(
+        self, lab_repo: LabRepo, tmp_path: Path
+    ) -> None:
+        # A SIGKILL to the lab alone leaves its runner playing until its next
+        # line of output finds no reader, when it cleans up and stops. Until
+        # then the next command mustn't start a run beside it. The candidate
+        # answers no move until the gate opens, so no game ends, and the
+        # runner writes no line, until the test opens it.
+        gate = tmp_path / "gate"
+        slow_games = dict(CONFIG)
+        slow_games["fast"] = dict(CONFIG["fast"], tc="wtime=60000,btime=60000,winc=0,binc=0")
+        config = tmp_path / "slow-games.toml"
+        config.write_text(toml_dumps(slow_games))
+        thinking = lab_repo.accept("think:200")
+        candidate = lab_repo.commit_mode(f"wait:{gate}", thinking)
+        argv = [
+            *(sys.executable, "-m", "lab", "attempt", "--repo", str(lab_repo.root)),
+            *("--config", str(config), "--base", thinking, "--candidate", candidate),
+            *("--hypothesis", "Think less"),
+        ]
+        process = subprocess.Popen(
+            argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            _await_stderr(process, "fast SPRT: started", 60)
+            runner = _runner_in(process.pid)
+            assert runner is not None
+            pending = git(lab_repo.root, "rev-parse", "refs/lab/pending").strip()
+
+            process.kill()
+            # Not reaped, so its pid can't be reused while its session is checked.
+            exited = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
+            assert exited is not None
+            assert exited.si_code == os.CLD_KILLED
+            assert runner in _session_members(process.pid)
+
+            code, printed = _attempt(lab_repo, thinking, candidate, str(config))
+
+            assert (code, printed["check"]) == (3, "busy"), printed
+            assert f"runner it started (pid {runner})" in printed["message"]
+            assert lab_repo.lab_main() == thinking
+
+            gate.touch()
+            deadline = time.monotonic() + 120
+            while [pid for pid in _session_members(process.pid) if pid != process.pid]:
+                assert time.monotonic() < deadline, "the runner didn't stop by itself"
+                time.sleep(0.5)
+            assert not any((lab_repo.root / ".worktrees").glob("*"))
+
+            code, printed = _attempt(lab_repo, thinking, candidate, str(config))
+
+            assert (code, printed["check"]) == (3, "base"), printed
+            assert lab_repo.lab_main() == pending
         finally:
             _kill_session(process.pid)
             with contextlib.suppress(subprocess.TimeoutExpired):

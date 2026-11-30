@@ -209,8 +209,10 @@ def runner_worktree_problem(git: Repo, repo: Path, commits: Iterable[str]) -> st
     - a worktree already there it plays, whatever it holds, a commit checked
       out there or uncommitted work included, as that commit, and then
       removes. A runner killed before it cleaned up leaves its own behind,
-      and one still running, as a runner whose lab was killed alone is until
-      its next line of output, holds them, so the lab doesn't remove them;
+      and one still running holds them. A runner the lab started holds the
+      lab's lock until it exits, so a command doesn't get this far while one
+      runs, but one started some other way, such as from the web UI,
+      doesn't: the lab can't tell which it is, so it doesn't remove them;
     - one deleted by hand that git still has, it can't make again;
     - anything else there: what has a ``.git`` entry, through a symlink
       too, it plays as a worktree, whether or not git has it; a directory
