@@ -23,6 +23,8 @@ def test_a_second_command_is_refused_while_the_first_runs(tmp_path: Path) -> Non
     assert caught.value.check == "busy"
     assert f"pid {os.getpid()}" in caught.value.message
     assert "runner it started" not in caught.value.message
+    # Something a killed command started may hold it, named nowhere.
+    assert f"`lsof {tmp_path / LOCK_NAME}`" in caught.value.message
     assert (tmp_path / LOCK_NAME).exists()
 
 
@@ -74,6 +76,80 @@ def test_a_second_command_is_told_about_the_runner(tmp_path: Path) -> None:
     assert f"pid {os.getpid()}" in message
     assert f"runner it started (pid {FAKE_PID})" in message
     assert "killed" in message
+
+
+def test_names_a_check_beside_the_lab_while_it_runs(tmp_path: Path) -> None:
+    with exclusive(tmp_path) as held:
+        held.check_started(FAKE_PID)
+        assert (tmp_path / LOCK_NAME).read_text() == f"lab {os.getpid()}\ncheck {FAKE_PID}\n"
+
+        held.check_stopped()
+        assert (tmp_path / LOCK_NAME).read_text() == f"lab {os.getpid()}\n"
+
+
+def _still_there(pgid: int) -> bool:
+    return True
+
+
+def _gone(pgid: int) -> bool:
+    return False
+
+
+def test_a_second_command_is_told_how_to_end_a_check_still_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Step 4's command leads a process group of its own, which its pid
+    # names, and an attempt killed during step 4 hasn't been recorded.
+    monkeypatch.setattr(lock, "_group_left", _still_there)
+    with exclusive(tmp_path) as held:
+        held.check_started(FAKE_PID)
+        with pytest.raises(Refused) as caught, exclusive(tmp_path):
+            pass
+
+    message = caught.value.message
+    assert caught.value.check == "busy"
+    assert f"pid {os.getpid()}" in message
+    assert f"step 4's check it started (pid {FAKE_PID})" in message
+    assert "If that command was killed, its check holds the lock until it ends by itself" in message
+    assert "Once the lab's own pid has gone" in message
+    assert f"`pgrep -g {FAKE_PID}`" in message
+    assert f"`kill -- -{FAKE_PID}`" in message
+    assert "can be made again" in message
+    assert "runner it started" not in message
+
+
+def test_a_check_whose_group_has_gone_is_not_advised_to_be_killed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Its id may belong to another group by now.
+    monkeypatch.setattr(lock, "_group_left", _gone)
+    with exclusive(tmp_path) as held:
+        held.check_started(FAKE_PID)
+        with pytest.raises(Refused) as caught, exclusive(tmp_path):
+            pass
+
+    message = caught.value.message
+    assert caught.value.check == "busy"
+    assert f"step 4's check it started (pid {FAKE_PID}) has ended" in message
+    assert f"`lsof {tmp_path / LOCK_NAME}`" in message
+    assert "kill" not in message
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("group", "left"),
+    [
+        # pytest's own group, which is only looked at, never signalled.
+        pytest.param(os.getpgrp(), True, id="ours"),
+        pytest.param(FAKE_PID, False, id="gone"),
+        # `kill -- -0` would reach the reader's own group, and 1 is init's.
+        pytest.param(0, False, id="zero"),
+        pytest.param(1, False, id="init"),
+        pytest.param(2**80, False, id="too-large"),
+    ],
+)
+def test_whether_a_check_has_anything_left(group: int, left: bool) -> None:
+    assert lock._group_left(group) is left  # pyright: ignore[reportPrivateUsage]
 
 
 def test_hands_out_the_locked_file(tmp_path: Path) -> None:

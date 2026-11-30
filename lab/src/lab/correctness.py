@@ -17,6 +17,16 @@ Each command runs in a session of its own, so the lab can end it and every
 process it started (``uv run`` starts Python, which pytest may fork) at the
 time limit or on a stop request. A failed check refuses the attempt: nothing
 about the candidate's strength was measured, so nothing is recorded.
+
+Each command holds the lab's lock too, as the runner does (see
+:mod:`lab.lock`): it inherits the open file the lock belongs to, and the lock's
+record names it while it runs. So a lab killed during step 4 leaves the next
+command refused until the check it left has ended. Unlike the runner's, what
+a check starts may inherit the file as well, so whatever is left in a
+command's process group once it has exited is ended too: it would hold the
+lock as long as it ran, after the lab had finished. A process that leaves
+that group, as a daemon does, isn't ended with it, and holds the lock, named
+nowhere, until it exits; ``lsof`` on the lock's file lists it.
 """
 
 from __future__ import annotations
@@ -33,7 +43,7 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Protocol
 
 from lab.config import CorrectnessSettings
 from lab.git import Git, GitError, clean_environment
@@ -51,6 +61,26 @@ DEFAULT_GRACE_S = 10.0
 # repository. VIRTUAL_ENV names the lab's own venv when the lab runs under
 # ``uv run``, and uv warns about it in another project.
 _DROPPED_VARIABLES = ("VIRTUAL_ENV",)
+
+
+class CheckLock(Protocol):
+    """The lab's lock, which each command holds too, from its start until it exits.
+
+    :class:`lab.lock.HeldLock`.
+    """
+
+    @property
+    def fd(self) -> int:
+        """The open file the lock belongs to, which each command inherits."""
+        ...
+
+    def check_started(self, pid: int) -> None:
+        """Name the command in the lock's record, once it has started."""
+        ...
+
+    def check_stopped(self) -> None:
+        """Take it out of the record, once it has exited."""
+        ...
 
 
 @dataclass(frozen=True)
@@ -104,7 +134,7 @@ def _warn_unremoved(function: Callable[..., object], path: str, error: BaseExcep
 
 
 def _signal_group(pid: int, sig: signal.Signals) -> None:
-    """Signal the session a command leads, ignoring one that has already gone.
+    """Signal the process group a command leads, ignoring one that has already gone.
 
     macOS answers EPERM for a group whose only member is an exited process not
     yet reaped, and ESRCH once it is. While any member lives, its group id
@@ -136,6 +166,38 @@ async def _wait(
     return "stopped" if stopping in done else "timeout"
 
 
+def _anything_left(pid: int) -> bool:
+    """Whether any process is left in the process group a command led.
+
+    One whose only members have exited, not yet reaped, counts as empty:
+    macOS answers EPERM for it, and an exited process holds nothing open.
+    """
+    try:
+        os.killpg(pid, 0)
+    except (ProcessLookupError, PermissionError):
+        return False
+    return True
+
+
+async def _end_what_is_left(pid: int, shown: str, grace_s: float) -> None:
+    """End what's left in a command's process group: SIGTERM, then SIGKILL.
+
+    It would hold the lab's lock, which it may have inherited, for as long as
+    it ran. The SIGKILL goes out even if the wait for SIGTERM is cancelled.
+    """
+    if not _anything_left(pid):
+        return
+    logger.warning("correctness: ending what `%s` left in its process group", shown)
+    _signal_group(pid, signal.SIGTERM)
+    try:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + grace_s
+        while _anything_left(pid) and loop.time() < deadline:
+            await asyncio.sleep(0.05)
+    finally:
+        _signal_group(pid, signal.SIGKILL)
+
+
 async def _end_group(process: asyncio.subprocess.Process, grace_s: float) -> None:
     """SIGTERM the command's whole group, then SIGKILL whatever is left."""
     _signal_group(process.pid, signal.SIGTERM)
@@ -154,9 +216,11 @@ async def _run(
     limit: str,
     stop: asyncio.Event,
     grace_s: float,
+    lock: CheckLock | None,
 ) -> _Failure | None:
     """Run one command to the end: None if it exits 0, else why it failed."""
     shown = shlex.join(command)
+    handed = () if lock is None else (lock.fd,)
     with contextlib.ExitStack() as files:
         try:
             output = files.enter_context(tempfile.TemporaryFile())
@@ -171,13 +235,27 @@ async def _run(
                 stderr=asyncio.subprocess.STDOUT,
                 start_new_session=True,
                 env=environment,
+                pass_fds=handed,
             )
         except OSError as e:
             return _Failure(False, f"`{shown}` couldn't start: {e}", ran=False)
+        if lock is not None:
+            lock.check_started(process.pid)
         logger.info("correctness: running `%s`", shown)
-        ending = await _wait(process, deadline, stop)
+        try:
+            ending = await _wait(process, deadline, stop)
+            if ending is not None:
+                await _end_group(process, grace_s)
+        finally:
+            await _end_what_is_left(process.pid, shown, grace_s)
+            if process.returncode is None:
+                # Killed just now, as when the check is cancelled: reap it.
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(process.wait(), grace_s)
+            # A command that wouldn't die still holds the lock, so it stays named.
+            if lock is not None and process.returncode is not None:
+                lock.check_stopped()
         if ending is not None:
-            await _end_group(process, grace_s)
             if ending == "stopped":
                 return _Failure(True, f"stopped by a signal during `{shown}`")
             return _Failure(False, f"`{shown}` ran past the checks' {limit}")
@@ -201,6 +279,7 @@ async def check_correctness(
     scratch: Path | None = None,
     grace_s: float = DEFAULT_GRACE_S,
     clock: Callable[[], float] = time.monotonic,
+    lock: CheckLock | None = None,
 ) -> CorrectnessResult:
     """Run the configured checks in a worktree at the candidate.
 
@@ -213,6 +292,8 @@ async def check_correctness(
             temporary directory by default.
         grace_s: How long a command has to exit after SIGTERM.
         clock: Seconds, for timing the checks.
+        lock: The lab's lock, which each command is handed, and named in
+            while it runs, or None to hand it nothing.
 
     Returns:
         Whether every command exited 0 in time.
@@ -249,7 +330,7 @@ async def check_correctness(
             if stop.is_set():
                 return result(False, True, "stopped by a signal")
             failure = await _run(
-                command, tree / ENGINE_DIR, environment, deadline, limit, stop, grace_s
+                command, tree / ENGINE_DIR, environment, deadline, limit, stop, grace_s, lock
             )
             if failure is not None:
                 return result(False, failure.stopped, failure.message, failure.ran)
