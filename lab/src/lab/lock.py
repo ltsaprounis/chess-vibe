@@ -1,4 +1,4 @@
-"""One lab command at a time in a repository, the runners it starts included.
+"""One lab command at a time in a repository, the runners and checks it starts included.
 
 The runner builds each ``ENGINE:COMMIT`` in ``.worktrees/<commit>`` under the
 repository root, and the first run to finish removes it, so two runs at once
@@ -11,16 +11,17 @@ The lock belongs to the open file, not to a process: it goes when the last
 process that has the file open closes it, however each one ends. That's how
 ``flock`` works on a local filesystem. A network filesystem may emulate it
 with locks that belong to a process, as Linux's NFS does, and then the lock
-goes with the lab, and a runner the lab left running doesn't keep the next
-command out.
+goes with the lab, and a runner or check the lab left running doesn't keep
+the next command out.
 
-The lab hands the file to every runner it starts, so the lock stays held
-while a runner runs, even once the lab has gone. That's what happens when
-the lab alone is killed, by a SIGKILL to its pid, say: its runner plays on
-until it next writes a line, then cleans up and stops, and until then the
-next command is refused. No pid decides whether a runner still runs, so a
-pid the system has since given another process can't mislead it. The file
-names the lab's pid and, while a runner runs, the runner's, for the
+The lab hands the file to every runner it starts, and to each of step 4's
+commands, so the lock stays held while one runs, even once the lab has
+gone. That's what happens when the lab alone is killed, by a SIGKILL to its
+pid, say: its runner plays on until it next writes a line, then cleans up
+and stops, and a check runs on until it ends, and until then the next
+command is refused. No pid decides whether one still runs, so a pid the
+system has since given another process can't mislead it. The file names
+the lab's pid and, while a runner or a check runs, its pid too, for the
 refusal's message.
 
 The lock can't see a runner started some other way, such as from the web
@@ -46,7 +47,7 @@ LOCK_NAME = "lab.lock"
 # How much of the lock file a refusal reads: its record is two short lines.
 _RECORD_LIMIT = 256
 
-_RECORD_LINE = re.compile(r"(lab|runner) ([0-9]+)")
+_RECORD_LINE = re.compile(r"(lab|runner|check) ([0-9]+)")
 
 
 def _write(fd: int, text: str) -> None:
@@ -71,7 +72,7 @@ class HeldLock:
     Attributes:
         fd: The open file the lock belongs to. The processes the lab starts
             don't inherit it, unless the lab hands it to one, as it does to
-            each runner.
+            each runner and each of step 4's commands.
     """
 
     def __init__(self, fd: int) -> None:
@@ -85,6 +86,14 @@ class HeldLock:
 
     def runner_stopped(self) -> None:
         """Take the runner out of the record, once it has exited."""
+        _write(self.fd, self._lab)
+
+    def check_started(self, pid: int) -> None:
+        """Name one of step 4's commands, handed the lock, beside the lab, while it runs."""
+        _write(self.fd, f"{self._lab}check {pid}\n")
+
+    def check_stopped(self) -> None:
+        """Take the command out of the record, once it has exited."""
         _write(self.fd, self._lab)
 
 
@@ -104,18 +113,59 @@ def _open(directory: Path) -> int:
         os.close(fd)
 
 
-def _busy(record: bytes) -> Refused:
-    """The refusal for a lock held by another command, or by a runner it started."""
+def _group_left(pgid: int) -> bool:
+    """Whether process group ``pgid`` still has a process in it, for a refusal's wording only.
+
+    While it has, the system can't give its id to another group, so it's
+    safe to advise killing it. 0 and 1 never are: ``kill -- -0`` signals the
+    reader's own group.
+    """
+    if pgid <= 1:
+        return False
+    try:
+        os.killpg(pgid, 0)
+    except (ProcessLookupError, OverflowError):
+        return False
+    except PermissionError:
+        # It's there, if only as an exited process not yet reaped.
+        return True
+    return True
+
+
+def _busy(record: bytes, lock_file: Path) -> Refused:
+    """The refusal for a lock held by another command, or by a runner or check it started."""
     pids: dict[str, str] = {}
     for line in record.decode(errors="replace").splitlines():
         found = _RECORD_LINE.fullmatch(line)
         if found is not None:
             pids[found[1]] = found[2]
     holder = f"another lab command is running in this repository (pid {pids.get('lab', 'unknown')})"
+    unnamed = (
+        f"something it started still holds the lock: `lsof {lock_file}` lists what has "
+        "its file open"
+    )
+    check = pids.get("check")
+    if check is not None and not _group_left(int(check)):
+        return Refused(
+            "busy",
+            f"{holder}, and step 4's check it started (pid {check}) has ended, but {unnamed}",
+        )
+    if check is not None:
+        # Each check leads a process group of its own, which its pid names.
+        return Refused(
+            "busy",
+            f"{holder}, with step 4's check it started (pid {check}): wait for it to finish. "
+            "If that command was killed, its check holds the lock until it ends by itself. "
+            f"Once the lab's own pid has gone, `pgrep -g {check}` lists what's left of the "
+            f"check, and `kill -- -{check}` ends it: an attempt killed during its checks "
+            "hasn't been recorded, so it can be made again",
+        )
     runner = pids.get("runner")
     if runner is None:
         return Refused(
-            "busy", f"{holder}, and the runner allows one run at a time: wait for it to finish"
+            "busy",
+            f"{holder}, and the runner allows one run at a time: wait for it to finish. If "
+            f"that command has gone, {unnamed}",
         )
     return Refused(
         "busy",
@@ -127,24 +177,24 @@ def _busy(record: bytes) -> Refused:
 
 @contextmanager
 def exclusive(directory: Path) -> Iterator[HeldLock]:
-    """Hold the lab's lock in ``directory``, or refuse if a command or its runner holds it.
+    """Hold the lab's lock in ``directory``, or refuse if a command, or what it started, does.
 
     Args:
         directory: The repository's git directory.
 
     Yields:
-        The lock, which the command hands to each runner it starts.
+        The lock, which the command hands to each runner and check it starts.
 
     Raises:
-        Refused: If another lab command holds the lock, or a runner one
-            started does. Its message gives their pids.
+        Refused: If another lab command holds the lock, or a runner or a
+            check one started does. Its message gives their pids.
     """
     fd = _open(directory)
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise _busy(os.pread(fd, _RECORD_LIMIT, 0)) from None
+            raise _busy(os.pread(fd, _RECORD_LIMIT, 0), directory / LOCK_NAME) from None
         yield HeldLock(fd)
     finally:
         os.close(fd)
