@@ -6,6 +6,7 @@ import asyncio
 import logging
 import os
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -309,6 +310,44 @@ async def test_a_candidate_that_cannot_be_checked_out(
     assert not result.passed
     assert not result.ran
     assert "couldn't check out" in result.message
+    assert list(scratch.iterdir()) == []
+
+
+async def test_a_workspace_that_cannot_be_made(repo: tuple[Path, str], tmp_path: Path) -> None:
+    # A full disk, or a scratch directory that's gone: nothing the candidate did.
+    result = await _check(repo, tmp_path / "gone", [[PYTHON, "-c", "pass"]])
+
+    assert not result.passed
+    assert not result.ran
+    assert "couldn't make a directory" in result.message
+
+
+async def test_a_file_for_the_output_that_cannot_be_made(
+    repo: tuple[Path, str], scratch: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "gone"))
+
+    result = await _check(repo, scratch, [[PYTHON, "-c", "pass"]])
+
+    assert not result.passed
+    assert not result.ran
+    assert "couldn't make a file for" in result.message
+    assert list(scratch.iterdir()) == []
+
+
+async def test_a_uv_config_that_cannot_be_copied(repo: tuple[Path, str], scratch: Path) -> None:
+    root, _ = repo
+    config = root / "uv.toml"
+    config.write_text('python-preference = "system"\n')
+    config.chmod(0o000)
+    try:
+        result = await _check(repo, scratch, [[PYTHON, "-c", "pass"]])
+    finally:
+        config.chmod(0o600)
+
+    assert not result.passed
+    assert not result.ran
+    assert "couldn't copy" in result.message
     assert list(scratch.iterdir()) == []
 
 

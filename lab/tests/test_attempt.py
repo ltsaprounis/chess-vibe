@@ -33,6 +33,7 @@ from tests.history import record_attempt
 pytestmark = pytest.mark.asyncio
 
 LAB_MAIN = "refs/heads/lab/main"
+RECORDED = "refs/lab/recorded"
 HYPOTHESIS = "Search captures first"
 PYPROJECT = """[project]
 name = "lab-engine"
@@ -50,6 +51,10 @@ async def _attempt(
         candidate=world.candidate if candidate is None else candidate,
     )
     return await run_attempt(world.lab, request, asyncio.Event())
+
+
+def _lab_refs(git: FakeRepo) -> dict[str, str]:
+    return {name: commit for name, commit in git.refs.items() if name.startswith("refs/lab/")}
 
 
 def _ledger(git: FakeRepo) -> Ledger:
@@ -70,7 +75,7 @@ def _assert_refused(world: World, outcome: Outcome, check: str, *words: str) -> 
     for word in words:
         assert word in outcome.message
     assert world.git.refs[LAB_MAIN] == world.base
-    assert not any(ref.startswith("refs/lab/") for ref in world.git.refs)
+    assert _lab_refs(world.git) == {RECORDED: world.base}
     assert world.runner.requests == []
 
 
@@ -115,7 +120,7 @@ class TestPreconditions:
     ) -> None:
         world = make_world(tmp_path)
         world.base = world.git.add_commit(files, [world.base])
-        world.git.refs[LAB_MAIN] = world.base
+        world.git.refs[LAB_MAIN] = world.git.refs[RECORDED] = world.base
         candidate = world.git.add_commit({"engines/lab-engine/engine.py": "v2\n"}, [world.base])
 
         outcome = await _attempt(world, candidate=candidate)
@@ -142,6 +147,46 @@ class TestPreconditions:
         assert world.git.refs[LAB_MAIN] == tuned
         assert world.check.calls == []
         assert world.runner.requests == []
+
+    async def test_lab_main_moved_back_to_an_older_record(self, tmp_path: Path) -> None:
+        # The record of attempt 2 would stop counting, and its engine could be tried again.
+        world = make_world(tmp_path, finished("H0"), finished("H0"))
+        await _attempt(world)
+        first = world.git.refs[LAB_MAIN]
+        second = world.git.add_commit({"engines/lab-engine/engine.py": "v3\n"}, [first])
+        await _attempt(world, base=first, candidate=second)
+        last = world.git.refs[LAB_MAIN]
+        world.git.refs[LAB_MAIN] = first
+        again = world.git.add_commit({"engines/lab-engine/engine.py": "v3\n"}, [first])
+
+        outcome = await _attempt(world, base=first, candidate=again)
+
+        assert (outcome.kind, outcome.check) == ("refused", "tip")
+        assert f"the lab's last record is {last[:12]}" in outcome.message
+        assert world.git.refs[LAB_MAIN] == first
+        assert len(world.runner.requests) == 2
+
+    async def test_without_the_ref_to_the_labs_last_record(self, tmp_path: Path) -> None:
+        world = make_world(tmp_path)
+        del world.git.refs[RECORDED]
+
+        outcome = await _attempt(world)
+
+        assert (outcome.kind, outcome.check) == ("refused", "tip")
+        assert "refs/lab/recorded" in outcome.message
+        assert "put refs/lab/recorded back at the lab's last record" in outcome.message
+        assert "update-ref refs/heads/lab/main" not in outcome.message
+        assert world.runner.requests == []
+
+    async def test_a_held_ref_lock_is_refused_before_anything_runs(self, tmp_path: Path) -> None:
+        # A delete needs packed-refs.lock, which a git killed while holding it leaves behind.
+        world = make_world(tmp_path, finished("H0"))
+        world.git.locked.add("packed-refs")
+
+        outcome = await _attempt(world)
+
+        _assert_refused(world, outcome, "ref-lock", "packed-refs.lock")
+        assert world.check.calls == []
 
     async def test_a_ledger_line_dropped_by_a_stale_checkout(self, tmp_path: Path) -> None:
         # A worktree left on lab/main commits the ledger it checked out, from
@@ -171,7 +216,7 @@ class TestPreconditions:
         assert edited != recorded
         forged = world.git.add_commit({LEDGER_PATH: edited}, [second.base])
         assert second.base == first_record
-        world.git.refs[LAB_MAIN] = forged
+        world.git.refs[LAB_MAIN] = world.git.refs[RECORDED] = forged
         candidate = world.git.add_commit({"engines/lab-engine/engine.py": "v4\n"}, [forged])
 
         outcome = await _attempt(world, base=forged, candidate=candidate)
@@ -185,7 +230,7 @@ class TestPreconditions:
         record_attempt(world.git, attempt_entry(verdict="rejected", reasons=["h0"]))
         recorded = world.git.refs[LAB_MAIN]
         empty = world.git.add_commit({}, [recorded], "an empty commit on lab/main")
-        world.git.refs[LAB_MAIN] = empty
+        world.git.refs[LAB_MAIN] = world.git.refs[RECORDED] = empty
         candidate = world.git.add_commit({"engines/lab-engine/engine.py": "v4\n"}, [empty])
 
         outcome = await _attempt(world, base=empty, candidate=candidate)
@@ -203,7 +248,7 @@ class TestPreconditions:
         amended = world.git.add_commit(
             {LEDGER_PATH: ledger, "engines/lab-engine/engine.py": "amended\n"}, [world.base]
         )
-        world.git.refs[LAB_MAIN] = amended
+        world.git.refs[LAB_MAIN] = world.git.refs[RECORDED] = amended
         candidate = world.git.add_commit({"engines/lab-engine/engine.py": "v4\n"}, [amended])
 
         outcome = await _attempt(world, base=amended, candidate=candidate)
@@ -219,7 +264,7 @@ class TestPreconditions:
         assert ledger is not None
         side = world.git.add_commit({"engines/lab-engine/side.py": "s\n"}, [world.base])
         merge = world.git.add_commit({LEDGER_PATH: ledger}, [entry.base, side])
-        world.git.refs[LAB_MAIN] = merge
+        world.git.refs[LAB_MAIN] = world.git.refs[RECORDED] = merge
         candidate = world.git.add_commit({"engines/lab-engine/engine.py": "v4\n"}, [merge])
 
         outcome = await _attempt(world, base=merge, candidate=candidate)
@@ -235,7 +280,7 @@ class TestPreconditions:
             attempt_entry(2, base=world.base, verdict="rejected", reasons=["h0"])
         )
         tip = world.git.add_commit({LEDGER_PATH: two}, [world.base])
-        world.git.refs[LAB_MAIN] = tip
+        world.git.refs[LAB_MAIN] = world.git.refs[RECORDED] = tip
         candidate = world.git.add_commit({"engines/lab-engine/engine.py": "v4\n"}, [tip])
 
         outcome = await _attempt(world, base=tip, candidate=candidate)
@@ -292,7 +337,7 @@ class TestPreconditions:
     async def test_a_corrupt_ledger(self, tmp_path: Path) -> None:
         world = make_world(tmp_path)
         broken_tip = world.git.add_commit({LEDGER_PATH: "{not json\n"}, [world.base])
-        world.git.refs[LAB_MAIN] = broken_tip
+        world.git.refs[LAB_MAIN] = world.git.refs[RECORDED] = broken_tip
         candidate = world.git.add_commit({"engines/lab-engine/engine.py": "v2\n"}, [broken_tip])
 
         outcome = await _attempt(world, base=broken_tip, candidate=candidate)
@@ -302,6 +347,9 @@ class TestPreconditions:
         assert world.runner.requests == []
 
     async def test_a_leftover_rejected_ref(self, tmp_path: Path) -> None:
+        # The lab writes refs/lab/rejected/<id> only as that attempt starts, so
+        # one the ledger has no attempt for most likely means lab/main and
+        # refs/lab/recorded were both moved back past the attempt's record.
         world = make_world(tmp_path)
         world.git.refs["refs/lab/rejected/1"] = world.base
 
@@ -309,6 +357,9 @@ class TestPreconditions:
 
         assert (outcome.kind, outcome.check) == ("refused", "rejected-ref")
         assert "refs/lab/rejected/1" in outcome.message
+        assert "The lab writes it only as attempt 1 starts" in outcome.message
+        assert "both moved back" in outcome.message
+        assert "git reflog refs/heads/lab/main" in outcome.message
         assert world.runner.requests == []
 
     @pytest.mark.parametrize("which", ["base", "candidate"])
@@ -320,12 +371,51 @@ class TestPreconditions:
         mine = world.repo / ".worktrees" / commit
         mine.mkdir(parents=True)
         (mine / "work.py").write_text("uncommitted\n")
+        world.git.worktrees.add(str(mine))
 
         outcome = await _attempt(world)
 
         _assert_refused(world, outcome, "worktree", f".worktrees/{commit}", "git worktree remove")
         assert world.check.calls == []
         assert (mine / "work.py").read_text() == "uncommitted\n"
+
+    async def test_a_worktree_deleted_by_hand_that_git_still_has(self, tmp_path: Path) -> None:
+        # git won't add a worktree where it still has one registered.
+        world = make_world(tmp_path)
+        world.git.worktrees.add(str(world.repo / ".worktrees" / world.base))
+
+        outcome = await _attempt(world)
+
+        _assert_refused(
+            world, outcome, "worktree", f".worktrees/{world.base}", "git worktree prune"
+        )
+
+    @pytest.mark.parametrize("kind", ["directory", "dangling-symlink", "symlink-to-a-worktree"])
+    async def test_something_else_where_the_runner_builds(self, tmp_path: Path, kind: str) -> None:
+        # Not a worktree git has there, so the runner would play it, delete it, or
+        # fail to make its own there.
+        world = make_world(tmp_path)
+        there = world.repo / ".worktrees" / world.candidate
+        there.parent.mkdir(parents=True)
+        if kind == "directory":
+            there.mkdir()
+            (there / "notes.txt").write_text("mine\n")
+        elif kind == "dangling-symlink":
+            there.symlink_to(tmp_path / "nowhere")
+        else:
+            # The runner follows it, and `git worktree remove` would remove the
+            # worktree it points at.
+            elsewhere = tmp_path / "elsewhere"
+            elsewhere.mkdir()
+            (elsewhere / ".git").write_text("gitdir: somewhere\n")
+            world.git.worktrees.add(str(elsewhere))
+            there.symlink_to(elsewhere)
+
+        outcome = await _attempt(world)
+
+        _assert_refused(world, outcome, "worktree", f".worktrees/{world.candidate}", "isn't a")
+        assert "git worktree remove" not in outcome.message
+        assert there.exists(follow_symlinks=False)
 
     async def test_no_runner(self, tmp_path: Path) -> None:
         world = make_world(tmp_path)
@@ -387,10 +477,21 @@ class TestScope:
             pytest.param(
                 {".python-versions": "3.12\n"}, "engines/lab-engine/.python-versions", id="pins"
             ),
+            pytest.param(
+                # On macOS, where letter case doesn't matter, uv opens it as uv.toml.
+                {"Uv.toml": ""},
+                "engines/lab-engine/Uv.toml",
+                id="uv.toml-in-another-case",
+            ),
+            pytest.param(
+                {"pyproject.toml": None, "PyProject.toml": PYPROJECT + "\n[tool.uv]\n"},
+                "engines/lab-engine/PyProject.toml (which uv opens as pyproject.toml",
+                id="pyproject.toml-in-another-case",
+            ),
         ],
     )
     async def test_uv_settings_of_the_engines_own(
-        self, tmp_path: Path, files: dict[str, str], named: str
+        self, tmp_path: Path, files: dict[str, str | None], named: str
     ) -> None:
         # uv reads the settings nearest the engine, so these would replace the
         # checkout's uv.toml, and with it the Python the candidate runs on.
@@ -431,20 +532,44 @@ class TestScope:
 
         _assert_refused(world, outcome, "scope", "requires-python", "from >=3.13 to nothing")
 
-    async def test_a_project_file_that_is_a_directory_is_left_to_the_checks(
-        self, tmp_path: Path
+    @pytest.mark.parametrize(
+        ("files", "says"),
+        [
+            pytest.param({"pyproject.toml": "[project\n"}, "isn't valid TOML", id="a-typo"),
+            pytest.param(
+                {"pyproject.toml": None, "pyproject.toml/x": "x\n"}, "isn't a file", id="a-folder"
+            ),
+        ],
+    )
+    async def test_a_project_file_that_cannot_be_read(
+        self, tmp_path: Path, files: dict[str, str | None], says: str
     ) -> None:
-        # uv couldn't build it, so step 4 refuses it.
-        world = make_world(tmp_path)
-        world.check.result = CorrectnessResult(False, False, 1.0, "`uv run` exited 2: no project")
+        # Not a false requires-python change: the lab can't tell what it says.
+        world = make_world_with_engine_files(tmp_path, {"pyproject.toml": PYPROJECT})
         candidate = world.git.add_commit(
-            {"engines/lab-engine/engine.py": "v2\n", "engines/lab-engine/pyproject.toml/x": "x\n"},
+            {"engines/lab-engine/engine.py": "v2\n"}
+            | {f"engines/lab-engine/{name}": text for name, text in files.items()},
             [world.base],
         )
 
         outcome = await _attempt(world, candidate=candidate)
 
-        _assert_refused(world, outcome, "correctness", "no project")
+        _assert_refused(world, outcome, "scope", says, "pyproject.toml")
+        assert "requires-python" not in outcome.message
+        assert world.check.calls == []
+
+    async def test_a_symlinked_project_file(self, tmp_path: Path) -> None:
+        # uv reads the file it points at, which the lab doesn't.
+        world = make_world_with_engine_files(tmp_path, {"pyproject.toml": PYPROJECT})
+        candidate = world.git.add_commit(
+            {"engines/lab-engine/engine.py": "v2\n", "engines/lab-engine/pyproject.toml": "../x"},
+            [world.base],
+        )
+        world.git.modes[(candidate, "engines/lab-engine/pyproject.toml")] = "120000"
+
+        outcome = await _attempt(world, candidate=candidate)
+
+        _assert_refused(world, outcome, "scope", "pyproject.toml (a symlink")
 
     async def test_the_engines_dependencies_are_its_own(self, tmp_path: Path) -> None:
         world = make_world_with_engine_files(
@@ -633,7 +758,7 @@ class TestAccepted:
         tip = world.git.refs[LAB_MAIN]
         assert world.git.parents(tip) == [world.candidate]
         assert world.git.changed_paths(world.candidate, tip) == [LEDGER_PATH]
-        assert not any(ref.startswith("refs/lab/") for ref in world.git.refs)
+        assert _lab_refs(world.git) == {RECORDED: tip}
         entry = _only_entry(world.git)
         assert outcome.entry == entry
         summary = "H1 after 100 games: W 60 L 20 D 20, LLR 2.95"
@@ -926,6 +1051,40 @@ class TestFailed:
 
         assert (await _attempt(world)).kind == "accepted"
 
+    async def test_a_worktree_that_turns_up_during_the_checks(self, tmp_path: Path) -> None:
+        world = make_world(tmp_path, finished("H1"), finished("H1"))
+
+        def make_one(stop: asyncio.Event) -> None:
+            there = world.repo / ".worktrees" / world.base
+            there.mkdir(parents=True)
+            world.git.worktrees.add(str(there))
+
+        world.check.on_check = make_one
+
+        outcome = await _attempt(world)
+
+        assert (outcome.kind, outcome.check, outcome.entry) == ("refused", "worktree", None)
+        assert world.runner.requests == []
+        assert _lab_refs(world.git) == {RECORDED: world.base}
+
+    async def test_a_worktree_that_turns_up_between_the_sprts(self, tmp_path: Path) -> None:
+        world = make_world(tmp_path, finished("H1"), finished("H1"))
+
+        def make_one(request: RunRequest, stop: asyncio.Event) -> None:
+            there = world.repo / ".worktrees" / world.candidate
+            there.mkdir(parents=True)
+            world.git.worktrees.add(str(there))
+
+        world.runner.on_run = make_one
+
+        outcome = await _attempt(world)
+
+        assert outcome.kind == "failed"
+        entry = _only_entry(world.git)
+        assert entry.reasons == ["worktree"]
+        assert [s.name for s in entry.stages] == ["fast"]
+        assert len(world.runner.requests) == 1
+
     async def test_a_book_change_between_the_sprts(self, tmp_path: Path) -> None:
         world = make_world(tmp_path, finished("H1"), finished("H1"))
 
@@ -1035,6 +1194,7 @@ class TestStoppedShort:
         assert isinstance(outcome.entry, AttemptEntry)
         assert outcome.entry.verdict == "rejected"
         assert "refs/lab/pending" in outcome.message
+        assert f"with lab/main where this attempt started, at {world.base[:12]}" in outcome.message
         assert world.git.refs[LAB_MAIN] == world.base
         pending = world.git.refs["refs/lab/pending"]
         world.git.update_refs = real_update_refs  # type: ignore[method-assign]
@@ -1043,28 +1203,181 @@ class TestStoppedShort:
         assert _only_entry(world.git).reasons == ["unrecorded"]
         assert world.git.refs["refs/lab/rejected/1"] == world.candidate
 
-    async def test_a_record_left_that_no_longer_fits_lab_main_is_refused(
-        self, tmp_path: Path
-    ) -> None:
+    async def test_a_record_already_on_lab_main_is_cleared(self, tmp_path: Path) -> None:
+        # Recovered by hand, with lab/main and refs/lab/recorded both moved onto
+        # it, refs/lab/pending is left with nothing to record.
         world = make_world(tmp_path, finished("H0"))
         world.runner.on_run = _die(_Killed)
         with pytest.raises(_Killed):
             await _attempt(world)
         pending = world.git.refs["refs/lab/pending"]
-        record_attempt(world.git, attempt_entry(verdict="rejected", reasons=["h0"]))
-        moved = world.git.refs[LAB_MAIN]
+        world.git.refs[LAB_MAIN] = world.git.refs[RECORDED] = pending
+        world.runner.on_run = None
+
+        outcome = await _attempt(world)
+
+        assert (outcome.kind, outcome.check) == ("refused", "base")
+        assert not outcome.message.startswith("first,")
+        assert "refs/lab/pending" not in world.git.refs
+        assert world.git.refs[LAB_MAIN] == world.git.refs[RECORDED] == pending
+
+    async def test_lab_main_moved_by_hand_while_a_record_waits(self, tmp_path: Path) -> None:
+        world = make_world(tmp_path, finished("H0"))
+        world.runner.on_run = _die(_Killed)
+        with pytest.raises(_Killed):
+            await _attempt(world)
+        pending = world.git.refs["refs/lab/pending"]
+        moved = world.git.add_commit({"engines/lab-engine/engine.py": "by hand\n"}, [world.base])
+        world.git.refs[LAB_MAIN] = moved
 
         outcome = await _attempt(world, base=moved)
 
-        assert (outcome.kind, outcome.check) == ("refused", "pending")
-        assert pending[:12] in outcome.message
-        assert f"move lab/main back to the commit it's built on, {world.base[:12]}" in (
-            outcome.message
-        )
-        assert f"git update-ref refs/heads/lab/main {world.base}" in outcome.message
-        assert "update-ref -d" not in outcome.message
+        assert (outcome.kind, outcome.check) == ("refused", "tip")
+        assert f"the lab's last record is {world.base[:12]}" in outcome.message
+        assert f"git update-ref refs/heads/lab/main {world.base} {moved}" in outcome.message
+        assert "refs/lab/pending" in outcome.message
         assert world.git.refs[LAB_MAIN] == moved
         assert world.git.refs["refs/lab/pending"] == pending
+        world.git.refs[LAB_MAIN] = world.base
+
+        outcome = await _attempt(world)
+
+        assert (outcome.kind, outcome.check) == ("refused", "base")
+        assert world.git.refs[LAB_MAIN] == world.git.refs[RECORDED] == pending
+        assert _only_entry(world.git).reasons == ["unrecorded"]
+
+    async def test_a_foreign_pending_ref_gets_no_advice_to_move_lab_main(
+        self, tmp_path: Path
+    ) -> None:
+        # main's own commit, which has no parent: moving lab/main onto it would
+        # pass for lab init's commit and drop the ledger.
+        world = make_world(tmp_path, finished("H0"))
+        world.git.refs["refs/lab/pending"] = world.head
+
+        outcome = await _attempt(world)
+
+        assert (outcome.kind, outcome.check) == ("refused", "pending")
+        assert "move it aside" in outcome.message
+        assert "update-ref refs/heads/lab/main" not in outcome.message
+        assert world.git.refs[LAB_MAIN] == world.base
+
+    @pytest.mark.parametrize("name", ["smuggled.py", "symbolic.py"])
+    async def test_a_pending_record_that_changes_the_engine_too(
+        self, tmp_path: Path, name: str
+    ) -> None:
+        # The advice doesn't hang on what the changed file is called.
+        world = make_world(tmp_path, finished("H0"))
+        entry = attempt_entry(
+            1,
+            base=world.base,
+            candidate=world.candidate,
+            verdict="failed",
+            reasons=["unrecorded"],
+            stages=[],
+        )
+        world.git.refs["refs/lab/pending"] = world.git.add_commit(
+            {LEDGER_PATH: Ledger.parse("").append(entry), f"engines/lab-engine/{name}": "x\n"},
+            [world.base],
+        )
+
+        outcome = await _attempt(world)
+
+        assert (outcome.kind, outcome.check) == ("refused", "pending")
+        assert f"engines/lab-engine/{name}" in outcome.message
+        assert "move it aside" in outcome.message
+
+    async def test_lab_main_moved_off_a_record_already_made(self, tmp_path: Path) -> None:
+        # refs/lab/pending already points at the lab's last record: once lab/main
+        # is back there, it's only cleared, as there's nothing left to record.
+        world = make_world(tmp_path, finished("H0"))
+        world.git.refs["refs/lab/pending"] = world.base
+        moved = world.git.add_commit({"engines/lab-engine/engine.py": "by hand\n"}, [world.base])
+        world.git.refs[LAB_MAIN] = moved
+
+        outcome = await _attempt(world, base=moved)
+
+        assert (outcome.kind, outcome.check) == ("refused", "tip")
+        assert f"git update-ref refs/heads/lab/main {world.base} {moved}" in outcome.message
+        assert "records what refs/lab/pending holds" not in outcome.message
+        assert "the next command clears refs/lab/pending" in outcome.message
+
+    async def test_a_symbolic_pending_ref_is_refused(self, tmp_path: Path) -> None:
+        world = make_world(tmp_path, finished("H0"))
+        world.git.refs["refs/lab/pending"] = world.base
+        world.git.symbolic.add("refs/lab/pending")
+
+        outcome = await _attempt(world)
+
+        assert (outcome.kind, outcome.check) == ("refused", "pending")
+        assert "symbolic" in outcome.message
+        assert "git symbolic-ref --delete refs/lab/pending" in outcome.message
+        assert "move it aside" not in outcome.message
+        assert world.git.refs[LAB_MAIN] == world.base
+        assert "refs/lab/pending" in world.git.refs
+
+    async def test_lab_main_moved_during_the_checks_plays_nothing(self, tmp_path: Path) -> None:
+        world = make_world(tmp_path, finished("H0"))
+        elsewhere = world.git.add_commit({"engines/lab-engine/other.py": "x\n"}, [world.base])
+        world.check.on_check = lambda stop: world.git.refs.update({LAB_MAIN: elsewhere})
+
+        outcome = await _attempt(world)
+
+        assert (outcome.kind, outcome.check, outcome.entry) == ("refused", "pending", None)
+        assert world.runner.requests == []
+        assert "refs/lab/pending" not in world.git.refs
+        assert "refs/lab/rejected/1" not in world.git.refs
+
+    async def test_a_signal_while_the_record_is_written_plays_nothing(self, tmp_path: Path) -> None:
+        world = make_world(tmp_path, finished("H0"))
+        stop = asyncio.Event()
+        real_update_refs = world.git.update_refs
+
+        def update_and_signal(updates: Sequence[RefUpdate], message: str) -> None:
+            real_update_refs(updates, message)
+            if message.endswith("starts"):
+                stop.set()
+
+        world.git.update_refs = update_and_signal  # type: ignore[method-assign]
+        request = AttemptRequest(HYPOTHESIS, world.base, world.candidate)
+
+        outcome = await run_attempt(world.lab, request, stop)
+
+        assert (outcome.kind, outcome.entry) == ("failed", None)
+        assert "nothing was recorded" in outcome.message
+        assert world.runner.requests == []
+        assert world.git.refs[LAB_MAIN] == world.base
+        assert _lab_refs(world.git) == {RECORDED: world.base}
+
+    async def test_a_signal_while_the_record_is_written_that_git_cannot_take_back(
+        self, tmp_path: Path
+    ) -> None:
+        # The attempt then counts, as refs/lab/pending would have it count anyway.
+        world = make_world(tmp_path, finished("H0"))
+        stop = asyncio.Event()
+        real_update_refs = world.git.update_refs
+
+        def update_and_signal(updates: Sequence[RefUpdate], message: str) -> None:
+            if "stopped before" in message:
+                raise GitError("Unable to create 'packed-refs.lock': File exists")
+            real_update_refs(updates, message)
+            if message.endswith("starts"):
+                stop.set()
+
+        world.git.update_refs = update_and_signal  # type: ignore[method-assign]
+
+        outcome = await run_attempt(
+            world.lab, AttemptRequest(HYPOTHESIS, world.base, world.candidate), stop
+        )
+
+        assert outcome.kind == "failed"
+        assert isinstance(outcome.entry, AttemptEntry)
+        assert outcome.entry.reasons == ["interrupted"]
+        assert "refs/lab/pending couldn't be taken back" in outcome.message
+        assert "packed-refs.lock" in outcome.entry.message
+        assert world.runner.requests == []
+        assert world.git.refs[LAB_MAIN] == world.git.refs["refs/lab/recorded"] != world.base
+        assert "refs/lab/pending" not in world.git.refs
+        assert outcome.entry.stages == []
 
     async def test_a_pending_ref_at_lab_mains_tip_is_cleared(self, tmp_path: Path) -> None:
         # lab/main moved to it by hand already, so only the ref is left.
@@ -1079,7 +1392,7 @@ class TestStoppedShort:
 
         assert (outcome.kind, outcome.check) == ("refused", "base")
         assert not outcome.message.startswith("first,")
-        assert world.git.refs[LAB_MAIN] == pending
+        assert world.git.refs[LAB_MAIN] == world.git.refs[RECORDED] == pending
         assert "refs/lab/pending" not in world.git.refs
 
     async def test_lab_main_checked_out_keeps_the_record_waiting(self, tmp_path: Path) -> None:
@@ -1111,6 +1424,8 @@ class TestStoppedShort:
 
         assert (outcome.kind, outcome.check) == ("refused", "pending")
         assert "couldn't be recorded: git update-ref failed" in outcome.message
+        assert "the record itself is fine" in outcome.message
+        assert "move it aside" not in outcome.message
         assert world.git.refs[LAB_MAIN] == world.base
 
     async def test_a_pending_ref_at_a_missing_commit(self, tmp_path: Path) -> None:
@@ -1129,7 +1444,7 @@ class TestStoppedShort:
         world = make_world(tmp_path, finished("H0"))
         record_attempt(world.git, attempt_entry(verdict="rejected", reasons=["h0"]))
         rejected_record = world.git.refs[LAB_MAIN]
-        world.git.refs[LAB_MAIN] = world.base
+        world.git.refs[LAB_MAIN] = world.git.refs[RECORDED] = world.base
         world.git.refs["refs/lab/pending"] = rejected_record
 
         outcome = await _attempt(world)
@@ -1200,9 +1515,7 @@ class TestStoppedShort:
         assert world.check.calls == []
         assert world.runner.requests == []
         assert world.git.refs[LAB_MAIN] == world.base
-        assert sorted(r for r in world.git.refs if r.startswith("refs/lab/")) == [
-            "refs/lab/rejected"
-        ]
+        assert sorted(_lab_refs(world.git)) == [RECORDED, "refs/lab/rejected"]
 
     async def test_a_hypothesis_the_ledger_cannot_hold_stops_before_the_sprts(
         self, tmp_path: Path
@@ -1217,7 +1530,7 @@ class TestStoppedShort:
         assert "played nothing" in outcome.message
         assert world.runner.requests == []
         assert world.git.refs[LAB_MAIN] == world.base
-        assert not any(ref.startswith("refs/lab/") for ref in world.git.refs)
+        assert _lab_refs(world.git) == {RECORDED: world.base}
 
 
 async def test_reports_carry_the_seed_even_when_the_runner_fails_after_starting(

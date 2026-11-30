@@ -42,13 +42,14 @@ from datetime import datetime
 from typing import Literal
 
 from lab.config import StageSettings
-from lab.git import GitError, RefUpdate
+from lab.git import GitError, RefUpdate, Repo
 from lab.layout import (
     ENGINE_DIR,
     ENGINE_ID,
     LAB_MAIN,
     LAB_MAIN_BRANCH,
     PENDING_REF,
+    RECORDED_REF,
     REJECTED_PREFIX,
 )
 from lab.ledger import LEDGER_PATH, AttemptEntry, Ledger, LedgerError, StageRecord
@@ -57,23 +58,32 @@ from lab.pending import recorded_first, recover_pending, write_pending
 from lab.preflight import (
     ENGINE_PYPROJECT,
     Harness,
+    ProjectFileError,
     engine_uv_settings,
     harness_change,
     harness_state,
     list_paths,
     read_ledger,
     require_creatable,
-    require_engine_only,
     require_lab_tip,
+    require_lockable,
     require_no_runner_worktrees,
     require_runner,
     requires_python,
     resolve_commit,
+    runner_worktree_problem,
 )
 from lab.refusal import Check, Refused
 from lab.runs import RunReport, RunRequest
 from lab.services import Lab, stop_requested
-from lab.verdict import HARNESS_CHANGED, INTERRUPTED, UNRECORDED, Judgement, judge_sprt
+from lab.verdict import (
+    HARNESS_CHANGED,
+    INTERRUPTED,
+    UNRECORDED,
+    WORKTREE,
+    Judgement,
+    judge_sprt,
+)
 
 Verdict = Literal["accepted", "rejected", "failed"]
 
@@ -111,10 +121,36 @@ class _Prepared:
         return f"{REJECTED_PREFIX}{self.id}"
 
 
+def _require_built_as_its_base(git: Repo, base: str, candidate: str) -> None:
+    """Refuse a candidate that uv would build differently from its base.
+
+    Raises:
+        Refused: If the candidate carries uv settings, or changes requires-python.
+        ProjectFileError: If the lab can't read the engine's pyproject.toml.
+    """
+    settings = engine_uv_settings(git, candidate)
+    if settings:
+        raise Refused(
+            "scope",
+            f"the candidate gives {ENGINE_DIR}/ uv settings of its own, which would replace "
+            f"the checkout's uv.toml when the runner builds it, and could build it on another "
+            f"Python than its base: {list_paths(settings)}. The harness's uv.toml decides how "
+            "every version is built",
+        )
+    before, after = requires_python(git, base), requires_python(git, candidate)
+    if before != after:
+        raise Refused(
+            "scope",
+            f"the candidate changes requires-python in {ENGINE_PYPROJECT} from "
+            f"{before or 'nothing'} to {after or 'nothing'}, which uv picks the Python the "
+            "engine is built on by, so its base would run on another: the harness's uv.toml "
+            "decides that",
+        )
+
+
 def _prepare(lab: Lab, request: AttemptRequest, tip: str) -> _Prepared:
     """The rest of the preconditions, and steps 1 to 3, which raise Refused."""
     git = lab.git
-    require_engine_only(git, tip)
     ledger = read_ledger(git, tip)
     require_lab_tip(git, tip, ledger)
     base = resolve_commit(git, request.base, "--base")
@@ -136,8 +172,13 @@ def _prepare(lab: Lab, request: AttemptRequest, tip: str) -> _Prepared:
     if git.ref(rejected_ref) is not None:
         raise Refused(
             "rejected-ref",
-            f"{rejected_ref} already exists, though the ledger's next attempt is {attempt_id}: "
-            "something other than the lab wrote it, so move it aside first",
+            f"{rejected_ref} already exists, though the ledger's next attempt is {attempt_id}. "
+            f"The lab writes it only as attempt {attempt_id} starts, so most likely "
+            f"{LAB_MAIN_BRANCH} and {RECORDED_REF} were both moved back past that attempt's "
+            "record, which drops it from the ledger and would let its engine code be tried "
+            f"again: move them both forward to the record (`git reflog {LAB_MAIN}` shows where "
+            f"{LAB_MAIN_BRANCH} was). Only if something other than the lab wrote it, move it "
+            "aside",
         )
     require_creatable(
         git,
@@ -145,8 +186,9 @@ def _prepare(lab: Lab, request: AttemptRequest, tip: str) -> _Prepared:
         [(PENDING_REF, "pending"), (rejected_ref, "rejected-ref")],
         "before the first SPRT",
     )
+    require_lockable(git, tip)
     require_runner(lab.repo)
-    require_no_runner_worktrees(lab.repo, [base, candidate])
+    require_no_runner_worktrees(git, lab.repo, [base, candidate])
 
     # Step 1: scope.
     changed = git.changed_paths(base, candidate)
@@ -162,24 +204,12 @@ def _prepare(lab: Lab, request: AttemptRequest, tip: str) -> _Prepared:
     tree = git.tree(candidate, ENGINE_DIR)
     if tree is None:
         raise Refused("scope", f"the candidate has no {ENGINE_DIR}/")
-    settings = engine_uv_settings(git, candidate)
-    if settings:
+    try:
+        _require_built_as_its_base(git, base, candidate)
+    except ProjectFileError as e:
         raise Refused(
-            "scope",
-            f"the candidate gives {ENGINE_DIR}/ uv settings of its own, which would replace "
-            f"the checkout's uv.toml when the runner builds it, and could build it on another "
-            f"Python than its base: {list_paths(settings)}. The harness's uv.toml decides how "
-            "every version is built",
-        )
-    before, after = requires_python(git, base), requires_python(git, candidate)
-    if before != after:
-        raise Refused(
-            "scope",
-            f"the candidate changes requires-python in {ENGINE_PYPROJECT} from "
-            f"{before or 'nothing'} to {after or 'nothing'}, which uv picks the Python the "
-            "engine is built on by, so its base would run on another: the harness's uv.toml "
-            "decides that",
-        )
+            "scope", f"{e}, so the lab can't tell how uv would build the candidate"
+        ) from e
 
     # Step 2: no retries.
     earlier = ledger.attempt_for_tree(tree)
@@ -297,6 +327,11 @@ async def _play(
         stopped = (
             None if change is None else ([HARNESS_CHANGED], f"before the {name} SPRT, {change}")
         )
+        in_way = runner_worktree_problem(lab.git, lab.repo, [prepared.base, prepared.candidate])
+        if stopped is None and in_way is not None:
+            if pending is None:
+                return _Unplayed("refused", f"before the {name} SPRT, {in_way}", "worktree")
+            stopped = ([WORKTREE], f"before the {name} SPRT, {in_way}")
         if stopped is None and await stop_requested(stop):
             stopped = ([INTERRUPTED], f"stopped by a signal before the {name} SPRT")
         if stopped is not None:
@@ -313,6 +348,17 @@ async def _play(
                     f"in case the lab stops before it records it, so it played nothing: {e}",
                     "pending",
                 )
+            if await stop_requested(stop):
+                # A signal while it was written: nothing has played, so take it back.
+                taken_back = _take_back(lab, prepared, pending)
+                if isinstance(taken_back, _Unplayed):
+                    return taken_back
+                # It stays, so the attempt counts, as the next command would have it.
+                message = (
+                    f"stopped by a signal before the {name} SPRT, and {PENDING_REF} couldn't be "
+                    f"taken back: {taken_back}"
+                )
+                return _Played([], "failed", [INTERRUPTED], message), pending
         report = await lab.runner.run(_request(lab, prepared, name, settings), stop)
         judgement = judge_sprt(report, settings.max_time_losses)
         stages.append(_stage_record(name, settings, report, judgement))
@@ -370,6 +416,26 @@ def _entry(
     )
 
 
+def _take_back(lab: Lab, prepared: _Prepared, pending: str) -> _Unplayed | str:
+    """Delete refs/lab/pending and the rejected ref before anything has played.
+
+    Returns:
+        The attempt's outcome, which records nothing, or git's error if it
+        couldn't delete them.
+    """
+    try:
+        lab.git.update_refs(
+            [
+                RefUpdate(PENDING_REF, None, pending),
+                RefUpdate(prepared.rejected_ref, None, prepared.candidate),
+            ],
+            f"lab: attempt {prepared.id} stopped before its first SPRT",
+        )
+    except GitError as e:
+        return str(e)
+    return _Unplayed("failed", "stopped by a signal before the fast SPRT; nothing was recorded")
+
+
 def _record(lab: Lab, prepared: _Prepared, entry: AttemptEntry, pending: str) -> Outcome:
     """Commit the ledger line, and move lab/main and clear refs/lab/pending in one go.
 
@@ -384,7 +450,11 @@ def _record(lab: Lab, prepared: _Prepared, entry: AttemptEntry, pending: str) ->
         commit = lab.git.commit_file(
             parent, LEDGER_PATH, text, f"{summary}\n\nHypothesis: {entry.hypothesis}\n"
         )
-        updates = [RefUpdate(LAB_MAIN, commit, prepared.tip), RefUpdate(PENDING_REF, None, pending)]
+        updates = [
+            RefUpdate(LAB_MAIN, commit, prepared.tip),
+            RefUpdate(RECORDED_REF, commit, prepared.tip),
+            RefUpdate(PENDING_REF, None, pending),
+        ]
         if accepted:
             updates.append(RefUpdate(prepared.rejected_ref, None, prepared.candidate))
         lab.git.update_refs(updates, summary)
@@ -392,8 +462,9 @@ def _record(lab: Lab, prepared: _Prepared, entry: AttemptEntry, pending: str) ->
         return Outcome(
             "failed",
             f"attempt {entry.id} was {entry.verdict}, but the lab couldn't record it: {e}. "
-            f"{PENDING_REF} still records it as failed, for the next lab attempt or lab anchor "
-            f"to put on {LAB_MAIN_BRANCH}",
+            f"{PENDING_REF} still records it as failed: the next lab attempt or lab anchor "
+            f"puts that on {LAB_MAIN_BRANCH}, with {LAB_MAIN_BRANCH} where this attempt "
+            f"started, at {prepared.tip[:12]}",
             "record",
             entry,
         )

@@ -23,6 +23,7 @@ from lab.layout import (
     HARNESS_PATHS,
     LAB_MAIN,
     LAB_MAIN_BRANCH,
+    RECORDED_REF,
     REJECTED_PREFIX,
     RUNNER_WORKTREES,
     UV_CONFIG,
@@ -92,25 +93,37 @@ def require_engine_only(git: Repo, tip: str) -> None:
 
 
 # The engine's own project file, where uv would also read settings.
-ENGINE_PYPROJECT = f"{ENGINE_DIR}/pyproject.toml"
+_PYPROJECT = "pyproject.toml"
+ENGINE_PYPROJECT = f"{ENGINE_DIR}/{_PYPROJECT}"
 
-# Files in the engine that uv would read instead of the checkout's uv.toml, or
-# that pin the Python it picks.
-_ENGINE_UV_FILES = (
-    f"{ENGINE_DIR}/{UV_CONFIG}",
-    f"{ENGINE_DIR}/.python-version",
-    f"{ENGINE_DIR}/.python-versions",
-)
+# Names in the engine's directory that uv would read instead of the checkout's
+# uv.toml, or that pin the Python it picks.
+_ENGINE_UV_NAMES = (UV_CONFIG, ".python-version", ".python-versions")
+
+# Git's file mode for a symlink.
+SYMLINK_MODE = "120000"
+
+
+class ProjectFileError(Exception):
+    """The engine's pyproject.toml can't be read, so the lab can't tell how uv would build it."""
 
 
 def _pyproject(git: Repo, commit: str) -> dict[str, Any]:
-    """The engine's pyproject.toml at a commit; empty if it has none, or uv couldn't read it."""
+    """The engine's pyproject.toml at a commit, or empty if it has none.
+
+    Raises:
+        ProjectFileError: If it isn't a file, or isn't TOML the lab can read.
+    """
     try:
         text = git.read_file(commit, ENGINE_PYPROJECT)
-        return {} if text is None else tomllib.loads(text)
-    except (GitError, tomllib.TOMLDecodeError):
-        # uv couldn't build such an engine either, so its checks refuse it.
+    except GitError as e:
+        raise ProjectFileError(f"{ENGINE_PYPROJECT} at {commit[:12]} can't be read: {e}") from e
+    if text is None:
         return {}
+    try:
+        return tomllib.loads(text)
+    except tomllib.TOMLDecodeError as e:
+        raise ProjectFileError(f"{ENGINE_PYPROJECT} at {commit[:12]} isn't valid TOML: {e}") from e
 
 
 def engine_uv_settings(git: Repo, commit: str) -> list[str]:
@@ -120,16 +133,40 @@ def engine_uv_settings(git: Repo, commit: str) -> list[str]:
     or ``.python-version`` in the engine, or a ``[tool.uv]`` table in its
     ``pyproject.toml``, would replace the checkout's ``uv.toml`` for it, and
     could build it on another Python than the version it's played against.
+    Their names count in any letter case, as uv opens them on a filesystem
+    where case doesn't matter, such as macOS's. A symlinked ``pyproject.toml``
+    counts too: uv reads the file it points at, which the lab can't.
+
+    Raises:
+        ProjectFileError: If the lab can't read the engine's pyproject.toml.
     """
-    found = [path for path in _ENGINE_UV_FILES if git.object_at(commit, path) is not None]
-    tool = _pyproject(git, commit).get("tool")
+    found: list[str] = []
+    linked = False
+    for name, mode in git.entries(commit, ENGINE_DIR):
+        path = f"{ENGINE_DIR}/{name}"
+        folded = name.casefold()
+        if folded in _ENGINE_UV_NAMES:
+            found.append(path)
+        elif folded == _PYPROJECT and name != _PYPROJECT:
+            found.append(
+                f"{path} (which uv opens as {_PYPROJECT} where letter case doesn't matter)"
+            )
+        elif name == _PYPROJECT and mode == SYMLINK_MODE:
+            found.append(f"{path} (a symlink, so uv reads the file it points at)")
+            linked = True
+    # A symlink's text is only where it points.
+    tool = None if linked else _pyproject(git, commit).get("tool")
     if isinstance(tool, dict) and "uv" in tool:
         found.append(f"[tool.uv] in {ENGINE_PYPROJECT}")
     return found
 
 
 def requires_python(git: Repo, commit: str) -> str | None:
-    """The engine's ``requires-python`` at a commit, which uv picks a Python by."""
+    """The engine's ``requires-python`` at a commit, which uv picks a Python by.
+
+    Raises:
+        ProjectFileError: If the lab can't read the engine's pyproject.toml.
+    """
     project: object = _pyproject(git, commit).get("project")
     if not isinstance(project, dict):
         return None
@@ -164,31 +201,65 @@ def require_runner(repo: Path) -> None:
         )
 
 
-def require_no_runner_worktrees(repo: Path, commits: Iterable[str]) -> None:
-    """The runner mustn't find a worktree already at ``.worktrees/<commit>`` for a commit it gets.
+def runner_worktree_problem(git: Repo, repo: Path, commits: Iterable[str]) -> str | None:
+    """What's in the way where the runner would check the commits out, or None if nothing is.
 
-    It would play whatever that worktree holds, a commit checked out there or
-    uncommitted work included, as that commit, and then remove it. A runner
-    killed before it cleaned up leaves its own behind, and a runner still
-    running holds them. A runner the lab started holds the lab's lock until
-    it exits, so a command doesn't get this far while one runs, but a runner
-    started some other way, such as from the web UI, doesn't: the lab can't
-    tell which it is, so it refuses rather than removing them.
+    The runner builds each ``ENGINE:COMMIT`` in ``.worktrees/<commit>``:
+
+    - a worktree already there it plays, whatever it holds, a commit checked
+      out there or uncommitted work included, as that commit, and then
+      removes. A runner killed before it cleaned up leaves its own behind,
+      and one still running holds them. A runner the lab started holds the
+      lab's lock until it exits, so a command doesn't get this far while one
+      runs, but one started some other way, such as from the web UI,
+      doesn't: the lab can't tell which it is, so it doesn't remove them;
+    - one deleted by hand that git still has, it can't make again;
+    - anything else there: what has a ``.git`` entry, through a symlink
+      too, it plays as a worktree, whether or not git has it; a directory
+      without one, it deletes; and anything else, it fails on.
+
+    A symlink there counts as itself, not as what it points at, so it's
+    never taken for a worktree git has, whose advice would remove that one.
     """
-    found = [
-        f"{RUNNER_WORKTREES}/{commit}"
-        for commit in dict.fromkeys(commits)
-        if (repo / RUNNER_WORKTREES / commit).exists()
-    ]
-    if found:
-        raise Refused(
-            "worktree",
-            f"the runner would play what {list_paths(found)} holds instead of checking that "
-            "commit out, and then remove it. A runner killed before it cleaned up leaves its "
-            "worktrees there, and a runner still running holds them: once no runner is "
-            "running, remove each with `git worktree remove <path>`, which git refuses while "
-            "it holds changes, and if one is a worktree of yours, move your work out first",
-        )
+    registered = {Path(path).resolve() for path in git.worktree_paths()}
+    problems: list[str] = []
+    for commit in dict.fromkeys(commits):
+        path = repo / RUNNER_WORKTREES / commit
+        shown = f"{RUNNER_WORKTREES}/{commit}"
+        known = path.parent.resolve() / path.name in registered
+        there = path.exists(follow_symlinks=False)
+        if there and known:
+            problems.append(
+                f"{shown}, a worktree the runner would play whatever it holds in, instead of "
+                f"checking {commit[:12]} out, and then remove: once no runner is running, remove "
+                f"it with `git worktree remove {shown}`, which git refuses while it holds "
+                "changes, moving any work of yours out first"
+            )
+        elif known:
+            problems.append(
+                f"{shown}, which was deleted but git still has as a worktree, so the runner "
+                "couldn't make its own there: run `git worktree prune`"
+            )
+        elif there:
+            problems.append(
+                f"{shown}, which isn't a worktree git has: the runner would play it as "
+                f"{commit[:12]} if it has a `.git` entry, through a symlink too, delete it if "
+                f"it's a directory without one, and fail on anything else. Move it out of "
+                f"{RUNNER_WORKTREES}/ if it's yours, or delete it"
+            )
+    if not problems:
+        return None
+    return (
+        f"the runner builds each commit in {RUNNER_WORKTREES}/<commit>, and something is in "
+        f"its way: {'; '.join(problems)}"
+    )
+
+
+def require_no_runner_worktrees(git: Repo, repo: Path, commits: Iterable[str]) -> None:
+    """Nothing may be in the runner's way where it checks the commits out (see above)."""
+    problem = runner_worktree_problem(git, repo, commits)
+    if problem is not None:
+        raise Refused("worktree", problem)
 
 
 def require_creatable(git: Repo, oid: str, refs: Sequence[tuple[str, Check]], when: str) -> None:
@@ -270,6 +341,41 @@ def lab_tip_problem(git: Repo, tip: str, ledger: Ledger) -> str | None:
     return None
 
 
+def recorded_problem(git: Repo, tip: str) -> str | None:
+    """Why lab/main isn't at the lab's last record, refs/lab/recorded, or None if it is."""
+    recorded = git.ref(RECORDED_REF)
+    if recorded is None:
+        return (
+            f"{RECORDED_REF}, which points at the lab's last record on {LAB_MAIN_BRANCH}, is "
+            f"missing, so the lab can't tell whether {LAB_MAIN_BRANCH} has been moved: it "
+            "wasn't started by `lab init`, or the ref was deleted"
+        )
+    if recorded != tip:
+        return (
+            f"{LAB_MAIN_BRANCH} is at {tip[:12]}, but the lab's last record is "
+            f"{recorded[:12]}: it was moved by hand"
+        )
+    return None
+
+
+def require_lockable(git: Repo, tip: str) -> None:
+    """git must be able to lock the refs a record moves, as a dry run that deletes them finds.
+
+    A delete also locks packed-refs, so this finds a lock file left by a git
+    command that was killed, which would otherwise stop the record after the
+    games, and stays until it's removed.
+    """
+    try:
+        git.check_updates([RefUpdate(LAB_MAIN, None, tip), RefUpdate(RECORDED_REF, None, tip)])
+    except GitError as e:
+        raise Refused(
+            "ref-lock",
+            f"git can't lock the refs the lab records with: {e}. A lock file a git command "
+            "leaves when it's killed stays until it's removed: once no git command is "
+            "running, remove the file git names, and run the command again",
+        ) from e
+
+
 def require_lab_tip(git: Repo, tip: str, ledger: Ledger) -> None:
     """lab/main's tip must be a commit the lab made (see :func:`lab_tip_problem`)."""
     problem = lab_tip_problem(git, tip, ledger)
@@ -327,7 +433,9 @@ def harness_state(git: Repo, repo: Path, book: str) -> Harness:
             f"the harness ({HARNESS_NAMES}) has files flagged --skip-worktree or "
             "--assume-unchanged, whose changes git status doesn't show, so the commit the lab "
             f"records might not be the code that ran: {list_paths(unwatched)}. Clear the flags "
-            "(`git update-index --no-skip-worktree --no-assume-unchanged -- <file>`)",
+            "one at a time, as git clears only one per command: "
+            "`git update-index --no-skip-worktree -- <file>`, then "
+            "`git update-index --no-assume-unchanged -- <file>`",
         )
     head = git.head()
     if head is None:

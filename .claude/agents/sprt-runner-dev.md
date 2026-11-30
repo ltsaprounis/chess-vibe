@@ -31,6 +31,12 @@ Scope and boundaries:
   `lab/src/lab/runs.py`, which runs every SPRT and match of
   `lab attempt` and `lab anchor` — never change either unless the
   task explicitly asks; report the needed contract change instead.
+  So is the path each `ENGINE:COMMIT` is built in,
+  `.worktrees/<commit>` at the repository root: the lab refuses to
+  start a run while something is at it for a commit it hands you,
+  as you'd reuse whatever has a `.git` entry there, through a
+  symlink too, delete a directory without one, and fail on
+  anything else.
   stdout is protocol; logs and noise go to stderr.
 - The lab hands every runner it starts the open file of its lock, as
   an inherited descriptor, so the lock is held until the runner

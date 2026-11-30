@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import select
+import shutil
 import signal
 import subprocess
 import sys
@@ -127,6 +128,7 @@ class LabRepo:
             self.root, candidate, {"lab/ledger.jsonl": ledger.append(entry)}, "record it"
         )
         self.move_lab_main(recorded)
+        git(self.root, "update-ref", "refs/lab/recorded", recorded)
         return recorded
 
     def ledger(self) -> list[dict[str, Any]]:
@@ -333,6 +335,7 @@ class TestInit:
 
         assert (code, printed["outcome"], printed["entry"]) == (0, "created", None)
         tip = git(root, "rev-parse", "refs/heads/lab/main").strip()
+        assert git(root, "rev-parse", "refs/lab/recorded").strip() == tip
         assert git(root, "rev-list", "--parents", "-n", "1", tip).split() == [tip]
         assert git(root, "ls-tree", "-r", tip).split() == [
             "100755",
@@ -357,6 +360,15 @@ class TestInit:
             pytest.skip("this filesystem tells letter cases apart")
 
         code, printed = _cli("init", "--repo", str(other_case))
+
+        assert (code, printed["outcome"]) == (0, "created"), printed
+        assert git(root, "rev-parse", "--verify", "--quiet", "refs/heads/lab/main").strip()
+
+    def test_takes_a_repository_whose_folder_name_ends_in_a_space(self, tmp_path: Path) -> None:
+        root = init_repo(tmp_path / "trail ")
+        commit_files(root, {"engines/lab-engine/engine.py": "v1\n"}, "main")
+
+        code, printed = _cli("init", "--repo", str(root))
 
         assert (code, printed["outcome"]) == (0, "created"), printed
         assert git(root, "rev-parse", "--verify", "--quiet", "refs/heads/lab/main").strip()
@@ -431,6 +443,22 @@ class TestRefusals:
 
         assert (code, printed["check"]) == (3, "repo")
         assert "top-level" in printed["message"]
+
+    def test_a_worktree_deleted_by_hand_where_the_runner_builds(self, lab_repo: LabRepo) -> None:
+        # git keeps a worktree it has until `git worktree prune`, even once its folder has
+        # gone, and won't add another there: the runner's random-engine build would fail.
+        there = lab_repo.root / ".worktrees" / lab_repo.main
+        git(lab_repo.root, "worktree", "add", "-q", "--detach", str(there), lab_repo.main)
+        shutil.rmtree(there)
+
+        code, printed = _cli(
+            "anchor", "--repo", str(lab_repo.root), "--config", str(lab_repo.config)
+        )
+
+        assert (code, printed["check"]) == (3, "worktree")
+        assert "git worktree prune" in printed["message"]
+        refs = git(lab_repo.root, "for-each-ref", "--format=%(refname)").split()
+        assert "refs/lab/pending" not in refs
 
     def test_a_missing_config(self, lab_repo: LabRepo) -> None:
         code, printed = _cli("anchor", "--repo", str(lab_repo.root))

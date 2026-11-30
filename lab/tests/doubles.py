@@ -174,6 +174,7 @@ def make_world_with_engine_files(
     git.head_commit = head
     base = git.commit_subtree(head, "engines/lab-engine", "lab: start lab/main")
     git.refs["refs/heads/lab/main"] = base
+    git.refs["refs/lab/recorded"] = base
     candidate = git.add_commit({"engines/lab-engine/engine.py": "v2\n"}, [base], "candidate")
     runner = FakeRunner(list(reports))
     check = FakeCheck()

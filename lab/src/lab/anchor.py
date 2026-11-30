@@ -38,6 +38,7 @@ from lab.layout import (
     LAB_MAIN_BRANCH,
     PENDING_REF,
     RANDOM_ENGINE_ID,
+    RECORDED_REF,
 )
 from lab.ledger import LEDGER_PATH, AnchorEntry, Ledger, LedgerError, MatchRecord
 from lab.outcome import Outcome
@@ -48,10 +49,11 @@ from lab.preflight import (
     harness_state,
     read_ledger,
     require_creatable,
-    require_engine_only,
     require_lab_tip,
+    require_lockable,
     require_no_runner_worktrees,
     require_runner,
+    runner_worktree_problem,
 )
 from lab.refusal import Refused
 from lab.runs import RunReport, RunRequest
@@ -60,6 +62,7 @@ from lab.verdict import (
     HARNESS_CHANGED,
     INTERRUPTED,
     UNRECORDED,
+    WORKTREE,
     Judgement,
     clearly_stronger,
     judge_match,
@@ -73,10 +76,16 @@ RunOutcome = Literal["milestone", "flagged", "failed"]
 
 @dataclass(frozen=True)
 class _Opponent:
-    """An opponent: its name in the ledger, and how the runner is told to build it."""
+    """An opponent: its name in the ledger, and the engine and commit the runner builds."""
 
     name: str
-    spec: str
+    engine: str
+    commit: str
+
+    @property
+    def spec(self) -> str:
+        """How the runner is told to build it, ``ENGINE:COMMIT``."""
+        return f"{self.engine}:{self.commit}"
 
 
 @dataclass(frozen=True)
@@ -109,7 +118,6 @@ def _describe_run(entry: AnchorEntry) -> str:
 def _prepare(lab: Lab, tip: str) -> _Prepared:
     """The rest of the checks, which raise Refused, and the opponents."""
     git = lab.git
-    require_engine_only(git, tip)
     ledger = read_ledger(git, tip)
     require_runner(lab.repo)
     tree = git.tree(tip, ENGINE_DIR)
@@ -125,12 +133,11 @@ def _prepare(lab: Lab, tip: str) -> _Prepared:
         )
     harness = harness_state(git, lab.repo, lab.config.book)
     milestones = ledger.milestones()
-    opponents = [_Opponent(RANDOM_ENGINE_ID, f"{RANDOM_ENGINE_ID}:{harness.commit}")]
-    opponents += [
-        _Opponent(f"milestone {m.milestone}", f"{ENGINE_ID}:{m.version}") for m in milestones
-    ]
-    require_no_runner_worktrees(lab.repo, [tip, harness.commit, *(m.version for m in milestones)])
+    opponents = [_Opponent(RANDOM_ENGINE_ID, RANDOM_ENGINE_ID, harness.commit)]
+    opponents += [_Opponent(f"milestone {m.milestone}", ENGINE_ID, m.version) for m in milestones]
+    require_no_runner_worktrees(git, lab.repo, [tip, *(o.commit for o in opponents)])
     require_creatable(git, tip, [(PENDING_REF, "pending")], "before the first match")
+    require_lockable(git, tip)
     return _Prepared(
         id=ledger.next_id(),
         tip=tip,
@@ -259,15 +266,20 @@ def _record(lab: Lab, prepared: _Prepared, entry: AnchorEntry, pending: str) -> 
         text = prepared.ledger.append(entry)
         commit = lab.git.commit_file(prepared.tip, LEDGER_PATH, text, f"{summary}\n")
         lab.git.update_refs(
-            [RefUpdate(LAB_MAIN, commit, prepared.tip), RefUpdate(PENDING_REF, None, pending)],
+            [
+                RefUpdate(LAB_MAIN, commit, prepared.tip),
+                RefUpdate(RECORDED_REF, commit, prepared.tip),
+                RefUpdate(PENDING_REF, None, pending),
+            ],
             summary,
         )
     except (GitError, LedgerError, ValueError) as e:
         return Outcome(
             "failed",
             f"anchor run {entry.id} was {entry.outcome}, but the lab couldn't record it: {e}. "
-            f"{PENDING_REF} still records it as failed, for the next lab attempt or lab anchor "
-            f"to put on {LAB_MAIN_BRANCH}",
+            f"{PENDING_REF} still records it as failed: the next lab attempt or lab anchor "
+            f"puts that on {LAB_MAIN_BRANCH}, with {LAB_MAIN_BRANCH} where this run started, "
+            f"at {prepared.tip[:12]}",
             "record",
             entry,
         )
@@ -315,6 +327,13 @@ async def _play(
                 [HARNESS_CHANGED], f"before the match against {opponent.name}, {change}"
             )
             break
+        in_way = runner_worktree_problem(lab.git, lab.repo, [prepared.tip, opponent.commit])
+        if in_way is not None:
+            message = f"before the match against {opponent.name}, {in_way}"
+            if pending is None:
+                return Outcome("refused", message, "worktree")
+            stopped = _Stopped([WORKTREE], message)
+            break
         if await stop_requested(stop):
             stopped = _Stopped(
                 [INTERRUPTED], f"stopped by a signal before the match against {opponent.name}"
@@ -334,6 +353,25 @@ async def _play(
                     f"the lab couldn't write {PENDING_REF}, which records the run as failed in "
                     f"case the lab stops before it records it, so it played nothing: {e}",
                     "pending",
+                )
+            if await stop_requested(stop):
+                # A signal while it was written: nothing has played, so take it back.
+                try:
+                    lab.git.update_refs(
+                        [RefUpdate(PENDING_REF, None, pending)],
+                        f"lab: anchor run {prepared.id} stopped before its first match",
+                    )
+                except GitError as e:
+                    # It stays, so the run counts, as the next command would have it.
+                    stopped = _Stopped(
+                        [INTERRUPTED],
+                        f"stopped by a signal before the match against {opponent.name}, and "
+                        f"{PENDING_REF} couldn't be taken back: {e}",
+                    )
+                    break
+                return Outcome(
+                    "failed",
+                    "stopped by a signal before the first match; nothing was recorded",
                 )
         request = RunRequest(
             label=f"anchor {prepared.id}: {LAB_MAIN_BRANCH} vs {opponent.name}",

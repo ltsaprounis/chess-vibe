@@ -16,14 +16,17 @@ OutcomeKind = Literal[
 #   0  lab/main created; or accepted, or frozen as a milestone, and recorded
 #   1  the lab itself crashed: a traceback, not an outcome
 #   2  bad flags (typer's usage error)
-#   3  refused: nothing of this command's was played or recorded (it may
-#      first record what an earlier command left in refs/lab/pending, and
-#      then says so)
+#   3  refused: nothing of this command's was played or recorded
 #   4  rejected, or flagged; recorded
 #   5  failed: the harness failed, or a signal stopped the command; an
 #      attempt that had reached the SPRT, or an anchor run that had started
-#      a match, is recorded, and nothing else is. With the check ``record``,
-#      the lab couldn't write it, and the next command records it as failed
+#      a match, is recorded, and nothing else of this command's is. With the
+#      check ``record``, the lab couldn't write it, and the next command
+#      records it as failed
+# Once the checks on the repository, its config, the lock and lab/main itself
+# pass, attempt or anchor first records what an earlier command left in
+# refs/lab/pending, whatever its own outcome after that, and its message then
+# says so.
 EXIT_CODES: dict[OutcomeKind, int] = {
     "created": 0,
     "accepted": 0,
