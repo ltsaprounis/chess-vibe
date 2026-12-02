@@ -310,6 +310,9 @@ class SPRTService:
             running.cancel_requested = True
             try:
                 running.process.terminate()
+                # Longer than the runner gives git and builds to end on
+                # SIGTERM (sprt_runner.worktree._STOP_GRACE_S), so that its
+                # cleanup can finish.
                 await asyncio.wait_for(running.process.wait(), timeout=5.0)
             except (ProcessLookupError, asyncio.TimeoutError):
                 running.process.kill()

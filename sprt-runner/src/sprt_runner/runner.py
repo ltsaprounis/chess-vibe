@@ -75,8 +75,10 @@ from sprt_runner.openings import (
 from sprt_runner.sprt import SPRTDecision, estimate_elo, sprt_test
 from sprt_runner.worktree import (
     EngineSpec,
-    cleanup_worktree,
+    RunWorktrees,
     parse_engine_spec,
+    remove_worktrees,
+    resolve_commits,
     resolve_engine_path,
 )
 
@@ -781,10 +783,12 @@ async def run_sprt(config: RunConfig) -> None:
     decision, unless ``config.early_stop`` is off, or once
     ``config.max_games`` games are scored.
 
-    The worktrees engine resolution makes, or reuses as clean checkouts of
+    Both specs' commits are resolved before either is checked out. The
+    worktrees engine resolution makes, or reuses as clean checkouts of
     their commits, are removed however the run ends, unless
-    ``config.keep_worktrees`` is True. A ``.worktrees/<sha>`` it refuses to
-    reuse stops the run and is left as it was.
+    ``config.keep_worktrees`` is True; a reused one only if it's still a
+    clean checkout. A ``.worktrees/<sha>`` it refuses to reuse stops the
+    run and is left as it was.
 
     On ``SIGTERM``, or ``SIGHUP`` unless the run started out ignoring it, the
     current asyncio task is cancelled, which triggers graceful worker
@@ -848,20 +852,19 @@ async def run_sprt(config: RunConfig) -> None:
     # The worktrees this run makes, or reuses, which it removes at the end.
     # Engine resolution adds each one, a new one before it's checked out, and
     # never one it refuses, which could be someone's work.
-    owned: list[Path] = []
+    worktrees = RunWorktrees()
 
     try:
-        await _run_sprt_inner(config, base_spec, test_spec, owned)
+        await _run_sprt_inner(config, base_spec, test_spec, worktrees)
     finally:
         for sig in registered:
             loop.remove_signal_handler(sig)
         if not config.keep_worktrees:
-            for wt_path in owned:
-                await cleanup_worktree(wt_path, repo_root=config.repo_root)
+            await remove_worktrees(worktrees, repo_root=config.repo_root)
 
 
 async def _run_sprt_inner(
-    config: RunConfig, base_spec: EngineSpec, test_spec: EngineSpec, worktrees: list[Path]
+    config: RunConfig, base_spec: EngineSpec, test_spec: EngineSpec, worktrees: RunWorktrees
 ) -> None:
     """Execute the core SPRT loop.
 
@@ -878,6 +881,11 @@ async def _run_sprt_inner(
         RunAbortedError: If the run stopped on a fatal error.
     """
     try:
+        # Both commits are resolved before either is checked out, so a name
+        # that doesn't resolve stops the run before anything is built.
+        base_spec, test_spec = await resolve_commits(
+            (base_spec, test_spec), repo_root=config.repo_root
+        )
         base_run, base_dir = await resolve_engine_path(
             base_spec, repo_root=config.repo_root, worktrees=worktrees
         )
