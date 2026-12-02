@@ -20,7 +20,7 @@ import shutil
 import subprocess
 import tempfile
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Protocol
 
@@ -45,23 +45,39 @@ DEFAULT_TIMEOUT_S = 120.0
 
 # How long a ref transaction waits for a lock another git command holds, such
 # as packed-refs.lock while `git gc` packs refs, before it fails. git's own
-# defaults are a tenth of a second for a ref and a second for packed-refs.
+# defaults are a tenth of a second for a ref, a second for packed-refs, and
+# a tenth of a second for the one lock of git's reftable backend.
 REF_LOCK_TIMEOUT_MS = 10_000
 
 
-# The options that make a ref transaction wait for a lock. Every transaction
-# also runs with --no-deref, so it never follows a symbolic ref: deleting a
-# symbolic refs/lab/pending would otherwise delete whatever it points at.
+# The options that make a ref transaction wait for a lock, on either of git's
+# ref backends: each reads only its own. Every transaction also runs with
+# --no-deref, so it never follows a symbolic ref: deleting a symbolic
+# refs/lab/pending would otherwise delete whatever it points at.
 _REF_LOCK_WAIT = (
     "-c",
     f"core.filesRefLockTimeout={REF_LOCK_TIMEOUT_MS}",
     "-c",
     f"core.packedRefsTimeout={REF_LOCK_TIMEOUT_MS}",
+    "-c",
+    f"reftable.lockTimeout={REF_LOCK_TIMEOUT_MS}",
 )
+
+# git's exit code for options it doesn't know, as a git older than 2.36 gives
+# for `git worktree list -z`.
+_USAGE_ERROR = 129
 
 
 class GitError(Exception):
     """A git command failed, or its output wasn't what the lab expects."""
+
+
+class NotAFileError(GitError):
+    """A path in a commit holds something other than a file, such as a directory.
+
+    Unlike a git command that failed, which another try might get past, it's
+    what the commit holds.
+    """
 
 
 def clean_environment(drop: Iterable[str] = ()) -> dict[str, str]:
@@ -75,6 +91,22 @@ def clean_environment(drop: Iterable[str] = ()) -> dict[str, str]:
     """
     dropped = {*REPOSITORY_VARIABLES, *drop}
     return {k: v for k, v in os.environ.items() if k not in dropped}
+
+
+@dataclass(frozen=True)
+class Worktree:
+    """One of the repository's worktrees, as ``git worktree list --porcelain`` describes it.
+
+    Attributes:
+        path: Where git has it, spelled as git recorded it.
+        locked: Why it's locked ("" if no reason was given), or None if it isn't.
+        prunable: Whether ``git worktree prune`` would forget it, as when its
+            folder or its ``.git`` file is gone. git never says so of a locked one.
+    """
+
+    path: str
+    locked: str | None
+    prunable: bool
 
 
 @dataclass(frozen=True)
@@ -126,6 +158,10 @@ class Repo(Protocol):
         """A commit's parents."""
         ...
 
+    def is_ancestor(self, ancestor: str, commit: str) -> bool:
+        """Whether ``ancestor`` is ``commit`` or in its history."""
+        ...
+
     def head(self) -> str | None:
         """The commit checked out."""
         ...
@@ -174,8 +210,8 @@ class Repo(Protocol):
         """Every branch checked out in a worktree."""
         ...
 
-    def worktree_paths(self) -> list[str]:
-        """Every path git has as a worktree, whether or not it's still there."""
+    def registered_worktrees(self) -> list[Worktree]:
+        """Every worktree git has, whether or not it's still there."""
         ...
 
     def commit_file(self, parent: str, path: str, content: str, message: str) -> str:
@@ -220,19 +256,41 @@ def parse_status(output: str) -> list[str]:
     return paths
 
 
-def parse_worktree_paths(output: str) -> list[str]:
-    """Read every worktree's path from ``git worktree list --porcelain -z``.
+def _porcelain_lines(output: str, nul: bool) -> list[str]:
+    """The lines of ``git worktree list --porcelain``, with ``-z`` if ``nul``.
 
-    Each line ends with a NUL, so a path can hold any other character.
+    With ``-z``, each line ends with a NUL, so a path can hold any other
+    character, a newline included. Without it, as from a git older than 2.36,
+    a newline in a path splits it.
     """
-    prefix = "worktree "
-    return [line[len(prefix) :] for line in output.split("\0") if line.startswith(prefix)]
+    return output.split("\0" if nul else "\n")
 
 
-def parse_worktree_branches(output: str) -> set[str]:
-    """Read the branches checked out in any worktree from ``git worktree list --porcelain -z``."""
+def parse_worktrees(output: str, *, nul: bool = True) -> list[Worktree]:
+    """Read every worktree from ``git worktree list --porcelain``: its path, lock and prunability.
+
+    Each worktree starts with a ``worktree <path>`` line, followed by lines
+    such as ``locked [<reason>]`` and ``prunable <reason>``.
+    """
+    found: list[Worktree] = []
+    for line in _porcelain_lines(output, nul):
+        if line.startswith("worktree "):
+            found.append(Worktree(line.removeprefix("worktree "), None, False))
+        elif found and (line == "locked" or line.startswith("locked ")):
+            found[-1] = replace(found[-1], locked=line.removeprefix("locked").removeprefix(" "))
+        elif found and line.startswith("prunable"):
+            found[-1] = replace(found[-1], prunable=True)
+    return found
+
+
+def parse_worktree_branches(output: str, *, nul: bool = True) -> set[str]:
+    """Read the branches checked out in any worktree from ``git worktree list --porcelain``."""
     prefix = "branch "
-    return {line[len(prefix) :] for line in output.split("\0") if line.startswith(prefix)}
+    return {
+        line.removeprefix(prefix)
+        for line in _porcelain_lines(output, nul)
+        if line.startswith(prefix)
+    }
 
 
 def parse_ls_tree(output: str) -> tuple[str, str] | None:
@@ -382,6 +440,16 @@ class Git:
         """A commit's parents, first parent first."""
         return self.run("rev-list", "--parents", "-n", "1", commit, "--").split()[1:]
 
+    def is_ancestor(self, ancestor: str, commit: str) -> bool:
+        """Whether ``ancestor`` is ``commit`` or in its history."""
+        args = ["merge-base", "--is-ancestor", ancestor, commit]
+        result = self._result(args, None, None)
+        if result.returncode not in (0, 1):
+            raise GitError(
+                f"git {' '.join(args)} failed ({result.returncode}): {result.stderr.strip()}"
+            )
+        return result.returncode == 0
+
     def head(self) -> str | None:
         """The commit checked out, or None on an unborn branch."""
         return self._lookup("rev-parse", "--verify", "--quiet", "HEAD")
@@ -481,14 +549,15 @@ class Git:
         """A file's text at a commit, or None if there's nothing at that path.
 
         Raises:
-            GitError: If the path is something other than a file.
+            NotAFileError: If the path is something other than a file.
+            GitError: If git fails.
         """
         entry = self._entry(commit, path)
         if entry is None:
             return None
         kind, obj = entry
         if kind != "blob":
-            raise GitError(f"{path} at {commit} isn't a file, it's a {kind}")
+            raise NotAFileError(f"{path} at {commit} isn't a file, it's a {kind}")
         return self.run("cat-file", "blob", obj)
 
     def dirty(self, paths: Sequence[str]) -> list[str]:
@@ -525,17 +594,35 @@ class Git:
             if entry and (entry[0] == "S" or entry[0].islower())
         ]
 
-    def worktree_paths(self) -> list[str]:
-        """Every path git has as one of the repository's worktrees.
+    def _worktree_list(self) -> tuple[str, bool]:
+        """``git worktree list --porcelain``'s output, and whether its lines end with NULs.
+
+        ``-z`` came in git 2.36: an older git refuses it as a usage error, and
+        lists by line instead.
+        """
+        args = ["worktree", "list", "--porcelain", "-z"]
+        result = self._result(args, None, None)
+        if result.returncode == _USAGE_ERROR:
+            return self.run(*args[:-1]), False
+        if result.returncode != 0:
+            raise GitError(
+                f"git {' '.join(args)} failed ({result.returncode}): {result.stderr.strip()}"
+            )
+        return result.stdout, True
+
+    def registered_worktrees(self) -> list[Worktree]:
+        """Every one of the repository's worktrees git has, with its lock and prunability.
 
         A worktree deleted by hand stays on the list, as prunable, until
         ``git worktree prune``, and git won't add another at its path.
         """
-        return parse_worktree_paths(self.run("worktree", "list", "--porcelain", "-z"))
+        output, nul = self._worktree_list()
+        return parse_worktrees(output, nul=nul)
 
     def checked_out_branches(self) -> set[str]:
         """Every branch checked out in any of the repository's worktrees, as full ref names."""
-        return parse_worktree_branches(self.run("worktree", "list", "--porcelain", "-z"))
+        output, nul = self._worktree_list()
+        return parse_worktree_branches(output, nul=nul)
 
     def add_worktree(self, path: Path, commit: str) -> None:
         """Check out a commit, detached, in a new worktree at ``path``."""

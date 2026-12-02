@@ -14,15 +14,21 @@ OutcomeKind = Literal[
 
 # Exit codes, the same for every command:
 #   0  lab/main created; or accepted, or frozen as a milestone, and recorded
-#   1  the lab itself crashed: a traceback, not an outcome
+#   1  the lab itself crashed: a traceback, not an outcome. Nothing is
+#      recorded then, unless an attempt or anchor run had started its first
+#      run: refs/lab/pending then records it as failed (``unrecorded``), and
+#      the next command puts that on lab/main
 #   2  bad flags (typer's usage error)
 #   3  refused: nothing of this command's was played or recorded
 #   4  rejected, or flagged; recorded
-#   5  failed: the harness failed, or a signal stopped the command; an
-#      attempt that had reached the SPRT, or an anchor run that had started
-#      a match, is recorded, and nothing else of this command's is. With the
-#      check ``record``, the lab couldn't write it, and the next command
-#      records it as failed
+#   5  failed: the harness failed, or a signal stopped the command. A run
+#      that counts is recorded: an attempt that had reached the SPRT, an
+#      anchor run that had started a match, or one stopped by a signal as it
+#      wrote refs/lab/pending, which git couldn't take back, recorded with no
+#      stages or matches. Nothing else of this command's is. With the check
+#      ``record``, the lab couldn't write it, and the next command records it
+#      as failed. ``lab init`` stopped by a signal before it wrote lab/main
+#      wrote nothing
 # Once the checks on the repository, its config, the lock and lab/main itself
 # pass, attempt or anchor first records what an earlier command left in
 # refs/lab/pending, whatever its own outcome after that, and its message then

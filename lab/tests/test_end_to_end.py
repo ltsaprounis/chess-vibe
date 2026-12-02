@@ -420,14 +420,34 @@ class TestInit:
 
 
 class TestRefusals:
-    def test_a_lab_main_started_with_git_branch(self, lab_repo: LabRepo) -> None:
+    def test_a_lab_main_moved_onto_main_by_hand(self, lab_repo: LabRepo) -> None:
+        # As `git branch -f lab/main main` leaves it: moving it back keeps the ledger.
+        started = lab_repo.lab_main()
         lab_repo.move_lab_main(lab_repo.main)
+        candidate = lab_repo.commit_mode("fast", lab_repo.main)
+
+        code, printed = _attempt(lab_repo, lab_repo.main, candidate)
+
+        assert (code, printed["check"]) == (3, "tip")
+        advice = f"git update-ref refs/heads/lab/main {started} {lab_repo.main}"
+        assert f"`{advice}`" in printed["message"]
+        assert lab_repo.lab_main() == lab_repo.main
+        git(lab_repo.root, *advice.split()[1:])
+        assert lab_repo.lab_main() == started
+
+    def test_a_lab_main_moved_onto_main_with_its_ref_to_the_last_record(
+        self, lab_repo: LabRepo
+    ) -> None:
+        # Both refs moved by hand: the lab's own commits hold only the engine.
+        lab_repo.move_lab_main(lab_repo.main)
+        git(lab_repo.root, "update-ref", "refs/lab/recorded", lab_repo.main)
         candidate = lab_repo.commit_mode("fast", lab_repo.main)
 
         code, printed = _attempt(lab_repo, lab_repo.main, candidate)
 
         assert (code, printed["check"]) == (3, "layout")
         assert "engines.json" in printed["message"]
+        assert "git log -g" in printed["message"]
         assert lab_repo.lab_main() == lab_repo.main
 
     def test_a_directory_that_is_not_a_repository(self, tmp_path: Path) -> None:

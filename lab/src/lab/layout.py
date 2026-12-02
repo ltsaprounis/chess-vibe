@@ -34,7 +34,9 @@ REJECTED_PREFIX = "refs/lab/rejected/"
 # The newest commit the lab recorded on lab/main, moved in the same transaction
 # as lab/main every time. lab/main must be exactly there: a lab/main moved by
 # hand, back past a record or forward onto a commit the lab didn't make, is
-# refused until it's put back.
+# refused until it's put back. The one exception is lab/main moved by hand onto
+# the record refs/lab/pending holds, which the next command finishes recording.
+# This ref moved back alone is refused too, until it's moved forward again.
 RECORDED_REF = "refs/lab/recorded"
 
 # Where an attempt or anchor run keeps, from its first run until it records

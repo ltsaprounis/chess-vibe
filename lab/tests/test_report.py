@@ -328,7 +328,29 @@ class TestWarnings:
         (warning,) = _warnings(git)
 
         assert warning.startswith("refs/lab/pending holds the record of a lab command as failed")
-        assert "it can't be read" in warning
+        assert "it names no commit in this repository" in warning
+
+    def test_a_record_waiting_behind_the_ref_moved_back_alone(self) -> None:
+        # Judged against the ref, the record and its rejected ref would look
+        # foreign, as if the ledger had been moved back past an attempt.
+        git, _, root = _lab_repo()
+        record_attempt(git, attempt(1), engine="v2\n")
+        tip = git.refs[LAB_MAIN]
+        record_attempt(git, attempt(2, verdict="failed", reasons=["unrecorded"], stages=[]))
+        git.refs["refs/lab/pending"] = git.refs[LAB_MAIN]
+        git.refs["refs/lab/rejected/2"] = root
+        git.refs[LAB_MAIN] = tip
+        git.refs["refs/lab/recorded"] = root
+
+        moved, pending = _warnings(git)
+
+        assert moved.startswith(f"lab/main is at {tip[:12]}, 1 of the lab's records ahead")
+        assert pending == (
+            "refs/lab/pending holds the record of attempt 2 as failed: either it's still "
+            "running, or it stopped before it recorded how it ended, and once "
+            "refs/lab/recorded is moved forward, the next lab attempt or lab anchor puts it on "
+            "lab/main."
+        )
 
     def test_lab_main_moved_onto_a_record_left_for_the_next_command(self) -> None:
         git, _, root = _lab_repo()
@@ -347,10 +369,90 @@ class TestWarnings:
         git.refs["refs/lab/pending"] = git.refs[LAB_MAIN]
         del git.refs["refs/lab/recorded"]
 
+        missing, pending = _warnings(git)
+
+        assert "refs/lab/recorded" in missing
+        assert "is missing" in missing
+        assert missing.endswith("lab attempt and lab anchor refuse it.")
+        assert pending.startswith("refs/lab/pending holds the record of a lab command as failed")
+        assert "once refs/lab/recorded is back" in pending
+
+    def test_a_record_waiting_while_lab_main_is_moved(self) -> None:
+        # The next command refuses first, so it puts the record on lab/main only once it's back.
+        git, _, root = _lab_repo()
+        record_attempt(git, attempt(1, verdict="failed", reasons=["unrecorded"], stages=[]))
+        git.refs["refs/lab/pending"] = git.refs[LAB_MAIN]
+        git.refs["refs/lab/recorded"] = root
+        tuned = git.add_commit({f"{ENGINE_DIR}/engine.py": "hand-tuned\n"}, [root])
+        git.refs[LAB_MAIN] = tuned
+
+        moved, pending = _warnings(git)
+
+        assert moved.startswith(f"lab/main is at {tuned[:12]}")
+        assert pending == (
+            "refs/lab/pending holds the record of attempt 1 as failed: either it's still "
+            "running, or it stopped before it recorded how it ended, and once lab/main is back "
+            "at the lab's last record, the next lab attempt or lab anchor puts it on lab/main."
+        )
+
+    def test_the_ref_to_the_last_record_moved_back_alone(self) -> None:
+        git, _, root = _lab_repo()
+        record_attempt(git, attempt(1), engine="v2\n")
+        record_anchor(git, anchor(2))
+        record_attempt(git, attempt(3, verdict="rejected", reasons=["h0"]))
+        tip = git.refs[LAB_MAIN]
+        git.refs["refs/lab/recorded"] = root
+
         (warning,) = _warnings(git)
 
-        assert "refs/lab/recorded" in warning
-        assert "is missing" in warning
+        assert warning == (
+            f"lab/main is at {tip[:12]}, 3 of the lab's records ahead of refs/lab/recorded, at "
+            f"{root[:12]}, which the lab moves with it: the ref was moved back by hand, or those "
+            "records were made by hand. lab attempt and lab anchor refuse it."
+        )
+
+    def test_a_running_attempts_own_rejected_ref(self) -> None:
+        # Written with refs/lab/pending, it's ahead of the ledger until the attempt records.
+        git, _, root = _lab_repo()
+        record_attempt(git, attempt(1, verdict="failed", reasons=["unrecorded"], stages=[]))
+        git.refs["refs/lab/pending"] = git.refs[LAB_MAIN]
+        git.refs[LAB_MAIN] = git.refs["refs/lab/recorded"] = root
+        git.refs["refs/lab/rejected/1"] = root
+
+        (pending,) = _warnings(git)
+
+        assert pending.startswith("refs/lab/pending holds the record of attempt 1 as failed")
+
+    def test_a_rejected_ref_ahead_of_the_ledger(self) -> None:
+        # The lab writes refs/lab/rejected/<id> only as attempt <id> starts.
+        git, _, root = _lab_repo()
+        record_attempt(git, attempt(1, verdict="rejected", reasons=["h0"]))
+        git.refs["refs/lab/rejected/1"] = git.refs["refs/lab/rejected/2"] = root
+
+        assert _warnings(git) == [
+            "refs/lab/rejected/2 already exists, though the ledger's next entry is 2: most "
+            "likely lab/main and refs/lab/recorded were both moved back past that attempt's "
+            "record. lab attempt and lab anchor refuse it."
+        ]
+
+    def test_a_dangling_symbolic_pending_ref(self) -> None:
+        # git ignores a symbolic ref to nothing when it reads it.
+        git, _, _ = _lab_repo()
+        git.symbolic.add("refs/lab/pending")
+
+        assert _warnings(git) == [
+            "refs/lab/pending is a symbolic ref, which the lab never writes: lab attempt and lab "
+            "anchor refuse it until it's deleted (`git symbolic-ref --delete refs/lab/pending`)."
+        ]
+
+    @pytest.mark.parametrize("ref", ["refs/heads/lab/main", "refs/lab/recorded"])
+    def test_a_symbolic_lab_ref(self, ref: str) -> None:
+        git, _, _ = _lab_repo()
+        git.symbolic.add(ref)
+
+        (warning,) = _warnings(git)
+
+        assert "is a symbolic ref, which the lab never writes" in warning
         assert warning.endswith("lab attempt and lab anchor refuse it.")
 
     def test_a_pending_ref_at_the_last_record_with_lab_main_moved_off_it(self) -> None:
@@ -380,7 +482,7 @@ class TestWarnings:
             f"lab/main is at {tuned[:12]}, but the lab's last record is {root[:12]}: it was "
             "moved by hand. lab attempt and lab anchor refuse it."
         )
-        assert "it's a symbolic ref" in pending
+        assert pending.startswith("refs/lab/pending is a symbolic ref")
 
     def test_a_pending_ref_at_lab_mains_tip(self) -> None:
         git, _, root = _lab_repo()
@@ -515,6 +617,17 @@ class TestReportText:
             report_text(FakeRepo())
 
         assert caught.value.check == "lab-main"
+
+    def test_refuses_a_symbolic_lab_main_to_nothing(self) -> None:
+        git, _, _ = _lab_repo()
+        del git.refs[LAB_MAIN]
+        git.symbolic.add(LAB_MAIN)
+
+        with pytest.raises(Refused) as caught:
+            report_text(git)
+
+        assert caught.value.check == "lab-main"
+        assert "symbolic" in caught.value.message
 
     def test_refuses_a_corrupt_ledger(self) -> None:
         git = FakeRepo()

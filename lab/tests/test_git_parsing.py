@@ -11,10 +11,11 @@ import pytest
 from lab.git import (
     Git,
     GitError,
+    Worktree,
     parse_ls_tree,
     parse_status,
     parse_worktree_branches,
-    parse_worktree_paths,
+    parse_worktrees,
 )
 
 
@@ -69,11 +70,19 @@ class TestParseStatus:
         assert parse_status("") == []
 
 
-# As ``git worktree list --porcelain -z`` prints it: each line ends with a NUL.
+# As ``git worktree list --porcelain -z`` prints it: each line ends with a NUL,
+# and an empty line ends a worktree.
 _WORKTREES = (
     "worktree /repo\0HEAD 1111\0branch refs/heads/main\0\0"
-    "worktree /wt\0HEAD 2222\0detached\0\0"
+    "worktree /wt\0HEAD 2222\0detached\0prunable gitdir file points to non-existent location\0\0"
     "worktree /odd\rname\nhere\0HEAD 3333\0branch refs/heads/lab/main\0locked\0\0"
+    "worktree /held\0HEAD 4444\0detached\0locked initializing\0\0"
+)
+
+# As a git older than 2.36, which has no -z, prints it.
+_WORKTREES_BY_LINE = (
+    "worktree /repo\nHEAD 1111\nbranch refs/heads/main\n\n"
+    "worktree /wt\nHEAD 2222\nbranch refs/heads/lab/main\nlocked\n\n"
 )
 
 
@@ -84,10 +93,33 @@ class TestParseWorktreeBranches:
     def test_a_bare_repository(self) -> None:
         assert parse_worktree_branches("worktree /repo.git\0bare\0\0") == set()
 
+    def test_lines_without_nuls(self) -> None:
+        assert parse_worktree_branches(_WORKTREES_BY_LINE, nul=False) == {
+            "refs/heads/main",
+            "refs/heads/lab/main",
+        }
 
-class TestParseWorktreePaths:
+
+class TestParseWorktrees:
     def test_paths_whatever_they_hold(self) -> None:
-        assert parse_worktree_paths(_WORKTREES) == ["/repo", "/wt", "/odd\rname\nhere"]
+        assert [w.path for w in parse_worktrees(_WORKTREES)] == [
+            "/repo",
+            "/wt",
+            "/odd\rname\nhere",
+            "/held",
+        ]
+
+    def test_locks_and_their_reasons(self) -> None:
+        assert [w.locked for w in parse_worktrees(_WORKTREES)] == [None, None, "", "initializing"]
+
+    def test_the_ones_git_would_prune(self) -> None:
+        assert [w.prunable for w in parse_worktrees(_WORKTREES)] == [False, True, False, False]
+
+    def test_lines_without_nuls(self) -> None:
+        assert parse_worktrees(_WORKTREES_BY_LINE, nul=False) == [
+            Worktree("/repo", None, False),
+            Worktree("/wt", "", False),
+        ]
 
 
 class TestParseLsTree:

@@ -67,6 +67,7 @@ from lab.preflight import (
     require_creatable,
     require_lab_tip,
     require_lockable,
+    require_no_rejected_ahead,
     require_no_runner_worktrees,
     require_runner,
     requires_python,
@@ -167,26 +168,16 @@ def _prepare(lab: Lab, request: AttemptRequest, tip: str) -> _Prepared:
             "the candidate must be one commit whose only parent is --base: squash the change "
             "into one commit on the tip",
         )
+    require_no_rejected_ahead(git, ledger)
     attempt_id = ledger.next_id()
     rejected_ref = f"{REJECTED_PREFIX}{attempt_id}"
-    if git.ref(rejected_ref) is not None:
-        raise Refused(
-            "rejected-ref",
-            f"{rejected_ref} already exists, though the ledger's next attempt is {attempt_id}. "
-            f"The lab writes it only as attempt {attempt_id} starts, so most likely "
-            f"{LAB_MAIN_BRANCH} and {RECORDED_REF} were both moved back past that attempt's "
-            "record, which drops it from the ledger and would let its engine code be tried "
-            f"again: move them both forward to the record (`git reflog {LAB_MAIN}` shows where "
-            f"{LAB_MAIN_BRANCH} was). Only if something other than the lab wrote it, move it "
-            "aside",
-        )
     require_creatable(
         git,
         candidate,
         [(PENDING_REF, "pending"), (rejected_ref, "rejected-ref")],
         "before the first SPRT",
     )
-    require_lockable(git, tip)
+    require_lockable(git)
     require_runner(lab.repo)
     require_no_runner_worktrees(git, lab.repo, [base, candidate])
 
@@ -308,6 +299,21 @@ class _Unplayed:
     check: Check | None = None
 
 
+def _stopped_before(lab: Lab, prepared: _Prepared, name: str) -> tuple[list[str], str] | None:
+    """Why the attempt can't play the ``name`` SPRT, as its reasons and message, or None.
+
+    The harness must be as it was, and nothing in the runner's way. Each is
+    checked only while nothing has stopped the attempt yet.
+    """
+    change = harness_change(lab.git, lab.repo, lab.config.book, prepared.harness)
+    if change is not None:
+        return [HARNESS_CHANGED], f"before the {name} SPRT, {change}"
+    in_way = runner_worktree_problem(lab.git, lab.repo, [prepared.base, prepared.candidate])
+    if in_way is not None:
+        return [WORKTREE], f"before the {name} SPRT, {in_way}"
+    return None
+
+
 async def _play(
     lab: Lab, prepared: _Prepared, stop: asyncio.Event, keep_pending: Callable[[], str]
 ) -> tuple[_Played, str] | _Unplayed:
@@ -323,15 +329,9 @@ async def _play(
         ("confirm", lab.config.confirm),
     ]
     for name, settings in to_play:
-        change = harness_change(lab.git, lab.repo, lab.config.book, prepared.harness)
-        stopped = (
-            None if change is None else ([HARNESS_CHANGED], f"before the {name} SPRT, {change}")
-        )
-        in_way = runner_worktree_problem(lab.git, lab.repo, [prepared.base, prepared.candidate])
-        if stopped is None and in_way is not None:
-            if pending is None:
-                return _Unplayed("refused", f"before the {name} SPRT, {in_way}", "worktree")
-            stopped = ([WORKTREE], f"before the {name} SPRT, {in_way}")
+        stopped = _stopped_before(lab, prepared, name)
+        if stopped is not None and stopped[0] == [WORKTREE] and pending is None:
+            return _Unplayed("refused", stopped[1], "worktree")
         if stopped is None and await stop_requested(stop):
             stopped = ([INTERRUPTED], f"stopped by a signal before the {name} SPRT")
         if stopped is not None:
@@ -339,6 +339,13 @@ async def _play(
                 return _Unplayed("failed", f"{stopped[1]}; nothing was recorded")
             return _Played(stages, "failed", *stopped), pending
         if pending is None:
+            try:
+                # The record's deletes need packed-refs.lock, which a git
+                # killed during step 4 can have left, to fail the record
+                # after the games.
+                require_lockable(lab.git)
+            except Refused as e:
+                return _Unplayed("refused", f"before the {name} SPRT, {e.message}", e.check)
             try:
                 pending = keep_pending()
             except (GitError, LedgerError, ValueError) as e:
@@ -488,12 +495,15 @@ async def run_attempt(lab: Lab, request: AttemptRequest, stop: asyncio.Event) ->
         stop: Set to stop the attempt early, as a signal handler does.
 
     Returns:
-        ``accepted``, ``rejected`` or ``failed`` with the entry recorded;
-        ``refused`` with nothing of this attempt's recorded; or ``failed`` with
-        nothing recorded, when a signal stopped the attempt before any game,
-        or the harness changed before the first SPRT. Any of them may first
-        record what an earlier command left in refs/lab/pending, and its
-        message then starts by saying so.
+        ``accepted``, ``rejected`` or ``failed`` with the entry recorded, a
+        failure's with no stages if a signal came as refs/lab/pending was
+        written and git couldn't take it back; ``refused`` with nothing of
+        this attempt's recorded; or ``failed`` with nothing recorded, when a
+        signal stopped the attempt before any game, or the harness changed
+        before the first SPRT. Any of them may first record what an earlier
+        command left in refs/lab/pending, and its message then starts by
+        saying so. If the lab crashes or is killed once it has written
+        refs/lab/pending, the next command records the attempt as failed.
     """
     started_at = lab.now()
     first = ""
