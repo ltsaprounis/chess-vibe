@@ -16,9 +16,10 @@ reused one only while it's still a clean checkout (see ``remove_worktrees``).
 
 git, and an engine's build, each lead a session of their own, with no
 terminal. If the run is cancelled while one is at work, its process group is
-ended before the cancel goes on (see ``_run_in_group``). The first
-interrupt while the run removes its worktrees lets git finish them, and a
-second ends them (see ``remove_worktrees``).
+ended before the cancel goes on (see ``_run_in_group``), except git's
+removal of a worktree: the first interrupt while the run removes its
+worktrees lets git finish them, and a second, or a time limit, stops the
+wait, but leaves the removal under way to git (see ``remove_worktrees``).
 """
 
 from __future__ import annotations
@@ -27,12 +28,16 @@ import asyncio
 import contextlib
 import logging
 import os
+import re
 import shlex
 import signal
-from collections.abc import Collection, Iterable, Mapping, Sequence
+import subprocess
+import tempfile
+import threading
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import NoReturn
+from typing import IO, NoReturn
 
 from shared.engine_registry import EngineEntry, EngineRegistryError, load_registry
 
@@ -143,29 +148,15 @@ class RunWorktrees:
         added: Those of ``made`` that git finished adding, which it unlocked
             as it did: any lock on one is someone's, which its removal
             respects (see ``remove_worktrees``).
-        engines: The engines the run plays at each commit, by its full SHA:
-            ignored files count as build output only in their directories
-            (see ``_reuse_problem``).
     """
 
     made: list[Path] = field(default_factory=list[Path])
     reused: list[Path] = field(default_factory=list[Path])
     added: list[Path] = field(default_factory=list[Path])
-    engines: dict[str, set[str]] = field(default_factory=dict[str, set[str]])
 
     def owns(self, path: Path) -> bool:
         """Whether the run made or reused the worktree at ``path``."""
         return path in self.made or path in self.reused
-
-    def plan(self, specs: Iterable[EngineSpec]) -> None:
-        """Note the engines ``specs`` play at each commit, which ``resolve_commits`` resolved.
-
-        Base and test can share a commit, and so a worktree, whose check
-        then counts both engines' build output.
-        """
-        for spec in specs:
-            if spec.commit is not None:
-                self.engines.setdefault(spec.commit, set()).add(spec.engine_id)
 
 
 @dataclass(frozen=True)
@@ -217,12 +208,13 @@ def _parse_worktrees(listing: str, separator: str = "\0") -> list[_ListedWorktre
     return worktrees
 
 
-def _environment(ceiling: Path | None = None) -> dict[str, str]:
+def _environment(ceiling: Path | None = None, *, untranslated: bool = False) -> dict[str, str]:
     """The runner's environment without ``REPOSITORY_VARIABLES``, and with ``ceiling``, if given.
 
     git doesn't look for a repository above a ceiling, which it ignores
     unless it's absolute. A ``:`` in its path would split it in two,
-    neither of which stops anything. Nor does git prompt.
+    neither of which stops anything. Nor does git prompt. ``untranslated``,
+    it speaks in the C locale, for words of its that are read.
     """
     env = {name: value for name, value in os.environ.items() if name not in REPOSITORY_VARIABLES}
     if ceiling is not None:
@@ -230,6 +222,9 @@ def _environment(ceiling: Path | None = None) -> dict[str, str]:
     # git, and a build's own git, run with no terminal to ask on (see
     # _run_in_group): asked for credentials, git fails and says why.
     env["GIT_TERMINAL_PROMPT"] = "0"
+    if untranslated:
+        env["LC_ALL"] = "C"
+        env.pop("LANGUAGE", None)
     return env
 
 
@@ -346,7 +341,51 @@ async def _run_in_group(
     return (process.returncode if process.returncode is not None else -1), stdout, stderr
 
 
-async def _git(cwd: Path, *args: str, ceiling: Path | None = None) -> tuple[int, str, str]:
+async def _run_to_its_end(
+    argv: Sequence[str], *, cwd: Path, env: Mapping[str, str]
+) -> tuple[int, str]:
+    """Run ``argv`` in ``cwd``, leading a session of its own, and return its exit code and stderr.
+
+    Unlike ``_run_in_group``, a cancel only stops the wait: what it runs
+    goes on to its end by itself, as git's removal of a worktree must, which
+    ended part-way leaves a worktree every later run refuses. asyncio would
+    end it with SIGKILL once its transport closed, so it isn't one of
+    asyncio's subprocesses, and is looked at until it exits. Its stderr goes
+    to a file no one else can open, which it can go on writing to once the
+    run has gone, where a write to a pipe no one reads would end it; without
+    one, as with a full temporary directory, what it says is lost, but it
+    still runs. A thread then waits for it, so that it's reaped. It has no
+    terminal, and reads nothing.
+    """
+    with contextlib.ExitStack() as files:
+        try:
+            said: IO[bytes] | None = files.enter_context(tempfile.TemporaryFile())
+        except OSError:
+            said = None
+        process = subprocess.Popen(
+            list(argv),
+            cwd=cwd,
+            env=dict(env),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL if said is None else said,
+            start_new_session=True,
+        )
+        try:
+            while (code := process.poll()) is None:
+                await asyncio.sleep(_STOP_POLL_S)
+        except asyncio.CancelledError:
+            threading.Thread(target=process.wait, daemon=True).start()
+            raise
+        if said is None:
+            return code, ""
+        said.seek(0)
+        return code, said.read().decode(errors="replace")
+
+
+async def _git(
+    cwd: Path, *args: str, ceiling: Path | None = None, untranslated: bool = False
+) -> tuple[int, str, str]:
     """Run git in ``cwd``, and return its exit code, stdout and stderr.
 
     git gets the runner's environment without ``REPOSITORY_VARIABLES``,
@@ -355,7 +394,8 @@ async def _git(cwd: Path, *args: str, ceiling: Path | None = None) -> tuple[int,
     ends (see ``_run_in_group``). git's own signal handling then removes a
     checkout it hasn't finished.
     """
-    code, stdout, stderr = await _run_in_group(("git", *args), cwd=cwd, env=_environment(ceiling))
+    env = _environment(ceiling, untranslated=untranslated)
+    code, stdout, stderr = await _run_in_group(("git", *args), cwd=cwd, env=env)
     return code, stdout.decode(errors="replace"), stderr.decode(errors="replace")
 
 
@@ -387,6 +427,51 @@ def _linked_from(git_dir: Path) -> Path | None:
     except (OSError, UnicodeDecodeError):
         return None
     return git_dir / linked if linked else None
+
+
+# Whether a path is there, and what it is. As git does, any error looking
+# counts as its not being there: a folder macOS protects, say, or a network
+# mount that has dropped, where Path's own methods raise.
+
+
+def _exists(path: Path) -> bool:
+    """Whether ``path`` is there, a symbolic link to nothing not counted."""
+    try:
+        return path.exists()
+    except (OSError, ValueError):
+        return False
+
+
+def _there(path: Path) -> bool:
+    """Whether ``path`` is there, a symbolic link to nothing counted."""
+    try:
+        return path.exists(follow_symlinks=False)
+    except (OSError, ValueError):
+        return False
+
+
+def _is_file(path: Path) -> bool:
+    """Whether ``path`` is a file, or a symbolic link to one."""
+    try:
+        return path.is_file()
+    except (OSError, ValueError):
+        return False
+
+
+def _is_dir(path: Path) -> bool:
+    """Whether ``path`` is a directory, or a symbolic link to one."""
+    try:
+        return path.is_dir()
+    except (OSError, ValueError):
+        return False
+
+
+def _is_link(path: Path) -> bool:
+    """Whether ``path`` is a symbolic link."""
+    try:
+        return path.is_symlink()
+    except (OSError, ValueError):
+        return False
 
 
 def _same_file(one: Path, other: Path) -> bool:
@@ -511,23 +596,38 @@ async def _commits_starting(repo_root: Path, prefix: str) -> list[str]:
     return commits
 
 
-async def _unresolved(repo_root: Path, commit: str, code: int) -> WorktreeError:
-    """Why ``commit`` didn't resolve, given the exit code of ``git rev-parse --verify --quiet``.
+# git's own words, in the C locale, for a name it could take more than one
+# way: more than one ref, or a ref and the start of an object's name. It
+# takes the first it weighs, and says so only without --quiet.
+_AMBIGUOUS = re.compile(r"warning: refname '.*' is ambiguous\.")
 
-    git exits 1 for a name that names no commit. It exits 128 both when it
-    can't open the repository and for some names, such as a reflog entry
-    past its end, so on 128 the repository is tried by itself. A git killed
-    by a signal, which asyncio reports as a negative code, tells nothing.
+# git's words, in the C locale, when more than one ref has a name, as it
+# finds refs: under another case too, on a filesystem that doesn't tell
+# cases apart.
+_REFS_CLASH = re.compile(r"error: refname '.*' is ambiguous")
+
+# The one name that names nothing for which git exits 128, not 1: a reflog
+# entry past its end. Otherwise it exits 128 when something keeps it from
+# looking, as for a repository it won't open, or a corrupt object.
+_PAST_ITS_END = re.compile(r"fatal: log for '.*' only has \d+ entries")
+
+
+async def _unresolved(repo_root: Path, commit: str, code: int, said: str) -> WorktreeError:
+    """Why ``commit`` didn't resolve, given ``git rev-parse --verify --quiet``'s exit code.
+
+    git exits 1 for a name that names no commit. It exits 128 for a reflog
+    entry past its end, and when something keeps it from looking, which
+    only what it ``said`` asked again without ``--quiet`` tells apart. A git
+    killed by a signal, which asyncio reports as a negative code, tells
+    nothing.
     """
     failed = WorktreeError(
         f"git couldn't look up '{commit}' in this repository: the runner's log has its reason"
     )
     if code < 0:
         return failed
-    if code != 1:
-        opens, _, _ = await _git(repo_root, "rev-parse", "--git-dir")
-        if opens != 0:
-            return failed
+    if code != 1 and not any(_PAST_ITS_END.fullmatch(line) for line in said.splitlines()):
+        return failed
     if _abbreviation(commit) and len(await _commits_starting(repo_root, commit)) > 1:
         return WorktreeError(
             f"'{commit}' is the start of more than one commit's name in this repository: give "
@@ -547,6 +647,33 @@ async def _unresolved(repo_root: Path, commit: str, code: int) -> WorktreeError:
     return WorktreeError(f"'{commit}' doesn't name a commit in this repository{hint}")
 
 
+async def _refs_clash(repo_root: Path, ref: str) -> bool:
+    """Whether more than one ref has the name ``ref``, as git finds refs."""
+    _, _, said = await _git(
+        repo_root,
+        *("-c", "core.warnAmbiguousRefs=true"),
+        *("rev-parse", "--verify", "--quiet", "--symbolic-full-name", "--end-of-options", ref),
+        untranslated=True,
+    )
+    return any(_REFS_CLASH.fullmatch(line) for line in said.splitlines())
+
+
+async def _another_commit_meant(repo_root: Path, commit: str) -> bool:
+    """Whether git's warning that ``commit`` is ambiguous means another commit could be meant.
+
+    git also warns when a whole SHA is a ref's name too, and takes the
+    object, and when a ref's name is the start of any object's name, and
+    takes the ref. For a ref named like that, another commit could be meant
+    only if a commit's name starts that way, or another ref has the name.
+    """
+    ref = _ref_part(commit)
+    if _full_sha(commit) or (ref is not None and _full_sha(ref)):
+        return False
+    if ref is not None and _abbreviation(ref) and not await _commits_starting(repo_root, ref):
+        return await _refs_clash(repo_root, ref)
+    return True
+
+
 async def _resolve_commit(repo_root: Path, commit: str) -> str:
     """The full SHA of the commit ``commit`` names.
 
@@ -556,37 +683,58 @@ async def _resolve_commit(repo_root: Path, commit: str) -> str:
     that always names a commit. ``--end-of-options`` keeps a name starting
     with ``-`` from being read as an option.
 
-    A name more than one ref has, such as a tag and a branch, is refused:
-    git takes the first it weighs, the tag, and ``--quiet`` keeps it from
-    saying the name is ambiguous, so the run's result would be credited to
-    a commit no one meant (see ``_RefsNamed``).
+    A name git calls ambiguous is refused: more than one ref, such as a tag
+    and a branch, or a ref and the start of a commit's name. git takes the
+    first it weighs, the tag, and ``--quiet`` keeps it from saying so, so
+    the run's result would be credited to a commit no one meant. git's
+    verdict is the one that counts: it weighs root refs such as
+    ``ORIG_HEAD``, expands ``@{-1}`` to a branch's name, finds a tag on
+    macOS's filesystem by a name in another case, and reads a branch's
+    reflog or upstream for ``v1@{1}`` or ``v1@{u}``, which a tag has none of.
+    It warns of more than that, though: see ``_another_commit_meant``.
 
     Raises:
         WorktreeError: If it names no commit, starts more than one commit's
-            name, or could mean more than one ref, or if git can't look it
-            up. git's reason goes to the log only.
+            name, or is ambiguous, or if git can't look it up. git's reason
+            goes to the log only.
     """
     name = commit if commit.startswith(":/") else f"{commit}^{{commit}}"
     code, stdout, _ = await _git(
         repo_root, "rev-parse", "--verify", "--quiet", "--end-of-options", name
     )
+    # --quiet keeps git from saying why a name doesn't resolve, such as which
+    # commits' names start that way, or how short a reflog is, and that it's
+    # ambiguous. So it's asked again without, untranslated, as its words are
+    # read, and warning of an ambiguous name where the user's config doesn't.
+    _, _, said = await _git(
+        repo_root,
+        *("-c", "core.warnAmbiguousRefs=true"),
+        *("rev-parse", "--verify", "--end-of-options", name),
+        untranslated=True,
+    )
     if code != 0:
-        # --quiet keeps git from saying why, such as which commits' names
-        # start that way, or how short a reflog is. So it's asked again.
-        _, _, why = await _git(repo_root, "rev-parse", "--verify", "--end-of-options", name)
         logger.warning(
-            "git can't resolve '%s' (exit %d): %s", commit, code, why.strip() or "it said nothing"
+            "git can't resolve '%s' (exit %d): %s", commit, code, said.strip() or "it said nothing"
         )
-        raise await _unresolved(repo_root, commit, code)
-    ref = _ref_part(commit)
-    if ref is not None:
-        weighed = (await _refs_named(repo_root, ref)).weighed
-        if len(weighed) > 1:
-            raise WorktreeError(
-                f"'{commit}' could mean {', '.join(weighed[:-1])} or {weighed[-1]}, and git would "
-                f"take {weighed[0]}: give the full name of the one you mean"
-            )
-    return stdout.strip()
+        raise await _unresolved(repo_root, commit, code, said)
+    sha = stdout.strip()
+    warned = any(_AMBIGUOUS.fullmatch(line) for line in said.splitlines())
+    if warned and await _another_commit_meant(repo_root, commit):
+        logger.warning(
+            "git finds more than one thing '%s' could mean, and would take %s: %s",
+            commit,
+            sha,
+            said.strip(),
+        )
+        ref = _ref_part(commit)
+        heads = f"refs/heads/{ref}" if ref else "refs/heads/<branch>"
+        tags = f"refs/tags/{ref}" if ref else "refs/tags/<tag>"
+        raise WorktreeError(
+            f"'{commit}' could mean more than one ref, or a ref and a commit, and git would take "
+            f"the first it finds: give the full name of the one you mean, such as {heads}, "
+            f"{tags} or the commit's SHA"
+        )
+    return sha
 
 
 async def resolve_commits(specs: Sequence[EngineSpec], *, repo_root: Path) -> list[EngineSpec]:
@@ -616,10 +764,11 @@ async def resolve_commits(specs: Sequence[EngineSpec], *, repo_root: Path) -> li
 
 
 def _load_entries(effective_root: Path, repo_root: Path) -> list[EngineEntry]:
-    """The registry in ``effective_root``, or the repository's if a worktree has none.
+    """The registry in ``effective_root``, or the repository's if a worktree's can't be read.
 
     The error line, which the web UI shows, names no path, and none of the
-    parser's words: those go to the log.
+    parser's words: those go to the log. A registry that isn't UTF-8 is one
+    that can't be read, as any other.
 
     Raises:
         WorktreeError: If neither can be read.
@@ -627,7 +776,7 @@ def _load_entries(effective_root: Path, repo_root: Path) -> list[EngineEntry]:
     registry_path = effective_root / "engines.json"
     try:
         return load_registry(registry_path)
-    except EngineRegistryError as e:
+    except (EngineRegistryError, UnicodeDecodeError) as e:
         if effective_root == repo_root:
             logger.warning("Can't read %s: %s", registry_path, e)
             raise WorktreeError(
@@ -641,7 +790,7 @@ def _load_entries(effective_root: Path, repo_root: Path) -> list[EngineEntry]:
         fallback_path = repo_root / "engines.json"
         try:
             return load_registry(fallback_path)
-        except EngineRegistryError as e2:
+        except (EngineRegistryError, UnicodeDecodeError) as e2:
             logger.warning("Can't read %s (%s), nor %s: %s", registry_path, e, fallback_path, e2)
             raise WorktreeError(
                 "neither the worktree's engines.json nor the repository's can be read: the "
@@ -649,19 +798,18 @@ def _load_entries(effective_root: Path, repo_root: Path) -> list[EngineEntry]:
             ) from e2
 
 
-def _engine_directories(
-    worktree_path: Path, repo_root: Path, engine_ids: Collection[str]
-) -> list[PurePosixPath]:
-    """The directories of the engines ``engine_ids`` names, where their builds write.
+def _engine_directories(worktree_path: Path, repo_root: Path) -> list[PurePosixPath]:
+    """The directories of the engines the registry lists, where their builds write.
 
     As the worktree's registry lists them, or the repository's if it has
-    none, since that's what its builds read.
+    none, since that's what its builds read. Every engine's counts, not only
+    those a run plays: a worktree kept after a run that played two engines
+    at its commit holds both's output.
 
     Raises:
         WorktreeError: If neither registry can be read (see ``_load_entries``).
     """
-    entries = _load_entries(worktree_path, repo_root)
-    return [PurePosixPath(entry.dir) for entry in entries if entry.id in engine_ids]
+    return [PurePosixPath(entry.dir) for entry in _load_entries(worktree_path, repo_root)]
 
 
 def _inside(path: str, directory: PurePosixPath) -> bool:
@@ -688,9 +836,13 @@ _LITTER = (".DS_Store", "Thumbs.db")
 
 
 def _litter(path: str) -> bool:
-    """Whether ``path`` is a file an operating system left (see ``_LITTER``)."""
+    """Whether ``path`` is a file an operating system left (see ``_LITTER``).
+
+    Those are files: git lists a directory it ignores with a trailing
+    ``/``, and one named like them, such as ``._drafts/``, is someone's.
+    """
     name = PurePosixPath(path).name
-    return name in _LITTER or name.startswith("._")
+    return not path.endswith("/") and (name in _LITTER or name.startswith("._"))
 
 
 @dataclass(frozen=True)
@@ -727,23 +879,30 @@ class _Kept:
     Attributes:
         name: Its name there: git reads its HEAD's reflog as
             ``worktrees/<name>/HEAD``.
+        git_dir: Where it is, with the worktree's own refs.
         orphaned: Whether the ``.git`` its gitdir file names is missing, so
             that ``git worktree prune`` would delete it.
         named: Whether the worktree's ``.git`` file names it, or would by
             its name, as ``git worktree repair`` finds it.
+        locked: Whether git keeps it locked, as a worktree on a drive that
+            isn't always there would be, which ``git worktree remove``
+            refuses until it's unlocked.
     """
 
     name: str
+    git_dir: Path
     orphaned: bool
     named: bool
+    locked: bool
 
 
 def _git_dirs(worktrees_dir: Path) -> list[Path]:
     """The git directories the repository keeps for its linked worktrees, in ``worktrees_dir``."""
     try:
-        return sorted(entry for entry in worktrees_dir.iterdir() if entry.is_dir())
+        entries = list(worktrees_dir.iterdir())
     except OSError:
         return []
+    return sorted(entry for entry in entries if _is_dir(entry))
 
 
 def _named_by(git_file: Path, worktrees_dir: Path) -> str | None:
@@ -752,7 +911,7 @@ def _named_by(git_file: Path, worktrees_dir: Path) -> str | None:
     If the one it names is gone, as after the repository moved, one of the
     same name in ``worktrees_dir`` counts, as ``git worktree repair`` takes it.
     """
-    if git_file.is_symlink() or not git_file.is_file():
+    if _is_link(git_file) or not _is_file(git_file):
         return None
     try:
         text = git_file.read_text()
@@ -763,7 +922,7 @@ def _named_by(git_file: Path, worktrees_dir: Path) -> str | None:
     named = git_file.parent / text.removeprefix("gitdir:").strip()
     if _same_file(named.parent, worktrees_dir):
         return named.name
-    if not named.exists() and named.name and (worktrees_dir / named.name).is_dir():
+    if not _exists(named) and named.name and _is_dir(worktrees_dir / named.name):
         return named.name
     return None
 
@@ -780,7 +939,7 @@ def _kept_for(worktrees_dir: Path, worktree_path: Path) -> list[_Kept]:
     kept: list[_Kept] = []
     for git_dir in _git_dirs(worktrees_dir):
         linked = _linked_from(git_dir)
-        orphaned = linked is None or not linked.exists()
+        orphaned = linked is None or not _exists(linked)
         here = (
             linked is not None
             and linked.name == ".git"
@@ -790,37 +949,83 @@ def _kept_for(worktrees_dir: Path, worktree_path: Path) -> list[_Kept]:
             )
         )
         if here or git_dir.name == named:
-            kept.append(_Kept(git_dir.name, orphaned, git_dir.name == named))
+            locked = _exists(git_dir / "locked")
+            kept.append(_Kept(git_dir.name, git_dir, orphaned, git_dir.name == named, locked))
     return kept
 
 
-def _transient(worktrees_dir: Path, repo_root: Path) -> list[str]:
+def _transient(worktrees_dir: Path) -> list[str]:
     """The names of the git directories of worktrees whose HEADs won't last.
 
-    Those under ``.worktrees/``, which a run may remove at its end, this
-    one or another; and those ``git worktree prune`` would delete: unlocked,
-    with the ``.git`` their gitdir file names gone.
+    Those at ``.worktrees/<sha>``, which a run may remove at its end, this
+    one or another, run from this checkout of the repository or from any
+    other, as a linked checkout, which shares this one's registry; and those
+    ``git worktree prune`` would delete: unlocked, with the ``.git`` their
+    gitdir file names gone.
     """
     names: list[str] = []
     for git_dir in _git_dirs(worktrees_dir):
         linked = _linked_from(git_dir)
-        if linked is None or not linked.exists():
-            if not (git_dir / "locked").exists():
+        if linked is None or not _exists(linked):
+            if not _exists(git_dir / "locked"):
                 names.append(git_dir.name)
-        elif _same_file(linked.parent.parent, repo_root / WORKTREES_DIR):
+        elif linked.parent.parent.name == WORKTREES_DIR and _full_sha(linked.parent.name):
             names.append(git_dir.name)
     return names
 
 
-def _inspect(repo: str, path: str, kept: Sequence[_Kept], *, repair: bool) -> str:
+def _holdings(repo: str, kept: Sequence[_Kept]) -> str:
+    """How to list the commits what git keeps for a worktree holds, which go with it.
+
+    Its HEAD's reflog, and its own refs, such as ``refs/worktree/``, which
+    git run in the repository doesn't list. With its HEAD damaged, git reads
+    neither that reflog nor that git directory, but still lists every
+    reflog, and the refs are files there.
+    """
+    listings = " and ".join(
+        f"`git -C {repo} reflog {shlex.quote(f'worktrees/{k.name}/HEAD')}` and "
+        f"`git --git-dir={shlex.quote(str(k.git_dir))} for-each-ref {' '.join(_OWN_REFS)}`"
+        for k in kept
+    )
+    return (
+        f"{listings} list the commits its HEAD visited and those its own refs hold, which go "
+        f"with it. If git can't read a HEAD, `git -C {repo} rev-list --no-walk --reflog` lists "
+        "the commits in every reflog, that HEAD's among them, and its own refs are the files "
+        "under its git directory's refs/"
+    )
+
+
+# What never to clear a worktree with.
+_NO_PRUNE = (
+    "Don't run `git worktree prune` to clear it: it deletes the git directory of every worktree "
+    "git can't find, with its HEAD, reflog and refs"
+)
+
+
+def _locked(repo: str, path: str) -> str:
+    """How to clear git's lock on the worktree at ``path``, which git worktree remove refuses."""
+    return (
+        "git keeps it locked, as for a worktree on a drive that isn't always there, so if no one "
+        f"needs it, `git -C {repo} worktree unlock {path}` first"
+    )
+
+
+def _inspect(
+    repo: str, path: str, kept: Sequence[_Kept], *, repair: bool, listed: int, locked: bool
+) -> str:
     """How to clear a worktree git can't use as it is, and keep what git keeps for it.
 
-    ``git worktree prune`` deletes the git directory of a worktree git can't
-    find, with its HEAD, reflog and refs. So the advice names each git
-    directory the repository keeps for the path, and how to list the commits
-    its HEAD visited. If ``git worktree repair`` would reconnect the worktree
-    to the only one, which nothing else uses, as after the repository or the
-    worktree moved, that's the advice instead.
+    git keeps a git directory for each worktree, with its HEAD, reflog and
+    refs, and ``git worktree prune`` deletes the git directory of every
+    worktree git can't find: one on a drive that isn't there, say, or one
+    another view of the checkout, as from a container, has repaired. So the
+    advice names each git directory the repository keeps for the path, and
+    how to list the commits it holds (see ``_holdings``); then, once the directory is
+    deleted, has git delete what it keeps for that path alone, ``git
+    worktree remove``, once for each of the worktrees git ``listed`` there,
+    unlocked first if it's ``locked``. If ``git worktree repair`` would
+    reconnect the worktree to the only one, which nothing else uses, as
+    after the repository or the worktree moved, that's the advice instead.
     """
     if repair:
         return (
@@ -833,17 +1038,31 @@ def _inspect(repo: str, path: str, kept: Sequence[_Kept], *, repair: bool) -> st
     if not kept:
         return (
             "look at it by hand, since git can't use it as it is: this repository keeps no git "
-            "directory for it, but its .git file, if it has one, may name another's, whose reflog "
-            "lists the commits its HEAD visited"
+            "directory for it, but its .git file, if it has one, may name another repository's, "
+            "whose reflog lists the commits its HEAD visited. Keep any you want before you "
+            "delete it, and don't run `git worktree prune` there to clear it: it deletes the git "
+            "directory of every worktree git can't find, with its HEAD, reflog and refs"
         )
-    reflogs = " and ".join(f"`git -C {repo} reflog worktrees/{k.name}/HEAD`" for k in kept)
-    which, lists = ("directory", "lists") if len(kept) == 1 else ("directories", "list")
+    which = "directory" if len(kept) == 1 else "directories"
+    if not listed:
+        clear = "Then delete it: git has no worktree registered at this path"
+    elif listed == 1:
+        clear = (
+            f"Then delete it, and `git -C {repo} worktree remove {path}` deletes the git "
+            "directory git keeps for this path, and nothing else"
+        )
+    else:
+        clear = (
+            f"Then delete it, and `git -C {repo} worktree remove {path}`, run once for each of the "
+            f"{listed} worktrees git lists there, deletes the git directories git keeps for this "
+            "path, and nothing else"
+        )
+    if listed and locked:
+        clear += f": {_locked(repo, path)}"
     return (
-        "look at it by hand, since git can't use it as it is. Don't delete it, or run "
-        f"`git worktree prune`, until you've kept any commit you want from the git {which} this "
-        f"repository keeps for it: {reflogs} {lists} the commits its HEAD visited, and "
-        "`git branch <name> <commit>` keeps one. Pruning deletes the git directory of every "
-        "worktree git can't find, with its HEAD, reflog and refs"
+        "look at it by hand, since git can't use it as it is. Before you delete it, keep any "
+        f"commit you want from the git {which} this repository keeps for it: "
+        f"{_holdings(repo, kept)}. `git branch <name> <commit>` keeps one. {clear}. {_NO_PRUNE}"
     )
 
 
@@ -854,23 +1073,24 @@ def _remove(path: str, ignored: Sequence[str] = ()) -> str:
     changes or untracked files, so a commit made there that nothing else
     holds would go with it, as would its own refs, and the ignored files it
     holds, such as notes. Those outside the engines' directories are named
-    (``ignored``). On a branch with no commits yet, git reflog fails, but
-    rev-list still reads the reflog, whichever way the repository keeps its
-    refs.
+    (``ignored``), before the command that would delete them. On a branch
+    with no commits yet, git reflog fails, but rev-list still reads the
+    reflogs the worktree sees, whichever way the repository keeps its refs.
     """
     deleted = (
-        ". Removing it also deletes the ignored files it holds outside the engines' directories "
-        f"({_first_few(ignored)}): move out any you want to keep first"
+        " Removing it also deletes the ignored files it holds outside the engines' directories "
+        f"({_first_few(ignored)}), so move out any you want to keep first."
         if ignored
         else ""
     )
     return (
         "keep any commit made there that you want on a branch: "
         f"`git -C {path} reflog` lists those its HEAD visited (on a branch with no commits yet, "
-        f"`git -C {path} rev-list --no-walk --reflog --single-worktree` does), and "
-        f"`git -C {path} for-each-ref refs/worktree/` those its own refs hold. Then remove it "
-        f"with `git worktree remove {path}`, which git refuses only while it has uncommitted "
-        f"changes or untracked files, or move it with `git worktree move`{deleted}"
+        f"`git -C {path} rev-list --no-walk --reflog --single-worktree` lists those in every "
+        f"reflog it sees, its HEAD's among them), and `git -C {path} for-each-ref refs/worktree/` "
+        f"those its own refs hold.{deleted} Then remove it with `git worktree remove {path}`, "
+        "which git refuses only while it has uncommitted changes or untracked files, or move it "
+        "with `git worktree move`"
     )
 
 
@@ -879,11 +1099,11 @@ def _keep_held(path: str, first: str) -> str:
     return (
         f"keep the ones you want on a branch: {first} is one, and its reflog "
         f"(`git -C {path} reflog`) and its own refs (`git -C {path} for-each-ref refs/worktree/`) "
-        "hold any others. `git branch <name> <commit>` keeps one. The HEADs of the worktrees in "
-        "the worktrees directory don't count, since a run may remove them, nor do those of "
-        "worktrees git would prune. Once it holds none that nothing else does, the next run "
-        "reuses it; or, if no one needs them, remove it with "
-        f"`git worktree remove {path}`, which loses them"
+        "hold any others. `git branch <name> <commit>` keeps one. The HEADs of the worktrees "
+        "runs make, at .worktrees/<commit> in any checkout of this repository, don't count, "
+        "since a run may remove them, nor do those of worktrees git would prune. Once it holds "
+        "none that nothing else does, the next run reuses it; or, if no one needs them, remove "
+        f"it with `git worktree remove {path}`, which loses them"
     )
 
 
@@ -927,7 +1147,7 @@ async def _operation_under_way(worktree_path: Path) -> _Problem | None:
     found = [
         operation
         for (_, operation), line in zip(_IN_PROGRESS_PATHS, lines[:-1], strict=True)
-        if (worktree_path / line).exists()
+        if _exists(worktree_path / line)
     ]
     for name, operation in _IN_PROGRESS_REFS:
         # A name like this also finds a ref under refs/, such as a branch
@@ -1030,9 +1250,7 @@ async def _ignored_outside(
     return outside
 
 
-async def _reuse_problem(
-    repo_root: Path, worktree_path: Path, wanted: str, engine_ids: Collection[str]
-) -> _Problem | None:
+async def _reuse_problem(repo_root: Path, worktree_path: Path, wanted: str) -> _Problem | None:
     """Why what's at ``worktree_path`` isn't a clean checkout of ``wanted``, or None if it is.
 
     A clean checkout is a worktree git has registered for this repository,
@@ -1040,15 +1258,17 @@ async def _reuse_problem(
     whose ``gitdir`` file links back to it. It's unlocked and detached at
     exactly that commit, with nothing under way there, no files git is told
     not to check, no uncommitted changes, and no untracked files. Ignored
-    files count as build output only in the directories of ``engine_ids``,
-    the engines the run plays at that commit, as its registry lists them.
-    And it holds no commit that nothing lasting does: neither the commit
-    itself, nor any in its HEAD's reflog or its own refs, is one that no
-    branch, tag or other ref, nor another worktree's HEAD, holds. Its own
-    HEAD and refs, such as those under ``refs/worktree/``, don't count,
-    since removing it would lose them too. Nor do the HEADs of the other
-    worktrees under ``.worktrees/``, which a run may remove, or of those
-    ``git worktree prune`` would delete (see ``_transient``).
+    files count as build output only in the engines' directories, as its
+    registry lists them, apart from those an operating system leaves. And
+    it holds no commit that nothing lasting does: neither the commit itself,
+    nor any in its HEAD's reflog or its own refs, is one that no branch, tag
+    or other ref, nor another worktree's HEAD, holds. Its own HEAD and refs,
+    such as those under ``refs/worktree/``, don't count, since removing it
+    would lose them too. Nor do the HEADs of the other worktrees runs make,
+    at ``.worktrees/<sha>`` in any checkout of the repository, which a run
+    may remove, or of those ``git worktree prune`` would delete (see
+    ``_transient``). A lock is read where git keeps it, which git before
+    2.31 doesn't list.
 
     Git runs in it only once its ``.git`` file is known to be there, and
     never with the variables that point git elsewhere: otherwise git would
@@ -1073,7 +1293,7 @@ async def _reuse_problem(
     at_path = [w for w in listing if _same_path(w.path, worktree_path)]
     listed = at_path[0] if at_path else None
     git_file = worktree_path / ".git"
-    has_git_file = git_file.is_file() and not git_file.is_symlink()
+    has_git_file = _is_file(git_file) and not _is_link(git_file)
 
     def inspect(reason: str) -> _Problem:
         # git worktree repair reconnects a worktree to the git directory its
@@ -1082,7 +1302,16 @@ async def _reuse_problem(
         # uses it.
         reconnects = [k for k in kept if k.named and k.orphaned]
         repair = has_git_file and len(kept) == 1 and len(reconnects) == 1
-        return _Problem(reason, _inspect(shlex.quote(str(repo_root)), quoted, kept, repair=repair))
+        locked = any(w.locked for w in at_path) or any(k.locked for k in kept)
+        advice = _inspect(
+            shlex.quote(str(repo_root)),
+            quoted,
+            kept,
+            repair=repair,
+            listed=len(at_path),
+            locked=locked,
+        )
+        return _Problem(reason, advice)
 
     if listed is None:
         if has_git_file or kept:
@@ -1093,7 +1322,7 @@ async def _reuse_problem(
         # deleted, then repaired: the listing's first needn't be the one
         # its .git names, whose HEAD git reads there.
         return inspect("git lists more than one worktree at this path")
-    if git_file.is_symlink():
+    if _is_link(git_file):
         return inspect("its .git is a symbolic link")
     if listed.prunable or not has_git_file:
         return inspect("git can't open it")
@@ -1153,16 +1382,14 @@ async def _reuse_problem(
         return _git_failed("status", worktree_path, code, stderr)
     changed, ignored = _changes(stdout)
     try:
-        engines: list[PurePosixPath] | None = _engine_directories(
-            worktree_path, repo_root, engine_ids
-        )
+        engines: list[PurePosixPath] | None = _engine_directories(worktree_path, repo_root)
     except WorktreeError:
         # The log says why. Until it can be read, every ignored file counts.
         engines = None
     outside = await _ignored_outside(worktree_path, ignored, engines or [])
     if isinstance(outside, _Problem):
         return outside
-    if listed.locked:
+    if listed.locked or _exists(git_dir / "locked"):
         return _Problem(
             "it's locked",
             f"whoever locked it needs it: if they don't any more, `git worktree unlock {quoted}`, "
@@ -1193,8 +1420,10 @@ async def _reuse_problem(
         return _Problem(
             "it holds ignored files, and the engines.json that says where build output goes "
             "can't be read",
-            "fix its engines.json, or the repository's if it has none, and the next run checks it "
-            f"again; or move out any you want to keep, then {_remove(quoted)}",
+            # The worktree's is tracked: fixed, it would read as a change.
+            "fix the repository's engines.json, which is read when the worktree's can't be, and "
+            "the next run checks it again; or move out any you want to keep, then "
+            f"{_remove(quoted)}",
             _first_few(outside),
         )
     if outside:
@@ -1214,7 +1443,7 @@ async def _reuse_problem(
     if code != 0:
         return _git_failed("refs", worktree_path, code, stderr)
     commits = sorted(set(reflog.split()) | set(own_refs.split()) | {wanted})
-    removed = sorted({git_dir.name, *_transient(worktrees_dir, repo_root)})
+    removed = sorted({git_dir.name, *_transient(worktrees_dir)})
     # Run in the repository, --all holds the refs it sees and every
     # worktree's HEAD. The HEADs that won't last are left out by the names
     # of their git directories, and this one's own refs aren't seen:
@@ -1262,13 +1491,14 @@ async def _not_added(repo_root: Path, sha: str, worktree_path: Path, stderr: str
     deleted by hand, and advises pruning it. A prune would delete the git
     directory of every worktree whose directory is gone, with any commit
     only its reflog holds, and ``git worktree remove`` that of this one
-    alone. So the error line has none of git's words, and the log, the
-    advice to keep those commits first. A worktree git did make, as when a
-    post-checkout hook fails, the run removes as one it made.
+    alone, which it refuses while the worktree is locked. So the error line
+    has none of git's words, and the log, the advice to keep those commits
+    first. A worktree git did make, as when a post-checkout hook fails, the
+    run removes as one it made.
     """
     logger.warning("git worktree add failed for %s: %s", worktree_path, stderr.strip())
     failed = WorktreeError(f"git couldn't check out commit {sha}: the runner's log has its reason")
-    if worktree_path.exists(follow_symlinks=False):
+    if _there(worktree_path):
         return failed
     code, stdout, _ = await _git(repo_root, "rev-parse", "--git-common-dir")
     if code != 0:
@@ -1279,16 +1509,18 @@ async def _not_added(repo_root: Path, sha: str, worktree_path: Path, stderr: str
     if not kept:
         return failed
     repo = shlex.quote(str(repo_root))
-    reflogs = " and ".join(f"`git -C {repo} reflog worktrees/{k.name}/HEAD`" for k in kept)
+    path = shlex.quote(str(worktree_path))
+    locked = f": {_locked(repo, path)}" if any(k.locked for k in kept) else ""
     logger.warning(
         "Not using %s: its directory is gone, but git still keeps a git directory for it. To "
-        "clear it, keep any commit you want on a branch first: %s lists those its HEAD "
-        "visited, and `git branch <name> <commit>` keeps one. Then `git -C %s worktree remove "
-        "%s` deletes what git keeps for it",
+        "clear it, keep any commit you want on a branch first: %s. `git branch <name> <commit>` "
+        "keeps one. Then `git -C %s worktree remove %s` deletes what git keeps for it, and "
+        "nothing else%s",
         worktree_path,
-        reflogs,
+        _holdings(repo, kept),
         repo,
-        shlex.quote(str(worktree_path)),
+        path,
+        locked,
     )
     return WorktreeError(
         f"the worktree directory for commit {sha} is gone, but git still has it registered: "
@@ -1296,9 +1528,7 @@ async def _not_added(repo_root: Path, sha: str, worktree_path: Path, stderr: str
     )
 
 
-async def _create_worktree(
-    repo_root: Path, commit: str, worktrees: RunWorktrees, engine_id: str | None = None
-) -> Path:
+async def _create_worktree(repo_root: Path, commit: str, worktrees: RunWorktrees) -> Path:
     """Check out ``commit`` at ``.worktrees/<sha>``, or reuse a clean checkout of it there.
 
     A new worktree is detached at the commit, as a reused one must be.
@@ -1311,9 +1541,6 @@ async def _create_worktree(
             used as it is, as when base and test share a commit. One this
             call makes or reuses is added, for the run to remove at its end
             (see ``RunWorktrees``).
-        engine_id: The engine the run plays from it. Ignored files count as
-            build output only in the directories of the engines the run
-            plays at the commit (see ``RunWorktrees.plan``).
 
     Returns:
         Path to the worktree directory.
@@ -1324,13 +1551,10 @@ async def _create_worktree(
             as it was, or if the checkout fails.
     """
     sha = await _resolve_commit(repo_root, commit)
-    engine_ids = worktrees.engines.setdefault(sha, set())
-    if engine_id is not None:
-        engine_ids.add(engine_id)
     worktree_path = repo_root / WORKTREES_DIR / sha
     if worktrees.owns(worktree_path):
         return worktree_path
-    if worktree_path.is_symlink():
+    if _is_link(worktree_path):
         # It could lead to someone's registered worktree, which git would
         # then match, so it's refused before anything reads through it.
         _refuse(
@@ -1338,8 +1562,8 @@ async def _create_worktree(
             worktree_path,
             _Problem("it's a symbolic link", "delete the link itself, not what it leads to"),
         )
-    if worktree_path.exists():
-        problem = await _reuse_problem(repo_root, worktree_path, sha, engine_ids)
+    if _exists(worktree_path):
+        problem = await _reuse_problem(repo_root, worktree_path, sha)
         if problem is not None:
             _refuse(sha, worktree_path, problem)
         logger.info("Reusing worktree %s, a clean checkout of %s", worktree_path, commit)
@@ -1421,7 +1645,7 @@ async def resolve_engine_path(
             worktree can't be made or reused.
     """
     if spec.commit is not None:
-        effective_root = await _create_worktree(repo_root, spec.commit, worktrees, spec.engine_id)
+        effective_root = await _create_worktree(repo_root, spec.commit, worktrees)
     else:
         effective_root = repo_root
 
@@ -1457,7 +1681,9 @@ async def cleanup_worktree(
     If the worktree path does not exist, this is a no-op. A symbolic link
     is left, with a warning: git worktree remove would remove the worktree
     it leads to. If removal fails (non-zero exit code or unexpected
-    exception), a warning is logged but the error is not propagated.
+    exception), a warning is logged but the error is not propagated. A
+    cancel stops the wait, but git, in a session of its own, goes on to
+    finish the removal by itself (see ``_run_to_its_end``).
 
     Args:
         worktree_path: Path to the worktree directory.
@@ -1469,107 +1695,180 @@ async def cleanup_worktree(
             worktree it was stopped in the middle of adding ("initializing").
             It takes ``--force`` twice.
     """
-    if worktree_path.is_symlink():
+    if _is_link(worktree_path):
         # As when someone put a link in place of the run's worktree while it ran.
         logger.warning(
             "Leaving %s: it's a symbolic link, and removing it would remove what it leads to",
             worktree_path,
         )
         return
-    if not worktree_path.exists():
+    if not _exists(worktree_path):
         logger.debug("Worktree path does not exist, skipping cleanup: %s", worktree_path)
         return
 
     logger.info("Removing worktree at %s", worktree_path)
+    argv = (
+        *("git", "worktree", "remove"),
+        *(("--force",) if force else ()),
+        *(("--force",) if force and even_locked else ()),
+        str(worktree_path),
+    )
     try:
-        code, _, stderr = await _git(
-            repo_root,
-            "worktree",
-            "remove",
-            *(("--force",) if force else ()),
-            *(("--force",) if force and even_locked else ()),
-            str(worktree_path),
-        )
+        code, stderr = await _run_to_its_end(argv, cwd=repo_root, env=_environment())
         if code != 0:
             logger.warning("Failed to remove worktree at %s: %s", worktree_path, stderr.strip())
     except Exception:
         logger.warning("Failed to remove worktree at %s", worktree_path, exc_info=True)
 
 
-async def remove_worktrees(worktrees: RunWorktrees, *, repo_root: Path) -> None:
+@dataclass
+class _Removals:
+    """How far a run's removals have got.
+
+    Attributes:
+        done: The worktrees dealt with: removed, or left, with the log
+            saying why.
+        under_way: The worktree git is removing, if any.
+    """
+
+    done: list[Path] = field(default_factory=list[Path])
+    under_way: Path | None = None
+
+
+async def remove_worktrees(
+    worktrees: RunWorktrees, *, repo_root: Path, stopping: bool = False
+) -> None:
     """Remove the worktrees the run made, and those it reused that are still clean checkouts.
 
     One the run made goes with whatever is in it, such as its build output,
     unless someone locked it after git added it; one git didn't finish
     adding goes locked too, as git leaves it. One it reused is checked again
-    first, since someone may have worked
-    there while the run went on, maybe for hours: if it's no longer a clean
-    checkout of its commit, it's left as it is, and the log says why.
-    Otherwise it goes without ``--force``, so that git still refuses if a
-    tracked file there changes, or an untracked one appears, in between. One
-    that has gone is skipped. Best-effort: a failure is logged, and the rest
-    are still removed.
+    first, since someone may have worked there while the run went on, maybe
+    for hours: if it's no longer a clean checkout of its commit, it's left as
+    it is, and the log says why. Otherwise it goes without ``--force``, so
+    that git still refuses if a tracked file there changes, or an untracked
+    one appears, in between. One that has gone is skipped. Best-effort: a
+    failure is logged, and the rest are still removed.
 
-    A cancel, as ``run_sprt`` makes of each SIGINT (Ctrl-C), SIGTERM or
-    SIGHUP, lets the removals finish first, for up to
-    ``_FINISH_REMOVING_S``, then goes on. git, in a session of its own,
-    doesn't see the signal, and only a cancel would end it, part-way through
-    a removal, leaving a worktree that every later run refuses. A second
-    cancel, or the time limit, ends them all the same.
+    git, in a session of its own, doesn't see a signal, and ended part-way
+    through a removal, would leave a worktree that every later run refuses.
+    So a cancel, as ``run_sprt`` makes of a signal, lets the removals finish
+    first, for up to ``_FINISH_REMOVING_S``, then goes on. A run that's
+    ``stopping`` already, as when a signal stopped its games, gets that limit
+    from the start: the cancel was spent, and no other may come. Another
+    cancel, as ``run_sprt`` makes of a further Ctrl-C, or the limit, stops
+    the wait: git finishes the removal under way by itself, those not yet
+    started are left, and the log names them.
 
     Args:
         worktrees: The run's worktrees.
         repo_root: Path to the git repository root.
+        stopping: Whether the run is stopping on a signal.
     """
-    removing = asyncio.ensure_future(_remove_each(worktrees, repo_root=repo_root))
+    progress = _Removals()
+    removing = asyncio.ensure_future(_remove_each(worktrees, progress, repo_root=repo_root))
+    if stopping and (worktrees.made or worktrees.reused):
+        await _finish_or_stop(removing, worktrees, progress, repo_root=repo_root)
+        return
     try:
         await asyncio.shield(removing)
     except asyncio.CancelledError:
         if not removing.done():
-            logger.warning(
-                "Finishing the removal of this run's worktrees first: interrupt again to stop "
-                "at once"
-            )
-            try:
-                await asyncio.wait_for(asyncio.shield(removing), _FINISH_REMOVING_S)
-            except TimeoutError:
-                await _end(removing)
-            except asyncio.CancelledError:
-                await _end(removing)
-                raise
+            await _finish_or_stop(removing, worktrees, progress, repo_root=repo_root)
         raise
 
 
-async def _end(task: asyncio.Future[None]) -> None:
-    """Cancel ``task``, and wait for it to end."""
-    task.cancel()
+async def _finish_or_stop(
+    removing: asyncio.Future[None],
+    worktrees: RunWorktrees,
+    progress: _Removals,
+    *,
+    repo_root: Path,
+) -> None:
+    """Let the removals finish, within ``_FINISH_REMOVING_S``: a cancel, or the limit, stops it."""
+    logger.warning(
+        "Finishing the removal of this run's worktrees first: Ctrl-C again stops the wait, and "
+        "git finishes the removal under way by itself"
+    )
+    try:
+        await asyncio.wait_for(asyncio.shield(removing), _FINISH_REMOVING_S)
+    except TimeoutError:
+        limit = f"after {_FINISH_REMOVING_S:g} s"
+        await _stop_waiting(removing, worktrees, progress, limit, repo_root=repo_root)
+    except asyncio.CancelledError:
+        when = "after another interrupt"
+        await _stop_waiting(removing, worktrees, progress, when, repo_root=repo_root)
+        raise
+
+
+async def _stop_waiting(
+    removing: asyncio.Future[None],
+    worktrees: RunWorktrees,
+    progress: _Removals,
+    when: str,
+    *,
+    repo_root: Path,
+) -> None:
+    """Stop waiting for the removals, and say which worktrees are left.
+
+    git, which a cancel leaves to finish a removal under way by itself, is
+    named; so is each worktree not yet removed, with how to remove one the
+    run made. One it reused is left as it was, which the next run may reuse.
+    """
+    removing.cancel()
     with contextlib.suppress(asyncio.CancelledError):
-        await task
+        await removing
+    left = [p for p in worktrees.made if p not in progress.done and p != progress.under_way]
+    unchecked = [p for p in worktrees.reused if p not in progress.done and p != progress.under_way]
+    said = [f"Stopped waiting for this run's worktrees to be removed, {when}"]
+    if progress.under_way is not None:
+        said.append(f"git goes on removing {progress.under_way} by itself")
+    if left:
+        repo = shlex.quote(str(repo_root))
+        said.append(
+            f"Those this run made that are left: {_first_few([str(p) for p in left])}; "
+            f"`git -C {repo} worktree remove --force <path>` removes one (`--force --force` one "
+            "git didn't finish adding)"
+        )
+    if unchecked:
+        said.append(
+            f"Those it reused are left as they were: {_first_few([str(p) for p in unchecked])}"
+        )
+    logger.warning(". ".join(said))
 
 
-async def _remove_each(worktrees: RunWorktrees, *, repo_root: Path) -> None:
-    """Remove each of the run's worktrees, as ``remove_worktrees`` describes."""
+async def _remove_each(worktrees: RunWorktrees, progress: _Removals, *, repo_root: Path) -> None:
+    """Remove each of the run's worktrees, as ``remove_worktrees`` describes, noting how far."""
     for path in worktrees.made:
+        progress.under_way = path
         await cleanup_worktree(path, repo_root=repo_root, even_locked=path not in worktrees.added)
+        progress.under_way = None
+        progress.done.append(path)
     for path in worktrees.reused:
-        if not path.exists(follow_symlinks=False):
-            logger.debug("Worktree %s has gone, skipping cleanup", path)
-            continue
-        try:
-            problem = await _reuse_problem(
-                repo_root, path, path.name, worktrees.engines.get(path.name, set())
-            )
-        except Exception:
-            logger.warning("Leaving %s: couldn't check it again", path, exc_info=True)
-            continue
-        if problem is not None:
-            detail = f" ({problem.detail})" if problem.detail else ""
-            logger.warning(
-                "Leaving %s, which this run reused, as it is: %s%s now. To clear it, %s",
-                path,
-                problem.reason,
-                detail,
-                problem.advice,
-            )
-            continue
-        await cleanup_worktree(path, repo_root=repo_root, force=False)
+        await _remove_reused(path, progress, repo_root=repo_root)
+        progress.under_way = None
+        progress.done.append(path)
+
+
+async def _remove_reused(path: Path, progress: _Removals, *, repo_root: Path) -> None:
+    """Remove a worktree the run reused, if it's still a clean checkout of its commit."""
+    if not _there(path):
+        logger.debug("Worktree %s has gone, skipping cleanup", path)
+        return
+    try:
+        problem = await _reuse_problem(repo_root, path, path.name)
+    except Exception:
+        logger.warning("Leaving %s: couldn't check it again", path, exc_info=True)
+        return
+    if problem is not None:
+        detail = f" ({problem.detail})" if problem.detail else ""
+        logger.warning(
+            "Leaving %s, which this run reused, as it is: %s%s now. To clear it, %s",
+            path,
+            problem.reason,
+            detail,
+            problem.advice,
+        )
+        return
+    progress.under_way = path
+    await cleanup_worktree(path, repo_root=repo_root, force=False)

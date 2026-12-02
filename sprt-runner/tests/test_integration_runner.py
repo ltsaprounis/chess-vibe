@@ -537,10 +537,44 @@ def _session_is_empty(sid: int) -> bool:
     """Return True once no process is left in the session ``sid``.
 
     Each test starts the runner in a session of its own. Each worker leads a
-    process group of its own, which its engines join (#209), so the runner's
-    group can empty while they run on, but they stay in its session.
+    process group of its own, which its engines join, so the runner's group
+    can empty while they run on, but they stay in its session. git, the
+    hooks it runs and engine builds each lead a session of their own, which
+    this doesn't see: a test whose build or hook could outlive the run has
+    it write its pid, and checks that (see ``_assert_ended``).
     """
     return not _session_members(sid)
+
+
+def _recorded(record: Path) -> list[int]:
+    """The pids builds or hooks wrote to ``record``, one a line."""
+    return [int(word) for word in record.read_text().split()] if record.exists() else []
+
+
+def _assert_ended(record: Path, within_s: float) -> None:
+    """Each process ``record`` names is gone within ``within_s``, reaped by whatever adopted it."""
+    deadline = time.monotonic() + within_s
+    for pid in _recorded(record):
+        while _process_exists(pid):
+            assert time.monotonic() < deadline, f"{pid}, a build's or hook's, outlived the run"
+            time.sleep(0.05)
+
+
+def _end_recorded(record: Path, marker: Path) -> None:
+    """SIGKILL the process group of each process ``record`` names that's still running.
+
+    git, its hooks and builds lead sessions of their own, which ending the
+    runner's doesn't reach. Only a process whose command line names
+    ``marker``, the test's own directory, is ended: a pid that has gone may
+    since be someone else's.
+    """
+    for pid in _recorded(record):
+        named = subprocess.run(
+            ["ps", "-o", "args=", "-p", str(pid)], capture_output=True, text=True, check=False
+        ).stdout
+        if str(marker) in named:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(os.getpgid(pid), signal.SIGKILL)
 
 
 def _kill_session(sid: int) -> None:
@@ -1706,6 +1740,206 @@ class TestWorktreesAlreadyThere:
         assert "locked" in _registered(root)[tree.resolve()][-1]
         assert "Failed to remove worktree" in log.read_text()
 
+    def test_a_commit_a_run_worktree_in_another_checkout_holds_is_no_holder(
+        self, worktree_repo: tuple[Path, str], tmp_path: Path
+    ) -> None:
+        # A linked checkout shares this one's registry, and a run there
+        # removes its .worktrees/<sha> at its end just the same.
+        root, commit = worktree_repo
+        linked = tmp_path / "linked"
+        _git(root, "worktree", "add", "--detach", str(linked), commit)
+        _add_initial_position_book(linked)
+        tree, mine = self._commit_only_its_reflog_holds(linked, commit)
+        _git(root, "worktree", "add", "--detach", str(root / ".worktrees" / mine), mine)
+
+        code, messages = self._run(linked, commit)
+
+        self._assert_refused(code, messages, commit, self._ONLY_IT_HOLDS)
+        assert tree.exists()
+        assert mine in _git(tree, "reflog", "--format=%H")
+
+    def test_the_advice_for_a_worktree_git_cannot_open_clears_its_path_alone(
+        self, worktree_repo: tuple[Path, str], tmp_path: Path
+    ) -> None:
+        # Another worktree whose directory git can't find, as one on a drive
+        # that isn't mounted, or one another view of the checkout repaired,
+        # holds a commit only its reflog does: a prune would delete its git
+        # directory, and the commit with it. The advice, followed, doesn't.
+        root, commit = worktree_repo
+        gone = tmp_path / "gone"
+        _git(root, "worktree", "add", "--detach", str(gone), commit)
+        (gone / "engines" / "scripted" / "notes.txt").write_text("elsewhere\n")
+        _git(gone, "commit", "-qam", "elsewhere")
+        theirs = _git(gone, "rev-parse", "HEAD").strip()
+        _git(gone, "checkout", "-q", "--detach", commit)
+        shutil.rmtree(gone)
+        tree = root / ".worktrees" / commit
+        _git(root, "worktree", "add", "--detach", str(tree), commit)
+        (tree / ".git").unlink()
+        log = tmp_path / "runner.log"
+
+        code, messages = self._run(root, commit, log=log)
+
+        self._assert_refused(code, messages, commit, "git can't open it")
+        logged = log.read_text()
+        assert f"Then delete it, and `git -C {root} worktree remove {tree}` deletes" in logged
+        assert "Don't run `git worktree prune` to clear it" in logged
+        shutil.rmtree(tree)
+        _git(root, "worktree", "remove", str(tree))
+        assert theirs in _git(root, "rev-list", "--walk-reflogs", "worktrees/gone/HEAD", "--")
+        assert sorted(_registered(root)) == sorted([root.resolve(), gone.resolve()])
+
+    def test_the_advice_for_a_worktree_whose_head_git_cannot_read_finds_what_it_holds(
+        self, worktree_repo: tuple[Path, str], tmp_path: Path
+    ) -> None:
+        # Its HEAD's reflog holds one commit, and its own ref another, which
+        # git worktree remove would delete with its git directory. With its
+        # HEAD damaged, git reads neither that reflog nor that directory, so
+        # the advice says what does.
+        root, commit = worktree_repo
+        tree, mine = self._commit_only_its_reflog_holds(root, commit)
+        _git(tree, "commit", "-q", "--allow-empty", "-m", "only its own ref holds this")
+        kept = _git(tree, "rev-parse", "HEAD").strip()
+        _git(tree, "update-ref", "refs/worktree/keep", kept)
+        _git(tree, "checkout", "-q", "--detach", commit)
+        git_dir = Path(_git(tree, "rev-parse", "--absolute-git-dir").strip())
+        assert git_dir.resolve().is_relative_to(root.resolve())
+        (git_dir / "HEAD").write_text("damaged\n")
+        log = tmp_path / "runner.log"
+
+        code, messages = self._run(root, commit, log=log)
+
+        self._assert_refused(code, messages, commit, "git can't read its HEAD")
+        listing = f"git -C {root} rev-list --no-walk --reflog"
+        assert f"`{listing}` lists the commits in every reflog" in log.read_text()
+        assert mine in _git(root, "rev-list", "--no-walk", "--reflog").split()
+        assert "its own refs are the files under its git directory's refs/" in log.read_text()
+        assert (git_dir / "refs" / "worktree" / "keep").read_text().strip() == kept
+
+    def test_notes_in_a_directory_named_like_the_files_macos_leaves_are_left_alone(
+        self, worktree_repo: tuple[Path, str]
+    ) -> None:
+        # macOS leaves ._ files, never directories, and a common ignore
+        # template's ._* takes in a directory as well.
+        root, _ = worktree_repo
+        (root / ".gitignore").write_text(".worktrees/\nbuild/\n._*\n")
+        _git(root, "commit", "-qam", "ignore the files macOS leaves")
+        commit = _git(root, "rev-parse", "HEAD").strip()
+        tree = root / ".worktrees" / commit
+        _git(root, "worktree", "add", "--detach", str(tree), commit)
+        (tree / "._drafts").mkdir()
+        (tree / "._drafts" / "plan.md").write_text("my plan\n")
+
+        code, messages = self._run(root, commit)
+
+        self._assert_refused(code, messages, commit, "ignored files outside the engines'")
+        assert (tree / "._drafts" / "plan.md").read_text() == "my plan\n"
+
+    def test_build_output_of_an_engine_the_run_does_not_play_is_build_output(
+        self, worktree_repo: tuple[Path, str]
+    ) -> None:
+        # As in a worktree kept after a run that played two engines at its
+        # commit, used by one that plays one of them.
+        root, _ = worktree_repo
+        entries = json.loads((root / "engines.json").read_text())
+        other = {**entries[0], "id": "other", "name": "other", "dir": "engines/other"}
+        (root / "engines" / "other").mkdir()
+        (root / "engines" / "other" / "notes.txt").write_text("committed\n")
+        (root / "engines.json").write_text(json.dumps([entries[0], other]))
+        _git(root, "add", "engines.json", "engines/other")
+        _git(root, "commit", "-qm", "another engine")
+        commit = _git(root, "rev-parse", "HEAD").strip()
+        tree = root / ".worktrees" / commit
+        _git(root, "worktree", "add", "--detach", str(tree), commit)
+        (tree / "engines" / "other" / "build").mkdir()
+        (tree / "engines" / "other" / "build" / "engine").write_text("built\n")
+
+        code, messages = self._run(root, commit)
+
+        assert code == 0, messages
+        assert messages[-1]["type"] == "complete"
+        assert not tree.exists()
+
+    def test_a_registration_nothing_can_be_looked_at_holds_no_run_up(
+        self, worktree_repo: tuple[Path, str], tmp_path: Path
+    ) -> None:
+        # As one in a folder macOS protects, or on a network mount that has
+        # dropped: git takes any error looking at it as its being gone.
+        if os.geteuid() == 0:
+            pytest.skip("root can look into any directory")
+        root, commit = worktree_repo
+        shut = tmp_path / "shut"
+        _git(root, "worktree", "add", "--detach", str(shut / "wt"), commit)
+        tree = root / ".worktrees" / commit
+        _git(root, "worktree", "add", "--detach", str(tree), commit)
+        shut.chmod(0)
+        try:
+            code, messages = self._run(root, commit)
+        finally:
+            shut.chmod(0o755)
+
+        assert code == 0, messages
+        assert messages[-1]["type"] == "complete"
+        assert not tree.exists()
+
+    def test_git_that_lists_no_locks_still_leaves_a_locked_worktree_alone(
+        self, worktree_repo: tuple[Path, str], tmp_path: Path
+    ) -> None:
+        # git before 2.31 lists neither locks nor what it would prune, and,
+        # before 2.36, can't list with -z, as this stand-in can't.
+        root, commit = worktree_repo
+        tree = root / ".worktrees" / commit
+        _git(root, "worktree", "add", "--detach", str(tree), commit)
+        _git(root, "worktree", "lock", "--reason", "mine", str(tree))
+        bin_dir = tmp_path / "old-git"
+        bin_dir.mkdir()
+        real = shutil.which("git")
+        assert real is not None
+        (bin_dir / "git").write_text(
+            "#!/bin/sh\n"
+            'case " $* " in\n'
+            '  *" worktree list "*" -z "*) echo "error: unknown switch \\`z\'" >&2; exit 129;;\n'
+            f'  *" worktree list "*) out=$({shlex.quote(real)} "$@") || exit $?\n'
+            "    printf '%s\\n\\n' \"$out\" | grep -v -e '^locked' -e '^prunable'; exit 0;;\n"
+            "esac\n"
+            f'exec {shlex.quote(real)} "$@"\n'
+        )
+        (bin_dir / "git").chmod(0o755)
+        path = f"{bin_dir}{os.pathsep}{os.environ['PATH']}"
+        assert (
+            "locked"
+            not in subprocess.run(
+                [str(bin_dir / "git"), "-C", str(root), "worktree", "list", "--porcelain"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+        )
+
+        code, messages = self._run(root, commit, env={"PATH": path})
+
+        self._assert_refused(code, messages, commit, "it's locked")
+        assert tree.exists()
+
+    def test_a_registry_that_is_not_utf8_is_one_that_cannot_be_read(
+        self, worktree_repo: tuple[Path, str], tmp_path: Path
+    ) -> None:
+        # So the run reads the repository's, as for one that isn't JSON, and
+        # none of the codec's words reach the error line.
+        root, _ = worktree_repo
+        current = (root / "engines.json").read_bytes()
+        (root / "engines.json").write_bytes('[{"id": "café"}]'.encode("latin-1"))
+        _git(root, "commit", "-qam", "a registry in Latin-1")
+        commit = _git(root, "rev-parse", "HEAD").strip()
+        (root / "engines.json").write_bytes(current)
+        log = tmp_path / "runner.log"
+
+        code, messages = self._run(root, commit, log=log)
+
+        assert code == 0, messages
+        assert messages[-1]["type"] == "complete"
+        assert "falling back" in log.read_text()
+
 
 def _recommit_entry(root: Path, **changes: str) -> str:
     """Commit the scripted engine's registry entry with ``changes`` made, and return the commit."""
@@ -1857,10 +2091,146 @@ class TestNamingTheCommit:
         assert code == 1, messages
         assert [m for m in messages if m["type"] in ("game_result", "complete")] == []
         assert (
-            "'v1' could mean refs/tags/v1 or refs/heads/v1, and git would take refs/tags/v1"
-            in str(messages[-1]["message"])
-        )
+            "'v1' could mean more than one ref, or a ref and a commit, and git would take the "
+            "first it finds: give the full name of the one you mean, such as refs/heads/v1, "
+            "refs/tags/v1 or the commit's SHA"
+        ) in str(messages[-1]["message"])
         assert not (root / ".worktrees").exists()
+
+    def test_the_branch_checked_out_before_whose_name_a_tag_has_too_is_refused(
+        self, worktree_repo: tuple[Path, str]
+    ) -> None:
+        # git expands @{-1} to the branch's name, then weighs the tag first.
+        root, commit = worktree_repo
+        _git(root, "branch", "v1", commit)
+        (root / "engines" / "scripted" / "notes.txt").write_text("tagged\n")
+        _git(root, "commit", "-qam", "tagged")
+        _git(root, "tag", "v1")
+        _git(root, "checkout", "-q", "v1")
+        _git(root, "checkout", "-q", "--detach", commit)
+
+        code, messages = self._run(root, "scripted", "scripted:@{-1}")
+
+        assert code == 1, messages
+        assert "'@{-1}' could mean more than one ref" in str(messages[-1]["message"])
+        assert not (root / ".worktrees").exists()
+
+    def test_a_tag_the_filesystem_finds_for_a_branchs_name_in_another_case_is_refused(
+        self, worktree_repo: tuple[Path, str]
+    ) -> None:
+        # As on macOS's default filesystem, where git finds the file of a
+        # loose tag Release for the name release.
+        root, commit = worktree_repo
+        _git(root, "branch", "release", commit)
+        (root / "engines" / "scripted" / "notes.txt").write_text("tagged\n")
+        _git(root, "commit", "-qam", "tagged")
+        _git(root, "tag", "Release")
+        tags = root / ".git" / "refs" / "tags"
+        if not (tags / "release").exists():
+            pytest.skip("this filesystem tells a name's cases apart")
+
+        code, messages = self._run(root, "scripted", "scripted:release")
+
+        assert code == 1, messages
+        assert "'release' could mean more than one ref" in str(messages[-1]["message"])
+        assert not (root / ".worktrees").exists()
+
+    @pytest.mark.parametrize("suffix", ["@{0}", "@{1}", "@{u}"])
+    def test_a_branchs_reflog_and_upstream_are_read_though_a_tag_has_its_name(
+        self, worktree_repo: tuple[Path, str], suffix: str
+    ) -> None:
+        # A tag has no reflog unless it's made with --create-reflog, nor an
+        # upstream: git reads the branch's, and says nothing.
+        root, commit = worktree_repo
+        _git(root, "tag", "v1")
+        (root / "engines" / "scripted" / "notes.txt").write_text("on the branch\n")
+        _git(root, "commit", "-qam", "on the branch")
+        _git(root, "branch", "v1", commit)
+        _git(root, "branch", "-f", "v1", "HEAD")
+        _git(root, "update-ref", "refs/remotes/origin/v1", commit)
+        _git(root, "config", "remote.origin.url", "https://example.invalid/repo.git")
+        _git(root, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*")
+        _git(root, "branch", "-q", "--set-upstream-to=origin/v1", "v1")
+
+        code, messages = self._run(root, "scripted", f"scripted:v1{suffix}")
+
+        assert code == 0, messages
+        assert messages[-1]["type"] == "complete"
+
+    def test_a_tag_named_like_the_start_of_a_blobs_name_is_played(
+        self, worktree_repo: tuple[Path, str], tmp_path: Path
+    ) -> None:
+        # git warns, since the name is also the start of an object's name, but
+        # no commit's: the tag is the only commit it could mean.
+        root, commit = worktree_repo
+        blob = subprocess.run(
+            ["git", "-C", str(root), "hash-object", "-w", "--stdin"],
+            input="a blob\n",
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        name = blob[:4]
+        _git(root, "tag", name, commit)
+        warned = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(root),
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                f"{name}^{{commit}}",
+            ],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "LC_ALL": "C"},
+            check=True,
+        ).stderr
+        assert "is ambiguous" in warned
+
+        code, messages = self._run(root, "scripted", f"scripted:{name}")
+
+        assert code == 0, messages
+        assert messages[-1]["type"] == "complete"
+
+    def test_a_whole_sha_a_branch_has_as_its_name_is_played(
+        self, worktree_repo: tuple[Path, str]
+    ) -> None:
+        # git takes the object for a whole SHA, and warns of the branch.
+        root, commit = worktree_repo
+        (root / "engines" / "scripted" / "notes.txt").write_text("elsewhere\n")
+        _git(root, "commit", "-qam", "elsewhere")
+        _git(root, "update-ref", f"refs/heads/{commit}", "HEAD")
+
+        code, messages = self._run(root, "scripted", f"scripted:{commit}")
+
+        assert code == 0, messages
+        assert messages[-1]["type"] == "complete"
+
+    def test_a_commit_git_cannot_read_is_not_blamed_on_its_name(
+        self, worktree_repo: tuple[Path, str], tmp_path: Path
+    ) -> None:
+        # git exits 128 for a corrupt object, as for a reflog entry past its
+        # end: only its words tell them apart.
+        root, _ = worktree_repo
+        _git(root, "checkout", "-q", "-b", "side")
+        (root / "engines" / "scripted" / "notes.txt").write_text("side\n")
+        _git(root, "commit", "-qam", "side")
+        side = _git(root, "rev-parse", "HEAD").strip()
+        _git(root, "checkout", "-q", "-")
+        stored = root / ".git" / "objects" / side[:2] / side[2:]
+        stored.chmod(0o644)
+        stored.write_bytes(b"garbage")
+        log = tmp_path / "runner.log"
+
+        code, messages = self._run(root, "scripted", "scripted:side", log=log)
+
+        assert code == 1, messages
+        assert (
+            "git couldn't look up 'side' in this repository: the runner's log has its reason"
+        ) in str(messages[-1]["message"])
+        assert "is corrupt" in log.read_text()
 
     def test_a_reflog_entry_past_its_end_names_no_commit(
         self, worktree_repo: tuple[Path, str], tmp_path: Path
@@ -1929,7 +2299,8 @@ def _cancel_once(root: Path, started: Path, *args: str, after_s: float = 0.5) ->
 
     Returns its exit code and how long it took to exit after the signal.
     Fails the test if it's still running 30 s later, or if it leaves a
-    process behind in its session.
+    process behind in its session, which git's and builds' sessions aren't
+    (see ``_session_is_empty``).
     """
     proc = subprocess.Popen(
         [sys.executable, "-m", "sprt_runner", "run", *args],
@@ -1968,16 +2339,22 @@ class TestCancelledWhileCheckingOut:
 
     _ARGS = ("--tc", "movetime=10", "--max-games", "2")
 
+    @pytest.mark.parametrize("ignores_sigterm", [False, True], ids=["ends", "ignores-sigterm"])
     def test_a_build_cancelled_part_way_leaves_nothing_behind(
-        self, worktree_repo: tuple[Path, str], tmp_path: Path
+        self, worktree_repo: tuple[Path, str], tmp_path: Path, ignores_sigterm: bool
     ) -> None:
         # Left running, a build goes on writing through paths it worked out
         # earlier, which brings back the directory the run's cleanup removed.
+        # Once the grace period is up, one that ignores SIGTERM gets SIGKILL.
+        # It leads a session of its own, which the check for processes left
+        # in the runner's doesn't cover, so it says who it is.
         root, _ = worktree_repo
         started = tmp_path / "build-started"
+        trap = "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n" if ignores_sigterm else ""
         script = (
-            "import os, time\n"
-            f"open({str(started)!r}, 'w').close()\n"
+            "import os, signal, time\n"
+            f"{trap}"
+            f"open({str(started)!r}, 'w').write(f'{{os.getpid()}}\\n')\n"
             "path = os.path.abspath('cache/deep')\n"
             "time.sleep(3)\n"
             "os.makedirs(path)\n"
@@ -1987,13 +2364,17 @@ class TestCancelledWhileCheckingOut:
         )
         spec = f"scripted:{commit}"
 
-        code, waited = _cancel_once(root, started, "--base", spec, "--test", spec, *self._ARGS)
+        try:
+            code, waited = _cancel_once(root, started, "--base", spec, "--test", spec, *self._ARGS)
 
-        assert code != 0
-        assert waited < 5
-        time.sleep(4)
-        assert not (root / ".worktrees" / commit).exists()
-        assert list(_registered(root)) == [root.resolve()]
+            assert code != 0
+            assert waited < (4 if ignores_sigterm else 2)
+            _assert_ended(started, 5)
+            time.sleep(4)
+            assert not (root / ".worktrees" / commit).exists()
+            assert list(_registered(root)) == [root.resolve()]
+        finally:
+            _end_recorded(started, tmp_path)
 
     @pytest.mark.parametrize("ignores_sigterm", [False, True], ids=["ends", "ignores-sigterm"])
     def test_a_hook_git_runs_is_ended_with_git(
@@ -2017,41 +2398,167 @@ class TestCancelledWhileCheckingOut:
         hook.chmod(0o755)
         spec = f"scripted:{commit}"
 
-        code, waited = _cancel_once(root, started, "--base", spec, "--test", spec, *self._ARGS)
+        try:
+            code, waited = _cancel_once(root, started, "--base", spec, "--test", spec, *self._ARGS)
 
-        assert code != 0
-        assert waited < (4 if ignores_sigterm else 2)
-        hook_pid = int(started.read_text())
-        deadline = time.monotonic() + 5
-        while _process_exists(hook_pid):
-            # Until whatever adopted it reaps it.
-            assert time.monotonic() < deadline, "the hook outlived the run"
-            time.sleep(0.05)
-        assert list(_registered(root)) == [root.resolve()]
-        assert not (root / ".worktrees" / commit).exists()
+            assert code != 0
+            assert waited < (4 if ignores_sigterm else 2)
+            _assert_ended(started, 5)
+            assert list(_registered(root)) == [root.resolve()]
+            assert not (root / ".worktrees" / commit).exists()
+        finally:
+            _end_recorded(started, tmp_path)
 
     def test_a_cancel_does_not_wait_for_what_left_the_builds_group(
         self, worktree_repo: tuple[Path, str], tmp_path: Path
     ) -> None:
         # A child that leaves the build's group, as with setsid, keeps the
-        # build's output open as long as it runs. It sleeps 6 s, and ends
-        # of its own accord.
+        # build's output open as long as it runs. It sleeps 6 s, and ends of
+        # its own accord; the build itself is ended. Each says who it is.
         root, _ = worktree_repo
         started = tmp_path / "build-started"
-        leaver = "import os, time; os.setsid(); time.sleep(6)"
+        left = tmp_path / "left"
+        leaver = (
+            "import os, time; "
+            f"open({str(left)!r}, 'w').write(f'{{os.getpid()}}\\n'); "
+            "os.setsid(); time.sleep(6)"
+        )
         build = (
-            f"touch {shlex.quote(str(started))}; "
+            f"echo $$ > {shlex.quote(str(started))}; "
             f"{shlex.quote(sys.executable)} -c {shlex.quote(leaver)} & sleep 4"
         )
         commit = _recommit_entry(root, build=build)
         spec = f"scripted:{commit}"
 
-        code, waited = _cancel_once(root, started, "--base", spec, "--test", spec, *self._ARGS)
+        try:
+            code, waited = _cancel_once(root, started, "--base", spec, "--test", spec, *self._ARGS)
 
-        assert code != 0
-        assert waited < 3
-        assert list(_registered(root)) == [root.resolve()]
+            assert code != 0
+            assert waited < 3
+            _assert_ended(started, 5)
+            assert list(_registered(root)) == [root.resolve()]
+            assert not (root / ".worktrees" / commit).exists()
+        finally:
+            _end_recorded(started, tmp_path)
+            _end_recorded(left, tmp_path)
+
+    @staticmethod
+    def _heavy_build(root: Path) -> str:
+        """Commit a build whose 40,000 files of output take git a while to remove."""
+        script = (
+            "import os\n"
+            "os.makedirs('build', exist_ok=True)\n"
+            "for n in range(40000):\n"
+            "    open(f'build/{n}', 'w').close()\n"
+        )
+        return _recommit_entry(
+            root, build=f"{shlex.quote(sys.executable)} -c {shlex.quote(script)}"
+        )
+
+    @staticmethod
+    def _until(proc: subprocess.Popen[bytes], file: Path, marker: str) -> None:
+        """Wait for ``marker`` in ``file``, failing if the runner exits first or 120 s pass."""
+        deadline = time.monotonic() + 120
+        while marker not in file.read_text():
+            assert proc.poll() is None, f"the runner exited ({proc.returncode}) too soon"
+            assert time.monotonic() < deadline, f"no {marker!r} within 120 s"
+            time.sleep(0.01)
+
+    @staticmethod
+    def _removed_by_itself(root: Path, commit: str, within_s: float) -> None:
+        """The worktree and git's registration of it are gone within ``within_s``."""
+        deadline = time.monotonic() + within_s
+        while (root / ".worktrees" / commit).exists() or list(_registered(root)) != [
+            root.resolve()
+        ]:
+            assert time.monotonic() < deadline, "the worktree was left part-removed"
+            time.sleep(0.1)
+
+    def test_a_sigterm_after_an_interrupt_lets_git_finish_the_removal(
+        self, worktree_repo: tuple[Path, str], tmp_path: Path
+    ) -> None:
+        # As when make dev is stopped with Ctrl-C: the terminal's SIGINT
+        # reaches the runner, in the backend's process group, and the
+        # backend's own SIGTERM follows a moment later. Only a second Ctrl-C
+        # stops the wait for the removal.
+        root, _ = worktree_repo
+        commit = self._heavy_build(root)
+        spec = f"scripted:{commit}"
+        log = tmp_path / "runner.log"
+        with log.open("w") as stderr:
+            proc = subprocess.Popen(
+                [
+                    *(sys.executable, "-m", "sprt_runner", "run"),
+                    *("--base", spec, "--test", spec, *self._ARGS),
+                ],
+                cwd=root,
+                stdout=subprocess.DEVNULL,
+                stderr=stderr,
+                start_new_session=True,
+            )
+        try:
+            self._until(proc, log, "Removing worktree at")
+            time.sleep(0.1)
+            proc.send_signal(signal.SIGINT)
+            time.sleep(0.1)
+            proc.send_signal(signal.SIGTERM)
+            try:
+                code = proc.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                pytest.fail("the runner was still running 60 s after SIGTERM")
+        finally:
+            _kill_session(proc.pid)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=10)
+
+        assert code == 130
         assert not (root / ".worktrees" / commit).exists()
+        assert list(_registered(root)) == [root.resolve()]
+        assert "Received SIGTERM — the run is already stopping" in log.read_text()
+
+    def test_a_second_interrupt_stops_the_wait_and_git_finishes_the_removal_by_itself(
+        self, worktree_repo: tuple[Path, str], tmp_path: Path
+    ) -> None:
+        # Ended part-way, git would leave a worktree that every later run
+        # refuses. The runner stops at once all the same.
+        root, _ = worktree_repo
+        commit = self._heavy_build(root)
+        spec = f"scripted:{commit}"
+        log = tmp_path / "runner.log"
+        with log.open("w") as stderr:
+            proc = subprocess.Popen(
+                [
+                    *(sys.executable, "-m", "sprt_runner", "run"),
+                    *("--base", spec, "--test", spec, *self._ARGS),
+                ],
+                cwd=root,
+                stdout=subprocess.DEVNULL,
+                stderr=stderr,
+                start_new_session=True,
+            )
+        try:
+            self._until(proc, log, "Removing worktree at")
+            time.sleep(0.1)
+            proc.send_signal(signal.SIGINT)
+            self._until(proc, log, "Finishing the removal of this run's worktrees first")
+            proc.send_signal(signal.SIGINT)
+            sent = time.monotonic()
+            try:
+                code = proc.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                pytest.fail("the runner was still running 60 s after the second SIGINT")
+            waited = time.monotonic() - sent
+        finally:
+            _kill_session(proc.pid)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=10)
+
+        assert code == 130
+        assert waited < 2
+        self._removed_by_itself(root, commit, 30)
+        logged = log.read_text()
+        if "Stopped waiting" in logged:
+            assert f"git goes on removing {root / '.worktrees' / commit} by itself" in logged
 
     def test_an_interrupt_while_a_worktree_is_removed_lets_git_finish(
         self, worktree_repo: tuple[Path, str], tmp_path: Path
@@ -2104,11 +2611,12 @@ class TestCancelledWhileCheckingOut:
         assert not (root / ".worktrees" / commit).exists()
         assert list(_registered(root)) == [root.resolve()]
 
-    def test_an_interrupt_during_the_cleanup_after_one_that_stopped_the_run_lets_git_finish(
+    def test_an_interrupt_during_the_cleanup_after_one_that_stopped_the_run_leaves_git_to_finish(
         self, worktree_repo: tuple[Path, str], tmp_path: Path
     ) -> None:
         # Ctrl-C to stop the run, then again as it removes its worktree: the
-        # second is the first the removal sees.
+        # second stops the wait, and git, in a session of its own, finishes
+        # the removal by itself.
         root, _ = worktree_repo
         script = (
             "import os\n"
@@ -2155,8 +2663,7 @@ class TestCancelledWhileCheckingOut:
 
         assert code == 130
         assert _parse_json_lines(out.read_text())[-1]["type"] == "interrupted"
-        assert not (root / ".worktrees" / commit).exists()
-        assert list(_registered(root)) == [root.resolve()]
+        self._removed_by_itself(root, commit, 30)
 
 
 def _run_on_a_terminal(
@@ -2214,30 +2721,48 @@ def _run_on_a_terminal(
         _kill_session(proc.pid)
         with contextlib.suppress(subprocess.TimeoutExpired):
             proc.wait(timeout=10)
-        os.close(out_read)
-        os.close(leader)
+        # Each reader stops at the end of what it reads, once nothing holds
+        # the other end open. One still reading keeps its descriptor: closed,
+        # its number could go to a file opened later, which it would read.
+        for reader, fd in zip(readers, (leader, out_read), strict=True):
+            reader.join(timeout=10)
+            if not reader.is_alive():
+                os.close(fd)
 
 
 class TestRunFromATerminal:
     """Run from a shell, the runner shares its terminal with nothing it starts in the background."""
 
     def test_a_build_that_asks_on_the_terminal_fails_rather_than_stopping(
-        self, worktree_repo: tuple[Path, str]
+        self, worktree_repo: tuple[Path, str], tmp_path: Path
     ) -> None:
         # Out of the terminal's foreground group, a build that reads from the
         # terminal would be stopped, and the run would hang. With no
         # terminal, it can't ask, and fails at once.
+        # It leads a session of its own, which the check for processes left
+        # in the runner's doesn't cover, so it says who it is.
         root, _ = worktree_repo
-        commit = _recommit_entry(root, build="printf 'Password: ' >/dev/tty; read answer </dev/tty")
+        started = tmp_path / "build-started"
+        commit = _recommit_entry(
+            root,
+            build=(
+                f"echo $$ > {shlex.quote(str(started))}; "
+                "printf 'Password: ' >/dev/tty; read answer </dev/tty"
+            ),
+        )
         spec = f"scripted:{commit}"
 
-        code, messages = _run_on_a_terminal(
-            root, 30, "--base", spec, "--test", spec, "--tc", "movetime=10", "--max-games", "2"
-        )
+        try:
+            code, messages = _run_on_a_terminal(
+                root, 30, "--base", spec, "--test", spec, "--tc", "movetime=10", "--max-games", "2"
+            )
 
-        assert code == 1, messages
-        assert messages[-1]["type"] == "error"
-        assert "Engine build failed" in str(messages[-1]["message"])
+            assert code == 1, messages
+            assert messages[-1]["type"] == "error"
+            assert "Engine build failed" in str(messages[-1]["message"])
+            _assert_ended(started, 5)
+        finally:
+            _end_recorded(started, tmp_path)
 
 
 @pytest.fixture
@@ -2282,7 +2807,8 @@ def _run_cli(
     environment it starts with.
 
     Fails the test if the runner is still running after ``limit_s``, or if
-    it leaves a process behind in its session.
+    it leaves a process behind in its session, which git's and builds'
+    sessions aren't (see ``_session_is_empty``).
     """
     with contextlib.ExitStack() as files:
         stderr = subprocess.DEVNULL if log is None else files.enter_context(log.open("w"))

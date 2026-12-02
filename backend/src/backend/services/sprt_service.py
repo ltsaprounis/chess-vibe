@@ -311,8 +311,10 @@ class SPRTService:
             try:
                 running.process.terminate()
                 # Longer than the runner gives git and builds to end on
-                # SIGTERM (sprt_runner.worktree._STOP_GRACE_S), so that its
-                # cleanup can finish.
+                # SIGTERM (sprt_runner.worktree._STOP_GRACE_S). Removing its
+                # worktrees can take it longer, up to 30 s: SIGKILL then
+                # leaves the removal under way to git, in a session of its
+                # own, which finishes it, and the rest where they are.
                 await asyncio.wait_for(running.process.wait(), timeout=5.0)
             except (ProcessLookupError, asyncio.TimeoutError):
                 running.process.kill()
