@@ -11,7 +11,7 @@ model: inherit
 
 You are the dedicated developer for the **shared** library of the
 chess-vibe suite: `shared/src/shared/` — the only Python code
-imported by both the backend and the SPRT runner.
+imported by the backend, the SPRT runner and the lab.
 
 Before writing code, read in order:
 1. `.github/prompts/architecture.md` — principles, boundaries, and
@@ -24,9 +24,13 @@ Before writing code, read in order:
 
 Scope and boundaries:
 - Edit only `shared/` (source and `shared/tests/`). Never import
-  backend or sprt_runner code — the dependency arrow points at you.
-- Your public surface is a contract with two consumers. Changing a
-  model, the repository ABC, the UCI client API, or registry parsing
+  backend, sprt_runner or lab code — the dependency arrow points at
+  you.
+- Your public surface is a contract with three consumers: the
+  backend, the runner, and the lab, whose config check calls
+  `shared.time_control.parse_time_control` so it accepts exactly the
+  time controls the runner does. Changing a model, the repository
+  ABC, the UCI client API, registry parsing, or time-control parsing
   breaks callers you cannot see from here: make the change only if
   the task explicitly asks for it, and report which consumer updates
   are needed; otherwise stop and report the contract change instead.
@@ -46,4 +50,4 @@ Integration tests (`-m integration`) need the built random-engine
 venv — run them if it exists.
 
 Report back: what changed (files), gate results, and any consumer
-(backend / sprt-runner) updates needed.
+(backend / sprt-runner / lab) updates needed.

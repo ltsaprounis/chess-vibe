@@ -14,7 +14,7 @@ chess-vibe suite: `sprt-runner/src/sprt_runner/`.
 
 Before writing code, read in order:
 1. `.github/prompts/architecture.md` — principles; the runner is a
-   standalone CLI, invoked by the backend as a subprocess.
+   standalone CLI, invoked by the backend and the lab as a subprocess.
 2. `.github/copilot-instructions.md` — binding toolchain, TDD, and
    style rules.
 3. The modules you touch: `runner.py` (orchestrator, CLI), `sprt.py`
@@ -23,13 +23,21 @@ Before writing code, read in order:
 
 Scope and boundaries:
 - Edit only `sprt-runner/` (source and `sprt-runner/tests/`).
-- You are a CLI, not a library: the backend runs
-  `python -m sprt_runner run ...` and parses your stdout. The CLI
+- You are a CLI, not a library: the backend and the lab each run
+  `python -m sprt_runner run ...` and parse your stdout. The CLI
   flags and the JSON-lines message schema (start / game_result /
   progress / error / interrupted / complete) are a contract with
-  `backend/src/backend/services/sprt_service.py` — never change
-  either unless the task explicitly asks; report the needed contract
-  change instead. stdout is protocol; logs and noise go to stderr.
+  `backend/src/backend/services/sprt_service.py` and with
+  `lab/src/lab/runs.py`, which runs every SPRT and match of
+  `lab attempt` and `lab anchor` — never change either unless the
+  task explicitly asks; report the needed contract change instead.
+  So is the path each `ENGINE:COMMIT` is built in,
+  `.worktrees/<commit>` at the repository root: the lab refuses to
+  start a run while something is at it for a commit it hands you,
+  as you'd reuse whatever has a `.git` entry there, through a
+  symlink too, delete a directory without one, and fail on
+  anything else.
+  stdout is protocol; logs and noise go to stderr.
 - Engines are opaque UCI subprocesses driven via
   `shared.uci_client`; never import engine code. Game artifacts
   (PGN + eval JSON) are written only into the `--output-dir` the
@@ -52,5 +60,5 @@ Integration tests (`-m integration`) need the built random-engine
 venv — run them if it exists.
 
 Report back: what changed (files), gate results, and any CLI or
-JSON-lines schema changes made or still needed (backend must follow
-in lockstep).
+JSON-lines schema changes made or still needed (the backend and the
+lab must follow in lockstep).
