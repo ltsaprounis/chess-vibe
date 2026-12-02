@@ -6,8 +6,10 @@ import asyncio
 import json
 import logging
 import os
+import shutil
 import signal
-from collections.abc import Callable
+import subprocess
+from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 from typing import cast
 from unittest.mock import ANY, AsyncMock, patch
@@ -115,13 +117,17 @@ OWN_REFS = ("refs/worktree/", "refs/bisect/", "refs/rewritten/")
 class _FakeGit:
     """Stands in for git in ``_create_worktree``'s tests: answers each command, and records it.
 
-    By default the commit resolves to ``SHA``, the worktree's git directory
-    is ``<repo>/.git/worktrees/<WORKTREE_ID>``, nothing is under way, every
+    By default the commit resolves to ``SHA``, no ref has the name it's
+    given, the worktree's git directory is
+    ``<repo>/.git/worktrees/<WORKTREE_ID>``, nothing is under way, every
     file is tracked as usual, HEAD's reflog holds only ``SHA``, and the
     worktree has no refs of its own.
     ``--git-path`` names resolve under ``<repo>/gitdir``, so a test makes an
     operation look under way by creating that file there. ``status`` is
     what ``git status --porcelain -z`` prints: a NUL after each entry.
+    ``-c`` options are recorded with the command, and given
+    ``core.warnAmbiguousRefs=false``, a name more than one ref has is
+    named as git would take it, not left out.
 
     Attributes:
         calls: Each command's arguments after ``git``, in order.
@@ -144,7 +150,7 @@ class _FakeGit:
         reflog: str = f"{SHA}\n",
         own_refs: str = "",
         refs_present: tuple[str, ...] = (),
-        refs_ambiguous: tuple[str, ...] = (),
+        tags_named: tuple[str, ...] = (),
         branches_named: tuple[str, ...] = (),
         ref_code: int = 1,
         unreachable: str = "",
@@ -153,6 +159,13 @@ class _FakeGit:
         add_code: int = 0,
         resolve_code: int = 1,
         resolve_err: str = "",
+        resolve_quiet_err: str | None = None,
+        opens: bool = True,
+        refs_listed: str = "",
+        objects: dict[str, str] | None = None,
+        ignored_in: dict[str, str] | None = None,
+        list_z_code: int = 0,
+        add_leaves: bool = False,
         owned: RunWorktrees | None = None,
         on_add: Callable[[Path], None] | None = None,
         git_dirs: dict[str, str] | None = None,
@@ -174,7 +187,7 @@ class _FakeGit:
         self._reflog = reflog
         self._own_refs = own_refs
         self._refs_present = refs_present
-        self._refs_ambiguous = refs_ambiguous
+        self._tags_named = tags_named
         self._branches_named = branches_named
         self._ref_code = ref_code
         self._unreachable = unreachable
@@ -183,6 +196,13 @@ class _FakeGit:
         self._add_code = add_code
         self._resolve_code = resolve_code
         self._resolve_err = resolve_err
+        self._resolve_quiet_err = resolve_quiet_err
+        self._opens = opens
+        self._refs_listed = refs_listed
+        self._objects = objects or {}
+        self._ignored_in = ignored_in or {}
+        self._list_z_code = list_z_code
+        self._add_leaves = add_leaves
         self._owned = owned
         self._on_add = on_add
         self._git_dirs = git_dirs or {}
@@ -199,6 +219,21 @@ class _FakeGit:
         self.cwds.append(kwargs.get("cwd"))
         self.envs.append(cast("dict[str, str] | None", kwargs.get("env")))
         self.options.append({k: v for k, v in kwargs.items() if k not in ("cwd", "env")})
+        config: list[str] = []
+        while args[:1] == ("-c",):
+            config.append(args[1])
+            args = args[2:]
+        if args == ("rev-parse", "--git-dir"):
+            return _GitResult(0, ".git\n") if self._opens else _GitResult(128, "", GIT_FAILURE)
+        if args[0] == "rev-parse" and args[1].startswith("--disambiguate="):
+            prefix = args[1].removeprefix("--disambiguate=")
+            return _GitResult(0, "".join(f"{o}\n" for o in self._objects if o.startswith(prefix)))
+        if args[:2] == ("cat-file", "-t"):
+            return _GitResult(0, f"{self._objects[args[2]]}\n")
+        if args[0] == "for-each-ref" and "--format=%(refname)" in args:
+            return self._answer("ref-list", self._refs_listed)
+        if args[:2] == ("--literal-pathspecs", "ls-files"):
+            return self._answer("ignored-in", self._ignored_in.get(args[-1], ""))
         if args == ("rev-parse", "--absolute-git-dir"):
             if kwargs.get("cwd") in self._git_dirs:
                 return _GitResult(0, f"{self._git_dirs[cast(str, kwargs['cwd'])]}\n")
@@ -210,18 +245,33 @@ class _FakeGit:
             default = "".join(f"{self._repo / 'gitdir' / name}\n" for name in names)
             return self._answer("state", default if self._state_out is None else self._state_out)
         if args[0] == "rev-parse" and (args[-1].endswith("^{commit}") or args[-1][:2] == ":/"):
-            if self._resolves is None:
-                quiet = self._resolve_code == 1 and "--quiet" in args
-                return _GitResult(self._resolve_code, "", "" if quiet else self._resolve_err)
-            return _GitResult(0, f"{self._resolves}\n")
+            if self._resolves is not None:
+                return _GitResult(0, f"{self._resolves}\n")
+            if "--quiet" not in args:
+                return _GitResult(self._resolve_code, "", self._resolve_err)
+            # --quiet keeps git from saying why it exits 1; at other times it
+            # says why all the same, unless told otherwise.
+            if self._resolve_quiet_err is not None:
+                return _GitResult(self._resolve_code, "", self._resolve_quiet_err)
+            quiet = self._resolve_code == 1
+            return _GitResult(self._resolve_code, "", "" if quiet else self._resolve_err)
         if args[0] == "rev-parse":
-            if args[-1] in self._refs_present:
-                return _GitResult(0, f"{args[-1]}\n")
-            if args[-1] in self._refs_ambiguous:
-                # Both a pseudoref and a branch, say: git names neither.
-                return _GitResult(0, "", f"error: refname '{args[-1]}' is ambiguous")
-            if args[-1] in self._branches_named:
-                return _GitResult(0, f"refs/heads/{args[-1]}\n")
+            # Looked up as git looks up a short name: a ref at the top first,
+            # then a tag, then a branch.
+            name = args[-1]
+            found = [
+                full
+                for full, there in (
+                    (name, name in self._refs_present),
+                    (f"refs/tags/{name}", name in self._tags_named),
+                    (f"refs/heads/{name}", name in self._branches_named),
+                )
+                if there
+            ]
+            if len(found) > 1 and "core.warnAmbiguousRefs=false" not in config:
+                return _GitResult(0, "", f"error: refname '{name}' is ambiguous")
+            if found:
+                return _GitResult(0, f"{found[0]}\n")
             failed = self._ref_code not in (0, 1)
             return _GitResult(self._ref_code, "", GIT_FAILURE if failed else "")
         if args[0] == "rev-list" and "--walk-reflogs" in args:
@@ -229,7 +279,10 @@ class _FakeGit:
         if args[0] == "rev-list":
             return self._answer("rev-list", self._unreachable)
         if args[:2] == ("worktree", "list"):
-            return self._answer("list", self._listed)
+            if "-z" in args and self._list_z_code:
+                return _GitResult(self._list_z_code, "", "error: unknown switch `z'")
+            listed = self._listed if "-z" in args else self._listed.replace("\0", "\n")
+            return self._answer("list", listed)
         if "status" in args:
             return self._answer("status", self._status)
         if args[0] == "ls-files":
@@ -240,6 +293,13 @@ class _FakeGit:
             self.owned_at_add = None if self._owned is None else list(self._owned.made)
             path = Path(args[-2])
             assert path.resolve().is_relative_to(self._repo.resolve()), args
+            if self._add_leaves:
+                # As git leaves a worktree it made when a post-checkout hook fails.
+                git_dir = self._repo / ".git" / "worktrees" / path.name
+                git_dir.mkdir(parents=True)
+                (git_dir / "gitdir").write_text(f"{path / '.git'}\n")
+                path.mkdir(parents=True)
+                (path / ".git").write_text(f"gitdir: {git_dir}\n")
             if self._add_code != 0:
                 return _GitResult(self._add_code, "", "fatal: invalid reference: abc123")
             path.mkdir(parents=True)
@@ -298,14 +358,54 @@ def _resolve(commit: str = "abc123", *, quiet: bool = True) -> tuple[str, ...]:
     return ("rev-parse", "--verify", *(("--quiet",) if quiet else ()), "--end-of-options", name)
 
 
+def _refs_query(ref: str) -> tuple[str, ...]:
+    """How the runner lists the refs git would weigh for the name ``ref``, and remotes' branches."""
+    return (
+        "for-each-ref",
+        "--format=%(refname)",
+        f"refs/{ref}",
+        f"refs/tags/{ref}",
+        f"refs/heads/{ref}",
+        f"refs/remotes/{ref}",
+        f"refs/remotes/*/{ref}",
+    )
+
+
 RESOLVE = _resolve()
+# The commit resolved, then the refs its name may mean looked at.
+RESOLVING = (RESOLVE, _refs_query("abc123"))
 REFS = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD")
+
+
+def _ref_check(ref: str) -> tuple[str, ...]:
+    """How the runner asks git whether the worktree has ``ref``, which an operation keeps."""
+    return (
+        *("-c", "core.warnAmbiguousRefs=false", "rev-parse", "--quiet", "--verify"),
+        *("--symbolic-full-name", "--end-of-options", ref),
+    )
+
 
 # How a refusal starts.
 EXISTS = f"the worktree directory for commit {SHA} already exists"
 
-# The advice for a worktree git can't use as it is.
-INSPECT = _worktree_mod._INSPECT  # pyright: ignore[reportPrivateUsage]
+# The advice for a worktree git can't use as it is: look by hand, and keep
+# the commits the git directory the repository keeps for it holds before
+# anything that would delete that, as a prune would.
+LOOK = "look at it by hand, since git can't use it as it is"
+KEEP_FIRST = "Don't delete it, or run `git worktree prune`, until you've kept any commit you want"
+INSPECT = (
+    LOOK,
+    KEEP_FIRST,
+    f"reflog worktrees/{WORKTREE_ID}/HEAD`",
+    "the commits its HEAD visited",
+)
+# The same, where the repository keeps no git directory for it.
+NONE_KEPT = (LOOK, "this repository keeps no git directory for it")
+
+
+def _advised(log: str, advice: str | tuple[str, ...]) -> bool:
+    """Whether the log gives ``advice``, or each part of it."""
+    return all(part in log for part in ((advice,) if isinstance(advice, str) else advice))
 
 
 class TestCreateWorktree:
@@ -323,9 +423,10 @@ class TestCreateWorktree:
 
         path = tmp_path / ".worktrees" / SHA
         assert result == path
-        assert git.calls == [RESOLVE, ("worktree", "add", "--detach", "--", str(path), SHA)]
+        assert git.calls == [*RESOLVING, ("worktree", "add", "--detach", "--", str(path), SHA)]
         assert git.owned_at_add == [path]
         assert owned.made == [path]
+        assert owned.added == [path]
         assert owned.reused == []
 
     @pytest.mark.asyncio
@@ -344,7 +445,8 @@ class TestCreateWorktree:
 
         assert result == repo / ".worktrees" / SHA
         assert git.calls[0] == _resolve("HEAD^{/../../victim}")
-        assert git.calls[1] == ("worktree", "add", "--detach", "--", str(result), SHA)
+        assert git.calls[1] == _refs_query("HEAD")
+        assert git.calls[2] == ("worktree", "add", "--detach", "--", str(result), SHA)
         assert sorted(p.name for p in tmp_path.iterdir()) == ["repo"]
 
     @pytest.mark.asyncio
@@ -354,9 +456,14 @@ class TestCreateWorktree:
 
         with (
             patch("asyncio.create_subprocess_exec", new=git),
-            pytest.raises(WorktreeError, match="Failed to create worktree"),
+            pytest.raises(WorktreeError) as caught,
         ):
             await _create_worktree(tmp_path, "abc123", owned)
+
+        # git's own words, with its advice, stay in the log.
+        assert str(caught.value) == (
+            f"git couldn't check out commit {SHA}: the runner's log has its reason"
+        )
 
         assert owned.made == [tmp_path / ".worktrees" / SHA]
 
@@ -373,8 +480,13 @@ class TestCreateWorktree:
         ):
             await _create_worktree(tmp_path, "abc123", owned)
 
-        assert str(caught.value) == "'abc123' doesn't name exactly one commit in this repository"
-        assert git.calls == [RESOLVE, _resolve(quiet=False)]
+        assert str(caught.value) == "'abc123' doesn't name a commit in this repository"
+        assert git.calls == [
+            RESOLVE,
+            _resolve(quiet=False),
+            ("rev-parse", "--disambiguate=abc123"),
+            _refs_query("abc123"),
+        ]
         assert _owned(owned) == []
         assert (named_after_the_text / "work.txt").read_text() == "someone's work\n"
 
@@ -389,7 +501,7 @@ class TestCreateWorktree:
             result = await _create_worktree(tmp_path, "abc123", owned)
 
         assert result == path
-        assert git.calls == [RESOLVE]
+        assert git.calls == [*RESOLVING]
         assert owned.made == [path]
         assert owned.reused == []
 
@@ -405,24 +517,15 @@ class TestCreateWorktree:
         assert result == path
         assert owned.reused == [path]
         assert owned.made == []
-        state = git.calls[4]
+        state = git.calls[5]
         assert git.calls == [
-            RESOLVE,
+            *RESOLVING,
             ("worktree", "list", "--porcelain", "-z"),
-            ("rev-parse", "--absolute-git-dir"),
+            # Where the repository keeps its worktrees' git directories.
             ("rev-parse", "--git-common-dir"),
+            ("rev-parse", "--absolute-git-dir"),
             state,
-            *(
-                (
-                    "rev-parse",
-                    "--quiet",
-                    "--verify",
-                    "--symbolic-full-name",
-                    "--end-of-options",
-                    ref,
-                )
-                for ref in REFS
-            ),
+            *(_ref_check(ref) for ref in REFS),
             ("ls-files", "-v"),
             (
                 "--no-optional-locks",
@@ -463,9 +566,9 @@ class TestCreateWorktree:
 
         repo, inside = str(tmp_path), str(path)
         assert git.calls[-1][0] == "rev-list"
-        assert git.cwds == [repo, repo, inside, repo, *[inside] * 8, repo]
+        assert git.cwds == [*[repo] * 4, *[inside] * 9, repo]
         ceiling = str(path.parent)
-        assert git.ceilings == [None, None, ceiling, None, *[ceiling] * 8, None]
+        assert git.ceilings == [*[None] * 4, *[ceiling] * 9, None]
 
     @pytest.mark.asyncio
     async def test_git_never_gets_the_variables_that_point_it_at_another_repository(
@@ -483,13 +586,13 @@ class TestCreateWorktree:
         with patch("asyncio.create_subprocess_exec", new=git):
             await _create_worktree(tmp_path, "abc123", RunWorktrees())
 
-        assert len(git.envs) == 13
+        assert len(git.envs) == 14
         for env in git.envs:
             assert env is not None
             assert not {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"} & env.keys()
             assert env["SPRT_RUNNER_TEST_KEPT"] == "kept"
-            # git runs outside the terminal's foreground group, where a
-            # prompt would stop it: it says what it needed instead.
+            # git runs with no terminal to ask on: it says what it needed
+            # instead.
             assert env["GIT_TERMINAL_PROMPT"] == "0"
 
     @pytest.mark.asyncio
@@ -530,47 +633,51 @@ class TestCreateWorktree:
         with patch("asyncio.create_subprocess_exec", new=git):
             await _create_worktree(tmp_path, "abc123", RunWorktrees())
 
-        assert len(git.envs) == 13
+        assert len(git.envs) == 14
         for env in git.envs:
             assert env is not None
             assert {name: env.get(name) for name in config} == config
 
-    @pytest.mark.parametrize("held_as", ["made", "reused"])
     @pytest.mark.asyncio
-    async def test_the_heads_of_the_other_worktrees_the_run_made_or_reused_hold_nothing(
-        self, tmp_path: Path, held_as: str
+    async def test_the_heads_of_worktrees_that_will_not_last_hold_nothing(
+        self, tmp_path: Path
     ) -> None:
-        # As the base's worktree, made first: the run removes it with this
-        # one, so a commit only it holds would go too, as would this one's reflog.
+        # A run removes the worktrees under .worktrees/ it made or reused,
+        # this run or another, and git worktree prune deletes the git
+        # directory of a worktree whose .git is gone, unless it's locked. A
+        # commit only their HEADs hold would go with them, as would this
+        # one's reflog.
         path = _checkout(tmp_path)
-        other = tmp_path / ".worktrees" / OTHER_SHA
-        other.mkdir()
-        (other / ".git").write_text("gitdir: elsewhere\n")
-        linked = tmp_path / ".worktrees" / ("d" * 40)
-        linked.mkdir()
-        (linked / ".git").symlink_to(other / ".git")
-        missing = tmp_path / ".worktrees" / ("c" * 40)
-        owned = RunWorktrees(made=[linked, missing])
-        if held_as == "made":
-            owned.made.append(other)
-        else:
-            owned.reused.append(other)
-        the_other = tmp_path / ".git" / "worktrees" / "the-other"
-        git = _FakeGit(tmp_path, listed=_detached(path), git_dirs={str(other): str(the_other)})
+        worktrees_dir = tmp_path / ".git" / "worktrees"
+
+        def registered(name: str, linked: Path, *, locked: bool = False) -> None:
+            (worktrees_dir / name).mkdir()
+            (worktrees_dir / name / "gitdir").write_text(f"{linked}\n")
+            if locked:
+                (worktrees_dir / name / "locked").write_text("on a drive\n")
+
+        for name, there in (
+            ("another-run", tmp_path / ".worktrees" / OTHER_SHA),
+            ("kept", tmp_path / "kept"),
+        ):
+            there.mkdir()
+            (there / ".git").write_text(f"gitdir: {worktrees_dir / name}\n")
+            registered(name, there / ".git")
+        registered("gone", tmp_path / "gone" / ".git")
+        registered("gone-but-locked", tmp_path / "drive" / ".git", locked=True)
+        (worktrees_dir / "no-gitdir").mkdir()
+        git = _FakeGit(tmp_path, listed=_detached(path))
 
         with patch("asyncio.create_subprocess_exec", new=git):
-            result = await _create_worktree(tmp_path, "abc123", owned)
+            result = await _create_worktree(tmp_path, "abc123", RunWorktrees())
 
         assert result == path
-        exclude_other = "--exclude=worktrees/the-other/HEAD"
+        transient = sorted([WORKTREE_ID, "another-run", "gone", "no-gitdir"])
         assert git.calls[-1] == (
-            *("rev-list", "--max-count=1", SHA, "--not", EXCLUDE, exclude_other, "--all"),
+            *("rev-list", "--max-count=1", SHA, "--not"),
+            *(f"--exclude=worktrees/{name}/HEAD" for name in transient),
+            "--all",
         )
-        # Only the other worktree, whose .git is a file, was asked about.
-        asked = [cwd for cwd in git.cwds if cwd != str(path)]
-        assert str(other) in asked
-        assert str(linked) not in asked
-        assert str(missing) not in asked
 
     @pytest.mark.parametrize(
         ("ignored", "reused"),
@@ -581,8 +688,11 @@ class TestCreateWorktree:
                 id="in-the-engines-directories",
             ),
             pytest.param("!! engines/z/build/\0", False, id="only-the-repositorys-registry"),
+            pytest.param("!! engines/w/build/\0", False, id="an-engine-the-run-plays-elsewhere"),
             pytest.param("!! engines/xy/build/\0", False, id="a-directory-sharing-a-prefix"),
             pytest.param("!! engines/\0", False, id="above-them"),
+            pytest.param("!! engines/x/\0!! engines/.DS_Store\0", True, id="litter"),
+            pytest.param("!! ._engines.json\0!! engines/Thumbs.db\0", True, id="more-litter"),
         ],
     )
     @pytest.mark.asyncio
@@ -591,18 +701,69 @@ class TestCreateWorktree:
     ) -> None:
         # As the worktree's own registry lists them, since that's what its
         # builds read.
+        # Base and test play e0 and e1 at the commit; e2's directory is no
+        # build's.
         path = _checkout(tmp_path)
-        (path / "engines.json").write_text(_registry("engines/x", "./engines/y/"))
+        (path / "engines.json").write_text(_registry("engines/x", "./engines/y/", "engines/w"))
+        # A directory git ignores as a whole is listed once: its files are
+        # looked at one by one.
+        in_engines = "engines/x/run.log\0engines/v/notes.md\0"
         (tmp_path / "engines.json").write_text(_registry("engines/z"))
         owned = RunWorktrees()
-        git = _FakeGit(tmp_path, listed=_detached(path), status=ignored)
+        owned.plan([EngineSpec("e0", SHA), EngineSpec("e1", SHA), EngineSpec("e2", OTHER_SHA)])
+        git = _FakeGit(
+            tmp_path, listed=_detached(path), status=ignored, ignored_in={"engines/": in_engines}
+        )
 
         with patch("asyncio.create_subprocess_exec", new=git):
             if reused:
-                await _create_worktree(tmp_path, "abc123", owned)
+                await _create_worktree(tmp_path, "abc123", owned, "e0")
             else:
                 with pytest.raises(WorktreeError, match="ignored files outside the engines'"):
-                    await _create_worktree(tmp_path, "abc123", owned)
+                    await _create_worktree(tmp_path, "abc123", owned, "e0")
+
+        assert owned.reused == ([path] if reused else [])
+
+    @pytest.mark.parametrize(
+        ("directory", "vendor", "reused"),
+        [
+            pytest.param(".", "", False, id="the-whole-worktree"),
+            pytest.param("..", "", False, id="outside-it"),
+            pytest.param("vendor/../local_docs", "", False, id="climbing-out-and-back"),
+            pytest.param(
+                "vendor/ext", "vendor/ext/build/engine\0", True, id="in-an-ignored-directory"
+            ),
+            pytest.param(
+                "vendor/ext",
+                "vendor/ext/build/engine\0vendor/notes.md\0",
+                False,
+                id="beside-it-in-an-ignored-directory",
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_an_engines_directory_holds_build_output_only_if_its_a_place_in_the_worktree(
+        self, tmp_path: Path, directory: str, vendor: str, reused: bool
+    ) -> None:
+        # The registry allows "." for an engine at the top, which would take
+        # in notes and secrets anywhere in the worktree. git lists a directory
+        # it ignores as a whole once, so one around an engine's is looked into.
+        path = _checkout(tmp_path)
+        (path / "engines.json").write_text(_registry(directory))
+        owned = RunWorktrees()
+        git = _FakeGit(
+            tmp_path,
+            listed=_detached(path),
+            status="!! vendor/\0" if vendor else "!! local_docs/\0",
+            ignored_in={"vendor/": vendor},
+        )
+
+        with patch("asyncio.create_subprocess_exec", new=git):
+            if reused:
+                await _create_worktree(tmp_path, "abc123", owned, "e0")
+            else:
+                with pytest.raises(WorktreeError, match="ignored files outside the engines'"):
+                    await _create_worktree(tmp_path, "abc123", owned, "e0")
 
         assert owned.reused == ([path] if reused else [])
 
@@ -615,7 +776,7 @@ class TestCreateWorktree:
         git = _FakeGit(tmp_path, listed=_detached(path), status="!! engines/z/build/\0")
 
         with patch("asyncio.create_subprocess_exec", new=git):
-            await _create_worktree(tmp_path, "abc123", owned)
+            await _create_worktree(tmp_path, "abc123", owned, "e0")
 
         assert owned.reused == [path]
 
@@ -714,13 +875,13 @@ class TestCreateWorktree:
                 id="a-rename",
             ),
             pytest.param(
-                # With no registry, no ignored file is in an engine's directory.
-                {"status": "!! .env\0!! local_docs/\0"},
-                "it holds ignored files outside the engines' directories, which may not be "
-                "build output.",
-                "(.env, local_docs/). To clear it, move out any you want to keep, then keep any "
-                "commit made there",
-                id="ignored-files",
+                # With no registry, no ignored file can be told from build output.
+                {"status": "!! .env\0!! engines/x/build/\0"},
+                "it holds ignored files, and the engines.json that says where build output goes "
+                "can't be read.",
+                "(.env, engines/x/build/). To clear it, fix its engines.json, or the "
+                "repository's if it has none",
+                id="ignored-files-and-no-registry",
             ),
             pytest.param(
                 {"files": "H engines/x/a.py\nh engines/x/b.py\n"},
@@ -775,7 +936,7 @@ class TestCreateWorktree:
         caplog: pytest.LogCaptureFixture,
         fake: dict[str, str],
         reason: str,
-        advice: str,
+        advice: str | tuple[str, ...],
     ) -> None:
         path = _checkout(tmp_path)
         owned = RunWorktrees()
@@ -797,7 +958,7 @@ class TestCreateWorktree:
         assert "/" not in message
         assert "`" not in message
         assert "git worktree" not in message
-        assert advice in caplog.text
+        assert _advised(caplog.text, advice)
         assert _owned(owned) == []
         assert (path / "work.txt").read_text() == "someone's work\n"
         assert not any(
@@ -815,11 +976,11 @@ class TestCreateWorktree:
                 id="unregistered",
             ),
             pytest.param(
-                # As when it, or the repository, was moved by hand.
+                # As when it was put here from elsewhere.
                 "file",
                 "",
                 "git doesn't list it at this path",
-                INSPECT,
+                NONE_KEPT,
                 id="unregistered-with-a-git-file",
             ),
             pytest.param(
@@ -917,14 +1078,18 @@ class TestCreateWorktree:
         dot_git: str,
         listed: str,
         reason: str,
-        advice: str,
+        advice: str | tuple[str, ...],
     ) -> None:
         # Run in it, git would look further up, find the repository the
         # worktree sits in, and answer for that instead. git has a remedy for
         # each of these states, but each fits only some, and the wrong one
         # can cut a git directory off from its worktree, for a prune to
-        # delete: the advice is to look by hand, and only what's safe.
+        # delete: the advice is to look by hand, at the git directory the
+        # repository keeps for it, and only what's safe.
         path = _checkout(tmp_path)
+        if not listed:
+            # git lists every worktree whose git directory it keeps.
+            shutil.rmtree(tmp_path / ".git" / "worktrees")
         if dot_git != "file":
             (path / ".git").unlink()
         if dot_git == "directory":
@@ -943,7 +1108,7 @@ class TestCreateWorktree:
             await _create_worktree(tmp_path, "abc123", owned)
 
         assert str(caught.value).startswith(f"{EXISTS}, but {reason}.")
-        assert advice in caplog.text
+        assert _advised(caplog.text, advice)
         assert not [word for word in ("repair", "update-ref", "remove") if word in caplog.text]
         assert set(git.cwds) == {str(tmp_path)}
         assert _owned(owned) == []
@@ -1055,9 +1220,11 @@ class TestCreateWorktree:
     async def test_an_operation_under_way_beside_a_branch_named_like_it_is_refused(
         self, tmp_path: Path
     ) -> None:
-        # Given a merge and a branch called MERGE_HEAD, git names neither.
+        # Given both, git takes the merge's MERGE_HEAD, which it names as it is.
         path = _checkout(tmp_path)
-        git = _FakeGit(tmp_path, listed=_detached(path), refs_ambiguous=("MERGE_HEAD",))
+        git = _FakeGit(
+            tmp_path, listed=_detached(path), refs_present=("MERGE_HEAD",), branches_named=REFS
+        )
 
         with (
             patch("asyncio.create_subprocess_exec", new=git),
@@ -1073,6 +1240,22 @@ class TestCreateWorktree:
         path = _checkout(tmp_path)
         owned = RunWorktrees()
         git = _FakeGit(tmp_path, listed=_detached(path), branches_named=REFS)
+
+        with patch("asyncio.create_subprocess_exec", new=git):
+            result = await _create_worktree(tmp_path, "abc123", owned)
+
+        assert result == path
+        assert owned.reused == [path]
+
+    @pytest.mark.asyncio
+    async def test_a_branch_and_a_tag_named_like_an_operation_under_way_are_no_reason_to_refuse(
+        self, tmp_path: Path
+    ) -> None:
+        # Given a branch and a tag of that name, git would name neither, so
+        # it's told to take the one it would use, the tag.
+        path = _checkout(tmp_path)
+        owned = RunWorktrees()
+        git = _FakeGit(tmp_path, listed=_detached(path), branches_named=REFS, tags_named=REFS)
 
         with patch("asyncio.create_subprocess_exec", new=git):
             result = await _create_worktree(tmp_path, "abc123", owned)
@@ -1208,13 +1391,15 @@ class TestCreateWorktree:
     async def test_a_git_file_naming_another_worktrees_git_directory_is_refused(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
     ) -> None:
-        # Every check would read that other worktree's state.
+        # Every check would read that other worktree's state. The repository
+        # keeps a git directory for each, either of which may hold commits.
         path = _checkout(tmp_path)
         other = tmp_path / ".git" / "worktrees" / "other"
         other.mkdir()
         (other / "gitdir").write_text(f"{tmp_path / 'other' / '.git'}\n")
         (tmp_path / "other").mkdir()
         (tmp_path / "other" / ".git").write_text(f"gitdir: {other}\n")
+        (path / ".git").write_text(f"gitdir: {other}\n")
         git = _FakeGit(tmp_path, listed=_detached(path), git_dir=str(other))
 
         with (
@@ -1224,7 +1409,8 @@ class TestCreateWorktree:
         ):
             await _create_worktree(tmp_path, "abc123", RunWorktrees())
 
-        assert INSPECT in caplog.text
+        assert _advised(caplog.text, (*INSPECT, "reflog worktrees/other/HEAD` list the commits"))
+        assert "repair" not in caplog.text
         assert not any("status" in call or call[0] == "ls-files" for call in git.calls)
 
     @pytest.mark.parametrize("old_directory", ["gone", "still-there"])
@@ -1232,9 +1418,9 @@ class TestCreateWorktree:
     async def test_a_worktree_moved_here_by_hand_is_left_to_be_looked_at(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture, old_directory: str
     ) -> None:
-        # Its git directory still names where it was. git worktree repair
-        # would point its .git at this path's own registration instead,
-        # leaving that git directory, and the commits only it holds, to a
+        # Its git directory still names where it was, and this path has a
+        # git directory of its own. git worktree repair would point its .git
+        # at this path's, leaving its own, and the commits only it holds, to a
         # prune; and moving it back fits only if the old directory is gone.
         path = _checkout(tmp_path)
         mine = tmp_path / ".git" / "worktrees" / "mine"
@@ -1242,6 +1428,7 @@ class TestCreateWorktree:
         (mine / "gitdir").write_text(f"{tmp_path / '.worktrees' / 'mine' / '.git'}\n")
         if old_directory == "still-there":
             (tmp_path / ".worktrees" / "mine").mkdir()
+        (path / ".git").write_text(f"gitdir: {mine}\n")
         git = _FakeGit(tmp_path, listed=_detached(path), git_dir=str(mine))
 
         with (
@@ -1251,7 +1438,7 @@ class TestCreateWorktree:
         ):
             await _create_worktree(tmp_path, "abc123", RunWorktrees())
 
-        assert INSPECT in caplog.text
+        assert _advised(caplog.text, (*INSPECT, "reflog worktrees/mine/HEAD` list the commits"))
         assert "repair" not in caplog.text
         assert "move it back" not in caplog.text
 
@@ -1282,9 +1469,11 @@ class TestCreateWorktree:
         # Its git directory links back, but holds another repository's
         # state: its HEAD could be any commit.
         path = _checkout(tmp_path)
+        shutil.rmtree(tmp_path / ".git" / "worktrees" / WORKTREE_ID)
         theirs = tmp_path / "theirs" / ".git" / "worktrees" / "x"
         theirs.mkdir(parents=True)
         (theirs / "gitdir").write_text(f"{path / '.git'}\n")
+        (path / ".git").write_text(f"gitdir: {theirs}\n")
         git = _FakeGit(tmp_path, listed=_detached(path), git_dir=str(theirs))
 
         with (
@@ -1294,7 +1483,7 @@ class TestCreateWorktree:
         ):
             await _create_worktree(tmp_path, "abc123", RunWorktrees())
 
-        assert INSPECT in caplog.text
+        assert _advised(caplog.text, NONE_KEPT)
         assert "repair" not in caplog.text
         assert not any("status" in call or call[0] == "ls-files" for call in git.calls)
 
@@ -1312,7 +1501,7 @@ class TestCreateWorktree:
         ):
             await _create_worktree(tmp_path, "abc123", RunWorktrees())
 
-        assert INSPECT in caplog.text
+        assert _advised(caplog.text, INSPECT)
         assert GIT_FAILURE in caplog.text
 
     @pytest.mark.asyncio
@@ -1416,7 +1605,7 @@ class TestCreateWorktree:
             await _create_worktree(tmp_path, "abc123", owned)
 
         assert _owned(owned) == []
-        assert git.calls == [RESOLVE]
+        assert git.calls == [*RESOLVING]
         assert "delete the link itself, not what it leads to" in caplog.text
         assert (target / "work.txt").read_text() == "someone's work\n"
 
@@ -1433,19 +1622,333 @@ class TestCreateWorktree:
         ):
             await _create_worktree(tmp_path, "abc123", RunWorktrees())
 
-        assert git.calls == [RESOLVE]
+        assert git.calls == [*RESOLVING]
         assert path.is_symlink()
+
+
+class TestWhatGitKeepsForAWorktree:
+    """The advice for a worktree git can't use names the git directories git keeps for its path.
+
+    git worktree prune deletes the git directory of a worktree git can't
+    find, with any commit only its reflog holds. Where git worktree repair
+    reconnects the worktree to the only one, which nothing else uses, the
+    advice is to repair it.
+    """
+
+    @staticmethod
+    async def _advice(tmp_path: Path, caplog: pytest.LogCaptureFixture, listed: str) -> str:
+        """The log's line on the worktree at ``.worktrees/<SHA>``, which the run refused."""
+        with (
+            patch("asyncio.create_subprocess_exec", new=_FakeGit(tmp_path, listed=listed)),
+            caplog.at_level(logging.WARNING, logger="sprt_runner.worktree"),
+            pytest.raises(WorktreeError),
+        ):
+            await _create_worktree(tmp_path, "abc123", RunWorktrees())
+        return next(line for line in caplog.text.splitlines() if "Not using" in line)
+
+    @pytest.mark.asyncio
+    async def test_a_worktree_moved_here_whose_git_directory_names_where_it_was_is_repaired(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # Its .git file names its git directory, which names where it was.
+        path = _checkout(tmp_path)
+        was = tmp_path / "was" / SHA
+        (tmp_path / ".git" / "worktrees" / WORKTREE_ID / "gitdir").write_text(f"{was}/.git\n")
+        listed = _detached(was, SHA, "prunable gitdir file points to non-existent location")
+
+        advice = await self._advice(tmp_path, caplog, listed)
+
+        assert "git doesn't list it at this path" in advice
+        assert f"reconnect it with `git -C {tmp_path} worktree repair {path}`" in advice
+        assert f"git keeps its git directory as worktrees/{WORKTREE_ID}" in advice
+        assert "Don't delete it, or run `git worktree prune`, before that" in advice
+
+    @pytest.mark.asyncio
+    async def test_a_worktree_of_a_repository_that_moved_is_repaired(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # Both its .git file and its git directory name where they were. git
+        # worktree repair finds the git directory by its name.
+        path = _checkout(tmp_path)
+        old = tmp_path / "old-place"
+        (path / ".git").write_text(f"gitdir: {old}/.git/worktrees/{WORKTREE_ID}\n")
+        (tmp_path / ".git" / "worktrees" / WORKTREE_ID / "gitdir").write_text(
+            f"{old}/.worktrees/{SHA}/.git\n"
+        )
+        listed = _detached(old / ".worktrees" / SHA, SHA, "prunable gitdir file points away")
+
+        advice = await self._advice(tmp_path, caplog, listed)
+
+        assert f"reconnect it with `git -C {tmp_path} worktree repair {path}`" in advice
+        assert f"worktrees/{WORKTREE_ID}" in advice
+
+    @pytest.mark.asyncio
+    async def test_a_copy_of_a_worktree_is_not_repaired(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # Its git directory names the worktree it's a copy of, which is still
+        # there: repair would take that git directory from it.
+        _checkout(tmp_path)
+        original = tmp_path / "original"
+        original.mkdir()
+        (original / ".git").write_text(f"gitdir: {tmp_path / '.git' / 'worktrees' / WORKTREE_ID}\n")
+        (tmp_path / ".git" / "worktrees" / WORKTREE_ID / "gitdir").write_text(f"{original}/.git\n")
+        listed = _detached(original, SHA)
+
+        advice = await self._advice(tmp_path, caplog, listed)
+
+        assert "repair" not in advice
+        assert _advised(advice, INSPECT)
+
+    @pytest.mark.asyncio
+    async def test_each_git_directory_kept_for_a_path_git_lists_twice_is_named(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        path = _checkout(tmp_path)
+        twice = tmp_path / ".git" / "worktrees" / "twice"
+        twice.mkdir()
+        (twice / "gitdir").write_text(f"{path}/.git\n")
+        listed = _listing(
+            [f"worktree {path}", f"HEAD {SHA}", "detached"],
+            [f"worktree {path}", f"HEAD {OTHER_SHA}", "detached"],
+        )
+
+        advice = await self._advice(tmp_path, caplog, listed)
+
+        assert "git lists more than one worktree at this path" in advice
+        assert "Pruning deletes the git directory of every worktree git can't find" in advice
+        assert f"`git -C {tmp_path} reflog worktrees/{WORKTREE_ID}/HEAD`" in advice
+        assert f"`git -C {tmp_path} reflog worktrees/twice/HEAD`" in advice
+        assert "list the commits its HEAD visited" in advice
+        assert "repair" not in advice
+
+    @pytest.mark.asyncio
+    async def test_the_git_directory_kept_for_a_worktree_with_no_git_file_is_named(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # Its git directory is all that's left of it to git, which a prune
+        # would delete.
+        path = _checkout(tmp_path)
+        (path / ".git").unlink()
+        listed = _detached(path, SHA, "prunable gitdir file points to non-existent location")
+
+        advice = await self._advice(tmp_path, caplog, listed)
+
+        assert "git can't open it" in advice
+        assert _advised(advice, INSPECT)
+        assert "repair" not in advice
+
+    @pytest.mark.asyncio
+    async def test_a_directory_git_keeps_a_git_directory_for_from_before_a_move_is_looked_at(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # With no .git file left, git lists it nowhere, but the git directory
+        # git kept for a directory of its name, where the repository was,
+        # may hold commits.
+        path = _checkout(tmp_path)
+        (path / ".git").unlink()
+        (tmp_path / ".git" / "worktrees" / WORKTREE_ID / "gitdir").write_text(
+            f"{tmp_path / 'old-place' / '.worktrees' / SHA}/.git\n"
+        )
+
+        advice = await self._advice(tmp_path, caplog, "")
+
+        assert "git doesn't list it at this path" in advice
+        assert _advised(advice, INSPECT)
+
+
+class TestIgnoredFilesInTheAdvice:
+    """Every advice to remove a worktree names the ignored files outside the engines' directories.
+
+    git worktree remove deletes them without a word, as it does the ignored
+    build output it's for.
+    """
+
+    @pytest.mark.parametrize(
+        ("listed", "status", "reason"),
+        [
+            pytest.param(["locked mine"], "", "it's locked", id="locked"),
+            pytest.param(["branch"], "", "it has branch mine checked out", id="branch"),
+            pytest.param(["elsewhere"], "", "it is at", id="another-commit"),
+            pytest.param([], "?? draft.py\0", "it has uncommitted changes", id="changes"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_they_are_named_whatever_else_is_there(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+        listed: list[str],
+        status: str,
+        reason: str,
+    ) -> None:
+        path = _checkout(tmp_path)
+        (path / "engines.json").write_text(_registry("engines/x"))
+        fields = [f"worktree {path}", f"HEAD {OTHER_SHA if listed == ['elsewhere'] else SHA}"]
+        if listed == ["branch"]:
+            fields.append("branch refs/heads/mine")
+        else:
+            fields += ["detached", *(f for f in listed if f != "elsewhere")]
+        git = _FakeGit(
+            tmp_path,
+            listed=_listing(fields),
+            status=f"{status}!! engines/x/build/\0!! .env\0!! local_docs/\0",
+        )
+
+        with (
+            patch("asyncio.create_subprocess_exec", new=git),
+            caplog.at_level(logging.WARNING, logger="sprt_runner.worktree"),
+            pytest.raises(WorktreeError, match=reason),
+        ):
+            await _create_worktree(tmp_path, "abc123", RunWorktrees(), "e0")
+
+        assert (
+            "Removing it also deletes the ignored files it holds outside the engines' "
+            "directories (.env, local_docs/): move out any you want to keep first"
+        ) in caplog.text
+
+
+class TestOlderGit:
+    """git before 2.36 can't list worktrees with -z: the runner lists them without."""
+
+    @pytest.mark.asyncio
+    async def test_a_clean_checkout_is_still_reused(self, tmp_path: Path) -> None:
+        path = _checkout(tmp_path)
+        owned = RunWorktrees()
+        git = _FakeGit(tmp_path, listed=_detached(path), list_z_code=129)
+
+        with patch("asyncio.create_subprocess_exec", new=git):
+            result = await _create_worktree(tmp_path, "abc123", owned)
+
+        assert result == path
+        assert owned.reused == [path]
+        assert git.calls[2:4] == [
+            ("worktree", "list", "--porcelain", "-z"),
+            ("worktree", "list", "--porcelain"),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_any_other_failure_is_a_refusal(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        _checkout(tmp_path)
+        git = _FakeGit(tmp_path, list_z_code=128)
+
+        with (
+            patch("asyncio.create_subprocess_exec", new=git),
+            caplog.at_level(logging.WARNING, logger="sprt_runner.worktree"),
+            pytest.raises(WorktreeError, match="git couldn't list the repository's worktrees"),
+        ):
+            await _create_worktree(tmp_path, "abc123", RunWorktrees())
+
+        assert ("worktree", "list", "--porcelain") not in git.calls
+        assert "git worktree list failed (exit 128)" in caplog.text
+
+
+class TestAPathGitStillHasRegistered:
+    """A ``.worktrees/<sha>`` whose directory is gone, but which git still has registered.
+
+    git worktree add refuses it, and advises pruning it, which would delete
+    the git directory git keeps for it, with any commit only its reflog holds.
+    """
+
+    @pytest.mark.asyncio
+    async def test_its_git_directory_is_named_with_how_to_keep_its_commits(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        path = _checkout(tmp_path)
+        shutil.rmtree(path)
+        owned = RunWorktrees()
+        git = _FakeGit(tmp_path, add_code=128, owned=owned)
+
+        with (
+            patch("asyncio.create_subprocess_exec", new=git),
+            caplog.at_level(logging.WARNING, logger="sprt_runner.worktree"),
+            pytest.raises(WorktreeError) as caught,
+        ):
+            await _create_worktree(tmp_path, "abc123", owned)
+
+        assert str(caught.value) == (
+            f"the worktree directory for commit {SHA} is gone, but git still has it registered: "
+            "the runner's log says where it was and how to clear it"
+        )
+        assert f"`git -C {tmp_path} reflog worktrees/{WORKTREE_ID}/HEAD` lists" in caplog.text
+        # git worktree prune would delete what git keeps for every worktree
+        # whose directory is gone, not only this one.
+        assert f"Then `git -C {tmp_path} worktree remove {path}` deletes" in caplog.text
+        assert "worktree prune" not in caplog.text
+        # Nothing was made, so the cleanup finds nothing there.
+        assert not path.exists()
+
+    @pytest.mark.asyncio
+    async def test_a_worktree_git_made_before_failing_is_not_called_gone(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # As when a post-checkout hook fails: git keeps the worktree, and
+        # exits 1. The run removes it at its end, as one it made.
+        owned = RunWorktrees()
+        git = _FakeGit(tmp_path, add_code=1, add_leaves=True, owned=owned)
+
+        with (
+            patch("asyncio.create_subprocess_exec", new=git),
+            caplog.at_level(logging.WARNING, logger="sprt_runner.worktree"),
+            pytest.raises(WorktreeError) as caught,
+        ):
+            await _create_worktree(tmp_path, "abc123", owned)
+
+        assert str(caught.value) == (
+            f"git couldn't check out commit {SHA}: the runner's log has its reason"
+        )
+        assert owned.made == [tmp_path / ".worktrees" / SHA]
+        assert owned.added == []
+        assert owned.added == []
+
+
+class TestTheEnginesTheRunPlays:
+    """The run notes the engines it plays at each commit, whose directories hold build output."""
+
+    def test_the_specs_engines_are_noted_by_commit(self) -> None:
+        worktrees = RunWorktrees()
+
+        worktrees.plan(
+            [EngineSpec("base", SHA), EngineSpec("test", SHA), EngineSpec("local", None)]
+        )
+
+        assert worktrees.engines == {SHA: {"base", "test"}}
+
+    @pytest.mark.asyncio
+    async def test_a_worktree_the_run_already_has_notes_the_engine_too(
+        self, tmp_path: Path
+    ) -> None:
+        # As when base and test share a commit: the end-of-run check counts
+        # both engines' build output.
+        owned = RunWorktrees()
+        git = _FakeGit(tmp_path, owned=owned)
+
+        with patch("asyncio.create_subprocess_exec", new=git):
+            await _create_worktree(tmp_path, "abc123", owned, "base")
+            await _create_worktree(tmp_path, "abc123", owned, "test")
+
+        assert owned.engines == {SHA: {"base", "test"}}
+        assert owned.made == [tmp_path / ".worktrees" / SHA]
 
 
 # A process id no system hands out, so that nothing real is ever signalled.
 _FAKE_PID = 4_200_001
+
+# How long after its group empties asyncio records a process's exit. A
+# cancel looking at the group meanwhile finds it empty, as on macOS, where a
+# group whose leader is an unreaped zombie reads as empty.
+_RECORDED_AFTER_S = 0.05
 
 
 class _GroupProcess:
     """A process leading a group of its own, which ``group`` stands in for.
 
     Told to end, it writes the rest of its output, so it exits, and the group
-    empties, only once that's read.
+    empties, only once that's read. asyncio records the exit a moment later.
+    As asyncio's does, ``wait()`` called before then returns only once its
+    pipes have closed too, which something that left the group may hold open.
     """
 
     def __init__(self, group: _Group) -> None:
@@ -1453,18 +1956,27 @@ class _GroupProcess:
         self.returncode: int | None = None
         self.reads = 0
         self._group = group
+        self._recorded = asyncio.Event()
+
+    async def _exits(self) -> None:
+        await self._group.done.wait()
+        self._group.emptied()
+        await asyncio.sleep(_RECORDED_AFTER_S)
+        if self.returncode is None:
+            self.returncode = -15 if self._group.sent else 0
+        self._recorded.set()
 
     async def communicate(self) -> tuple[bytes, bytes]:
         self.reads += 1
-        await self._group.done.wait()
-        self._group.empty.set()
-        self.returncode = -15 if self._group.sent else 0
+        await self._exits()
+        await self._group.closed.wait()
         return b"the rest", b""
 
     async def wait(self) -> int:
         if self.returncode is None:
-            await self._group.empty.wait()
-            self.returncode = -15 if self._group.sent else 0
+            await self._recorded.wait()
+            await self._group.closed.wait()
+        assert self.returncode is not None
         return self.returncode
 
 
@@ -1472,29 +1984,39 @@ class _Group:
     """Stands in for the process group a ``_GroupProcess`` leads, and for signalling it.
 
     SIGTERM tells its process to end, unless it ``ignores_sigterm``, and
-    SIGKILL empties it at once.
+    SIGKILL empties it at once. Its process's pipes close as it empties,
+    unless something that left it holds them open: ``held_open``.
 
     Attributes:
         sent: Each signal sent to the group, and to which group.
         done: Set once its process may end: on a signal, or by ``finish``.
         empty: Set once nothing is left in the group.
+        closed: Set once its process's pipes have closed.
     """
 
-    def __init__(self, *, ignores_sigterm: bool = False) -> None:
+    def __init__(self, *, ignores_sigterm: bool = False, held_open: bool = False) -> None:
         self.sent: list[tuple[int, signal.Signals]] = []
         self.done = asyncio.Event()
         self.empty = asyncio.Event()
+        self.closed = asyncio.Event()
         self._ignores_sigterm = ignores_sigterm
+        self._held_open = held_open
 
     def finish(self) -> None:
         """Let its process end of its own accord."""
         self.done.set()
 
+    def emptied(self) -> None:
+        """Nothing is left in the group: its pipes close, unless they're held open."""
+        self.empty.set()
+        if not self._held_open:
+            self.closed.set()
+
     def signal(self, pgid: int, sig: signal.Signals) -> None:
         self.sent.append((pgid, sig))
         if sig == signal.SIGKILL:
             self.done.set()
-            self.empty.set()
+            self.emptied()
         elif not self._ignores_sigterm:
             self.done.set()
 
@@ -1540,11 +2062,12 @@ class TestCancelWhileGitOrABuildRuns:
         return process
 
     @pytest.mark.asyncio
-    async def test_git_leads_a_group_of_its_own_and_reads_nothing(
+    async def test_git_leads_a_session_of_its_own_and_reads_nothing(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # The group stays in the runner's session. On a terminal, a group
-        # that isn't the foreground one is stopped as it reads.
+        # Its process group's id is its own, as in a group of its own, and it
+        # has no terminal: in the runner's session, out of the terminal's
+        # foreground group, a read from the terminal would stop it.
         group = _Group()
         started: list[dict[str, object]] = []
         self._patch(monkeypatch, group, started)
@@ -1554,7 +2077,8 @@ class TestCancelWhileGitOrABuildRuns:
 
         assert (code, out) == (0, "the rest")
         assert started[0]["argv"] == ("git", "status")
-        assert started[0]["process_group"] == 0
+        assert started[0]["start_new_session"] is True
+        assert "process_group" not in started[0]
         assert started[0]["stdin"] == asyncio.subprocess.DEVNULL
         assert group.sent == []
 
@@ -1584,6 +2108,32 @@ class TestCancelWhileGitOrABuildRuns:
         assert group.empty.is_set()
         # Its output was read meanwhile, so it couldn't block on a full pipe.
         assert process.reads == 2
+
+    @pytest.mark.asyncio
+    async def test_a_cancel_does_not_wait_for_what_holds_its_output_open(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # A hook or a build's child that left the group, as with setsid, can
+        # keep its pipes open for as long as it runs. asyncio's wait() would
+        # wait for them too, but asyncio sets the exit code as it reaps git.
+        monkeypatch.setattr(_worktree_mod, "_STOP_GRACE_S", 5.0)
+        monkeypatch.setattr(_worktree_mod, "_STOP_POLL_S", 0.01)
+        group = _Group(held_open=True)
+        process = self._patch(monkeypatch, group, [])
+        loop = asyncio.get_running_loop()
+        call = asyncio.ensure_future(
+            _worktree_mod._git(tmp_path, "worktree", "add")  # pyright: ignore[reportPrivateUsage]
+        )
+        await _started(call)
+
+        cancelled = loop.time()
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(call, 2.0)
+
+        assert loop.time() - cancelled < 1.0
+        assert group.sent == [(_FAKE_PID, signal.SIGTERM)]
+        assert process.returncode == -15
 
     @pytest.mark.asyncio
     async def test_what_ignores_sigterm_gets_sigkill_once_the_grace_period_is_up(
@@ -1646,11 +2196,23 @@ class TestCancelWhileGitOrABuildRuns:
         assert group.sent == sent
 
     def test_an_id_is_taken_while_a_process_has_it(self) -> None:
-        # Asked of the process's session, which signals nothing.
+        # Asked with signal 0, which signals nothing.
         id_taken = _worktree_mod._id_taken  # pyright: ignore[reportPrivateUsage]
 
         assert id_taken(os.getpid())
         assert not id_taken(_FAKE_PID)
+
+    def test_an_id_is_taken_while_a_zombie_has_it(self) -> None:
+        # No new process gets the id until the zombie is reaped. On macOS,
+        # getsid() finds no zombie, as if its id were free.
+        child = subprocess.Popen(["true"])
+        try:
+            # Waits for it to exit, and leaves it unreaped.
+            os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+
+            assert _worktree_mod._id_taken(child.pid)  # pyright: ignore[reportPrivateUsage]
+        finally:
+            child.wait()
 
     @pytest.mark.asyncio
     async def test_a_second_cancel_while_waiting_still_sends_sigkill(
@@ -1673,9 +2235,10 @@ class TestCancelWhileGitOrABuildRuns:
         assert group.sent == [(_FAKE_PID, signal.SIGTERM), (_FAKE_PID, signal.SIGKILL)]
 
     @pytest.mark.asyncio
-    async def test_a_build_runs_in_its_engines_directory_leading_a_group_of_its_own(
+    async def test_a_build_runs_in_its_engines_directory_leading_a_session_of_its_own(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        # With no terminal, a build that asks a question there fails at once.
         group = _Group()
         started: list[dict[str, object]] = []
         self._patch(monkeypatch, group, started)
@@ -1685,8 +2248,48 @@ class TestCancelWhileGitOrABuildRuns:
 
         assert started[0]["argv"] == ("sh", "-c", "make build")
         assert started[0]["cwd"] == str(tmp_path)
-        assert started[0]["process_group"] == 0
+        assert started[0]["start_new_session"] is True
+        assert "process_group" not in started[0]
         assert started[0]["stdin"] == asyncio.subprocess.DEVNULL
+
+    @pytest.mark.asyncio
+    async def test_a_build_gets_neither_a_hooks_repository_nor_gits_prompts(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # A run a git hook starts has the hook's GIT_DIR and GIT_INDEX_FILE,
+        # which a build's own git would act on.
+        monkeypatch.setenv("GIT_DIR", "/elsewhere/.git")
+        monkeypatch.setenv("GIT_INDEX_FILE", "/elsewhere/.git/index")
+        group = _Group()
+        started: list[dict[str, object]] = []
+        self._patch(monkeypatch, group, started)
+        group.finish()
+
+        await _build_engine(tmp_path, "make build")
+
+        env = cast("dict[str, str]", started[0]["env"])
+        assert "GIT_DIR" not in env
+        assert "GIT_INDEX_FILE" not in env
+        assert env["GIT_TERMINAL_PROMPT"] == "0"
+        assert env["PATH"] == os.environ["PATH"]
+
+    @pytest.mark.asyncio
+    async def test_a_failed_builds_output_need_not_be_utf8(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # One byte that isn't UTF-8 would otherwise hide the build's error.
+        async def run_in_group(
+            argv: Sequence[str], *, cwd: Path, env: Mapping[str, str] | None = None
+        ) -> tuple[int, bytes, bytes]:
+            return 2, b"compiling \xff", b"error: no such file\n"
+
+        monkeypatch.setattr(_worktree_mod, "_run_in_group", run_in_group)
+
+        with pytest.raises(WorktreeError) as caught:
+            await _build_engine(tmp_path, "make build")
+
+        assert "compiling �" in str(caught.value)
+        assert "error: no such file" in str(caught.value)
 
     @pytest.mark.asyncio
     async def test_a_cancelled_build_is_ended_before_the_cancel_goes_on(
@@ -1710,6 +2313,16 @@ class TestCancelWhileGitOrABuildRuns:
 class TestResolveCommits:
     """Both specs' commits are resolved first; for a name that doesn't resolve, the log says why."""
 
+    @staticmethod
+    async def _refused(git: _FakeGit, tmp_path: Path, commit: str) -> str:
+        """What the error says when the runner refuses to resolve ``commit``."""
+        with (
+            patch("asyncio.create_subprocess_exec", new=git),
+            pytest.raises(WorktreeError) as caught,
+        ):
+            await resolve_commits([EngineSpec(engine_id="a", commit=commit)], repo_root=tmp_path)
+        return str(caught.value)
+
     @pytest.mark.asyncio
     async def test_each_commit_is_resolved_to_its_full_sha(self, tmp_path: Path) -> None:
         git = _FakeGit(tmp_path)
@@ -1727,7 +2340,54 @@ class TestResolveCommits:
             EngineSpec(engine_id="b", commit=None),
             EngineSpec(engine_id="c", commit=SHA),
         ]
-        assert git.calls == [_resolve("main"), _resolve("v1")]
+        assert git.calls == [
+            _resolve("main"),
+            _refs_query("main"),
+            _resolve("v1"),
+            _refs_query("v1"),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_name_both_a_tag_and_a_branch_have_is_refused(self, tmp_path: Path) -> None:
+        # git takes the tag, and --quiet keeps it from saying that the name
+        # is ambiguous. The run would credit its result to the wrong commit.
+        listed = "refs/heads/v1\nrefs/heads/v1/next\nrefs/tags/v1\n"
+        git = _FakeGit(tmp_path, refs_listed=listed)
+
+        refused = await self._refused(git, tmp_path, "v1")
+
+        assert refused == (
+            "'v1' could mean refs/tags/v1 or refs/heads/v1, and git would take refs/tags/v1: "
+            "give the full name of the one you mean"
+        )
+        assert git.calls == [_resolve("v1"), _refs_query("v1")]
+
+    @pytest.mark.asyncio
+    async def test_a_name_is_checked_by_the_ref_it_starts_with(self, tmp_path: Path) -> None:
+        # As v1~2 names the commit two before the one v1 does.
+        git = _FakeGit(tmp_path, refs_listed="refs/heads/v1\nrefs/remotes/v1/HEAD\n")
+
+        refused = await self._refused(git, tmp_path, "v1~2")
+
+        assert refused.startswith("'v1~2' could mean refs/heads/v1 or refs/remotes/v1/HEAD")
+        assert git.calls == [_resolve("v1~2"), _refs_query("v1")]
+
+    @pytest.mark.parametrize("name", [SHA, ":/the engine", "@{-1}", "@"])
+    @pytest.mark.asyncio
+    async def test_a_name_that_starts_with_no_ref_is_only_resolved(
+        self, tmp_path: Path, name: str
+    ) -> None:
+        # A full SHA, a search of commit messages, the branch checked out
+        # before, and HEAD.
+        git = _FakeGit(tmp_path, refs_listed="refs/heads/x\nrefs/tags/x\n")
+
+        with patch("asyncio.create_subprocess_exec", new=git):
+            resolved = await resolve_commits(
+                [EngineSpec(engine_id="a", commit=name)], repo_root=tmp_path
+            )
+
+        assert resolved == [EngineSpec(engine_id="a", commit=SHA)]
+        assert git.calls == [_resolve(name)]
 
     @pytest.mark.asyncio
     async def test_a_search_of_commit_messages_is_looked_up_as_it_is(self, tmp_path: Path) -> None:
@@ -1745,50 +2405,170 @@ class TestResolveCommits:
         assert resolved == [EngineSpec(engine_id="a", commit=SHA)]
 
     @pytest.mark.asyncio
-    async def test_a_name_no_single_commit_has_is_refused_with_gits_reason_in_the_log(
+    async def test_a_name_that_names_no_commit_is_refused_with_gits_reason_in_the_log(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
     ) -> None:
-        # --quiet keeps git from saying, as that two commits' names start
-        # that way, so it's asked again.
+        # --quiet keeps git from saying why, so it's asked again.
+        git = _FakeGit(tmp_path, resolves=None, resolve_err="fatal: Needed a single revision")
+
+        with caplog.at_level(logging.WARNING, logger="sprt_runner.worktree"):
+            refused = await self._refused(git, tmp_path, "no-such-name")
+
+        assert refused == "'no-such-name' doesn't name a commit in this repository"
+        assert git.calls == [
+            _resolve("no-such-name"),
+            _resolve("no-such-name", quiet=False),
+            _refs_query("no-such-name"),
+        ]
+        assert (
+            "git can't resolve 'no-such-name' (exit 1): fatal: Needed a single revision"
+            in caplog.text
+        )
+
+    @pytest.mark.asyncio
+    async def test_the_start_of_more_than_one_commits_name_is_refused_as_such(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # The web UI's commit field suggests an abbreviated name. A blob's
+        # name starting the same way doesn't count: git looks among commits.
         ambiguous = "error: short object ID abc1 is ambiguous\nhint:   abc1234 commit one"
-        git = _FakeGit(tmp_path, resolves=None, resolve_err=ambiguous)
+        objects = {
+            "abc1234" + "0" * 33: "commit",
+            "abc1999" + "0" * 33: "commit",
+            "abc1777" + "0" * 33: "blob",
+        }
+        git = _FakeGit(tmp_path, resolves=None, resolve_err=ambiguous, objects=objects)
 
-        with (
-            patch("asyncio.create_subprocess_exec", new=git),
-            caplog.at_level(logging.WARNING, logger="sprt_runner.worktree"),
-            pytest.raises(WorktreeError) as caught,
-        ):
-            await resolve_commits(
-                [EngineSpec(engine_id="a", commit="abc1"), EngineSpec(engine_id="b", commit="v1")],
-                repo_root=tmp_path,
-            )
+        with caplog.at_level(logging.WARNING, logger="sprt_runner.worktree"):
+            refused = await self._refused(git, tmp_path, "abc1")
 
-        assert str(caught.value) == "'abc1' doesn't name exactly one commit in this repository"
-        assert git.calls == [_resolve("abc1"), _resolve("abc1", quiet=False)]
+        assert refused == (
+            "'abc1' is the start of more than one commit's name in this repository: give more of it"
+        )
+        assert git.calls == [
+            _resolve("abc1"),
+            _resolve("abc1", quiet=False),
+            ("rev-parse", "--disambiguate=abc1"),
+            *(("cat-file", "-t", name) for name in objects),
+        ]
         assert "short object ID abc1 is ambiguous" in caplog.text
         assert "abc1234 commit one" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_a_name_only_other_objects_names_start_with_names_no_commit(
+        self, tmp_path: Path
+    ) -> None:
+        # Two blobs, say: git looks among commits, and finds none.
+        objects = {"abc1234" + "0" * 33: "blob", "abc1999" + "0" * 33: "tree"}
+        git = _FakeGit(tmp_path, resolves=None, objects=objects)
+
+        refused = await self._refused(git, tmp_path, "abc1")
+
+        assert refused == "'abc1' doesn't name a commit in this repository"
+
+    @pytest.mark.parametrize(
+        ("listed", "hint"),
+        [
+            pytest.param(
+                "refs/remotes/origin/feature-x\n",
+                ", but origin/feature-x does: name that instead",
+                id="one-remote",
+            ),
+            pytest.param(
+                "refs/remotes/origin/feature-x\nrefs/remotes/upstream/feature-x\n",
+                ", but origin/feature-x and upstream/feature-x do: name one of those instead",
+                id="two-remotes",
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_a_branch_only_a_remote_has_is_named_in_the_hint(
+        self, tmp_path: Path, listed: str, hint: str
+    ) -> None:
+        # git worktree add would have made a local branch from it.
+        git = _FakeGit(tmp_path, resolves=None, refs_listed=listed)
+
+        refused = await self._refused(git, tmp_path, "feature-x")
+
+        assert refused == f"'feature-x' doesn't name a commit in this repository{hint}"
+
+    @pytest.mark.parametrize("name", ["main~50", "main@{50}", "HEAD@{50}"])
+    @pytest.mark.asyncio
+    async def test_a_name_whose_suffix_names_no_commit_gets_no_hint(
+        self, tmp_path: Path, name: str
+    ) -> None:
+        # The ref it starts with is there; the rest is what fails, and a
+        # remote's branch of that name would be another commit.
+        listed = "refs/heads/main\nrefs/remotes/origin/main\nrefs/remotes/origin/HEAD\n"
+        git = _FakeGit(tmp_path, resolves=None, refs_listed=listed)
+
+        refused = await self._refused(git, tmp_path, name)
+
+        assert refused == f"'{name}' doesn't name a commit in this repository"
+
+    @pytest.mark.asyncio
+    async def test_a_name_a_local_ref_has_gets_no_hint(self, tmp_path: Path) -> None:
+        # As a tag of that name that names a tree: a remote's branch of that
+        # name is something else.
+        listed = "refs/tags/feature-x\nrefs/remotes/origin/feature-x\n"
+        git = _FakeGit(tmp_path, resolves=None, refs_listed=listed)
+
+        refused = await self._refused(git, tmp_path, "feature-x")
+
+        assert refused == "'feature-x' doesn't name a commit in this repository"
+
+    @pytest.mark.asyncio
+    async def test_a_reflog_entry_past_its_end_names_no_commit(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # git exits 128 for it, not 1, and says why only without --quiet.
+        reason = "fatal: log for 'HEAD' only has 2 entries"
+        git = _FakeGit(
+            tmp_path, resolves=None, resolve_code=128, resolve_quiet_err="", resolve_err=reason
+        )
+
+        with caplog.at_level(logging.WARNING, logger="sprt_runner.worktree"):
+            refused = await self._refused(git, tmp_path, "HEAD@{5}")
+
+        assert refused == "'HEAD@{5}' doesn't name a commit in this repository"
+        # HEAD is there: no remote's branch is looked for.
+        assert git.calls == [
+            _resolve("HEAD@{5}"),
+            _resolve("HEAD@{5}", quiet=False),
+            ("rev-parse", "--git-dir"),
+        ]
+        assert f"git can't resolve 'HEAD@{{5}}' (exit 128): {reason}" in caplog.text
 
     @pytest.mark.parametrize("code", [128, -9])
     @pytest.mark.asyncio
     async def test_a_name_git_cannot_look_up_is_refused_with_gits_reason_in_the_log(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture, code: int
     ) -> None:
-        # As in a repository git won't open, which it says even with --quiet.
+        # As in a repository git won't open, which it says even with --quiet,
+        # or when a signal kills git.
         dubious = "fatal: detected dubious ownership in repository at '/abs/repo'"
-        git = _FakeGit(tmp_path, resolves=None, resolve_code=code, resolve_err=dubious)
+        git = _FakeGit(tmp_path, resolves=None, resolve_code=code, resolve_err=dubious, opens=False)
 
-        with (
-            patch("asyncio.create_subprocess_exec", new=git),
-            caplog.at_level(logging.WARNING, logger="sprt_runner.worktree"),
-            pytest.raises(WorktreeError) as caught,
-        ):
-            await resolve_commits([EngineSpec(engine_id="a", commit="abc123")], repo_root=tmp_path)
+        with caplog.at_level(logging.WARNING, logger="sprt_runner.worktree"):
+            refused = await self._refused(git, tmp_path, "abc123")
 
-        assert str(caught.value) == (
+        assert refused == (
             "git couldn't look up 'abc123' in this repository: the runner's log has its reason"
         )
-        assert git.calls == [RESOLVE]
-        assert dubious in caplog.text
+        opened = [("rev-parse", "--git-dir")] if code > 0 else []
+        assert git.calls == [RESOLVE, _resolve(quiet=False), *opened]
+        assert f"git can't resolve 'abc123' (exit {code}): {dubious}" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_a_git_that_says_nothing_still_leaves_its_exit_code_in_the_log(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        git = _FakeGit(tmp_path, resolves=None, resolve_code=-9)
+
+        with caplog.at_level(logging.WARNING, logger="sprt_runner.worktree"):
+            await self._refused(git, tmp_path, "abc123")
+
+        assert "git can't resolve 'abc123' (exit -9): it said nothing" in caplog.text
 
 
 class TestRemoveWorktrees:
@@ -1797,21 +2577,23 @@ class TestRemoveWorktrees:
     @staticmethod
     def _patch(
         monkeypatch: pytest.MonkeyPatch, problems: dict[Path, object]
-    ) -> tuple[list[tuple[Path, str, RunWorktrees]], list[tuple[Path, bool]]]:
-        checked: list[tuple[Path, str, RunWorktrees]] = []
-        removed: list[tuple[Path, bool]] = []
+    ) -> tuple[list[tuple[Path, str, Collection[str]]], list[tuple[Path, bool, bool]]]:
+        checked: list[tuple[Path, str, Collection[str]]] = []
+        removed: list[tuple[Path, bool, bool]] = []
 
         async def reuse_problem(
-            repo_root: Path, path: Path, wanted: str, worktrees: RunWorktrees
+            repo_root: Path, path: Path, wanted: str, engine_ids: Collection[str]
         ) -> object:
-            checked.append((path, wanted, worktrees))
+            checked.append((path, wanted, engine_ids))
             problem = problems[path]
             if isinstance(problem, Exception):
                 raise problem
             return problem
 
-        async def cleanup(path: Path, *, repo_root: Path, force: bool = True) -> None:
-            removed.append((path, force))
+        async def cleanup(
+            path: Path, *, repo_root: Path, force: bool = True, even_locked: bool = False
+        ) -> None:
+            removed.append((path, force, even_locked))
 
         monkeypatch.setattr(_worktree_mod, "_reuse_problem", reuse_problem)
         monkeypatch.setattr(_worktree_mod, "cleanup_worktree", cleanup)
@@ -1835,25 +2617,115 @@ class TestRemoveWorktrees:
         checked, removed = self._patch(
             monkeypatch, {clean: None, changed: problem, broken: OSError("no git")}
         )
-        worktrees = RunWorktrees(made=[made], reused=[changed, broken, clean])
+        unfinished = tmp_path / ".worktrees" / ("e" * 40)
+        unfinished.mkdir(parents=True)
+        worktrees = RunWorktrees(
+            made=[made, unfinished], reused=[changed, broken, clean], added=[made]
+        )
+        worktrees.plan([EngineSpec("e0", clean.name), EngineSpec("e1", clean.name)])
 
         with caplog.at_level(logging.WARNING, logger="sprt_runner.worktree"):
             await remove_worktrees(worktrees, repo_root=tmp_path)
 
-        # What the run made goes with its build output; what it reused goes
-        # without --force, which git refuses if it changes in between.
-        assert removed == [(made, True), (clean, False)]
+        # What the run made goes with its build output, unless someone has
+        # locked it since git added it; one git didn't finish adding goes
+        # locked too, as git leaves it. What the run reused goes without
+        # --force, which git refuses if it changes in between.
+        assert removed == [(made, True, False), (unfinished, True, True), (clean, False, False)]
         assert [(path, wanted) for path, wanted, _ in checked] == [
             (changed, changed.name),
             (broken, broken.name),
             (clean, clean.name),
         ]
-        assert all(passed is worktrees for _, _, passed in checked)
+        # Ignored files count as build output only where the engines the run
+        # plays at that commit build.
+        assert [set(engines) for _, _, engines in checked] == [set(), set(), {"e0", "e1"}]
         assert (
             f"Leaving {changed}, which this run reused, as it is: it has uncommitted changes "
             "(notes.txt) now. To clear it, commit them on a branch"
         ) in caplog.text
         assert f"Leaving {broken}: couldn't check it again" in caplog.text
+
+
+class TestInterruptedWhileRemoving:
+    """An interrupt, such as Ctrl-C, lets the removals under way finish; a second one ends them.
+
+    git runs in a session of its own, which a terminal's interrupt doesn't
+    reach: only a cancel would end it, part-way through a removal, and leave a
+    worktree that every later run refuses.
+    """
+
+    @staticmethod
+    def _patch(
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> tuple[asyncio.Event, list[Path], list[Path]]:
+        release = asyncio.Event()
+        removed: list[Path] = []
+        ended: list[Path] = []
+
+        async def cleanup(path: Path, **_: object) -> None:
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                ended.append(path)
+                raise
+            removed.append(path)
+
+        monkeypatch.setattr(_worktree_mod, "cleanup_worktree", cleanup)
+        return release, removed, ended
+
+    @pytest.mark.asyncio
+    async def test_the_removals_finish_before_the_interrupt_goes_on(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        release, removed, ended = self._patch(monkeypatch)
+        made = [tmp_path / ".worktrees" / SHA, tmp_path / ".worktrees" / OTHER_SHA]
+        call = asyncio.ensure_future(remove_worktrees(RunWorktrees(made=made), repo_root=tmp_path))
+        await _started(call)
+
+        call.cancel()
+        await _started(call)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(call, 2.0)
+
+        assert removed == made
+        assert ended == []
+
+    @pytest.mark.asyncio
+    async def test_a_second_interrupt_ends_them(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _, removed, ended = self._patch(monkeypatch)
+        made = [tmp_path / ".worktrees" / SHA]
+        call = asyncio.ensure_future(remove_worktrees(RunWorktrees(made=made), repo_root=tmp_path))
+        await _started(call)
+        call.cancel()
+        await _started(call)
+
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(call, 2.0)
+
+        assert removed == []
+        assert ended == made
+
+    @pytest.mark.asyncio
+    async def test_a_removal_that_outlasts_the_time_limit_is_ended(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(_worktree_mod, "_FINISH_REMOVING_S", 0.05)
+        _, removed, ended = self._patch(monkeypatch)
+        made = [tmp_path / ".worktrees" / SHA]
+        call = asyncio.ensure_future(remove_worktrees(RunWorktrees(made=made), repo_root=tmp_path))
+        await _started(call)
+
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(call, 2.0)
+
+        assert removed == []
+        assert ended == made
 
 
 class TestRemoveWorktreesThatHaveGone:
@@ -1962,11 +2834,19 @@ class TestResolveEnginePath:
             await resolve_engine_path(spec, repo_root=tmp_path, worktrees=RunWorktrees())
 
     @pytest.mark.asyncio
-    async def test_missing_registry(self, tmp_path: Path) -> None:
-        """Missing engines.json should raise WorktreeError."""
+    async def test_missing_registry(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+        """Missing engines.json should raise WorktreeError, whose message names no path."""
         spec = EngineSpec(engine_id="test", commit=None)
-        with pytest.raises(WorktreeError, match="Cannot read registry"):
+        with (
+            caplog.at_level(logging.WARNING, logger="sprt_runner.worktree"),
+            pytest.raises(WorktreeError) as caught,
+        ):
             await resolve_engine_path(spec, repo_root=tmp_path, worktrees=RunWorktrees())
+
+        assert str(caught.value) == (
+            "the repository's engines.json can't be read: the runner's log says why"
+        )
+        assert str(tmp_path / "engines.json") in caplog.text
 
     @pytest.mark.asyncio
     async def test_resolve_with_commit_creates_worktree(self, tmp_path: Path) -> None:
@@ -2069,7 +2949,7 @@ class TestResolveEnginePath:
     async def test_no_fallback_without_commit(self, tmp_path: Path) -> None:
         """Without a commit, missing engines.json should still raise."""
         spec = EngineSpec(engine_id="test", commit=None)
-        with pytest.raises(WorktreeError, match="Cannot read registry"):
+        with pytest.raises(WorktreeError, match=r"the repository's engines\.json can't be read"):
             await resolve_engine_path(spec, repo_root=tmp_path, worktrees=RunWorktrees())
 
 
@@ -2093,6 +2973,7 @@ class TestCleanupWorktree:
             mock_exec.return_value = mock_process
             await cleanup_worktree(worktree_path, repo_root=tmp_path)
 
+            # Given once, --force leaves a worktree someone locked.
             mock_exec.assert_called_once_with(
                 "git",
                 "worktree",
@@ -2104,9 +2985,31 @@ class TestCleanupWorktree:
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                process_group=0,
+                start_new_session=True,
             )
             assert "GIT_DIR" not in mock_exec.call_args.kwargs["env"]
+
+    @pytest.mark.asyncio
+    async def test_a_worktree_git_was_stopped_adding_is_removed_though_locked(
+        self, tmp_path: Path
+    ) -> None:
+        # git locks a worktree as it adds it ("initializing"), and unlocks it
+        # once it's done. Given twice, --force removes it locked.
+        worktree_path = tmp_path / ".worktrees" / "abc123"
+        worktree_path.mkdir(parents=True, exist_ok=True)
+
+        mock_process = AsyncMock()
+        mock_process.returncode = 0
+        mock_process.communicate = AsyncMock(return_value=(b"", b""))
+
+        with patch("asyncio.create_subprocess_exec", new_callable=AsyncMock) as mock_exec:
+            mock_exec.return_value = mock_process
+            await cleanup_worktree(worktree_path, repo_root=tmp_path, even_locked=True)
+
+        assert mock_exec.call_args.args == (
+            *("git", "worktree", "remove", "--force", "--force"),
+            str(worktree_path),
+        )
 
     @pytest.mark.asyncio
     async def test_without_force_git_may_refuse(self, tmp_path: Path) -> None:

@@ -790,9 +790,11 @@ async def run_sprt(config: RunConfig) -> None:
     clean checkout. A ``.worktrees/<sha>`` it refuses to reuse stops the
     run and is left as it was.
 
-    On ``SIGTERM``, or ``SIGHUP`` unless the run started out ignoring it, the
-    current asyncio task is cancelled, which triggers graceful worker
-    termination inside ``_run_sprt_inner``.
+    On ``SIGTERM``, and on ``SIGHUP`` and ``SIGINT`` unless the run started
+    out ignoring them, the current asyncio task is cancelled, which triggers
+    graceful worker termination inside ``_run_sprt_inner``. The handlers stay
+    until the run's worktrees are removed, where the first signal lets the
+    removals finish, and a second ends them (see ``remove_worktrees``).
 
     Args:
         config: Run configuration.
@@ -808,6 +810,9 @@ async def run_sprt(config: RunConfig) -> None:
             or a full round of worker deaths or of failed games. It's raised
             after the error is printed and after the workers and worktrees
             are cleaned up.
+        KeyboardInterrupt: If SIGINT cancelled the run, once it has cleaned
+            up, as ``asyncio.run`` would raise it: Ctrl-C ends the run as it
+            ends any program, and ``main()`` exits 130.
     """
     # main() refuses these with an error line. A caller that builds its own
     # config would otherwise get a run that never ends.
@@ -820,23 +825,30 @@ async def run_sprt(config: RunConfig) -> None:
     if config.seed is not None and config.seed < 0:
         raise ValueError(f"seed must not be negative, got {config.seed}")
 
-    # SIGTERM cancels the task, which triggers the same graceful shutdown path
-    # as SIGINT (KeyboardInterrupt → CancelledError). So does SIGHUP. A
-    # terminal that hangs up sends it to the runner's process group, which no
-    # longer holds the workers (#209), so without a handler the runner would
-    # die without its cleanup and leave every worker to play out its game. A
-    # run started out ignoring SIGHUP, as under nohup, goes on ignoring it.
+    # SIGTERM cancels the task, which triggers the graceful shutdown path. So
+    # does SIGHUP. A terminal that hangs up sends it to the runner's process
+    # group, which no longer holds the workers, each of which leads a group of
+    # its own, so without a handler the runner would die without its cleanup
+    # and leave every worker to play out its game. So does SIGINT, which
+    # asyncio.run would otherwise handle, cancelling the task once and raising
+    # KeyboardInterrupt on the next: then a Ctrl-C during the cleanup, after
+    # one that stopped the run, would end git part-way through a removal. A
+    # run started out ignoring SIGHUP, as under nohup, or SIGINT, as a shell
+    # starts a background job, goes on ignoring it.
     loop = asyncio.get_running_loop()
     current_task = asyncio.current_task()
+    received: list[signal.Signals] = []
 
     def _cancel_on_signal(sig: signal.Signals) -> None:
         logger.info("Received %s — cancelling SPRT task", sig.name)
+        received.append(sig)
         if current_task is not None:
             current_task.cancel()
 
     handled = [signal.SIGTERM]
-    if signal.getsignal(signal.SIGHUP) is not signal.SIG_IGN:
-        handled.append(signal.SIGHUP)
+    for optional in (signal.SIGHUP, signal.SIGINT):
+        if signal.getsignal(optional) is not signal.SIG_IGN:
+            handled.append(optional)
     registered: list[signal.Signals] = []
     try:
         for sig in handled:
@@ -855,12 +867,19 @@ async def run_sprt(config: RunConfig) -> None:
     worktrees = RunWorktrees()
 
     try:
-        await _run_sprt_inner(config, base_spec, test_spec, worktrees)
-    finally:
-        for sig in registered:
-            loop.remove_signal_handler(sig)
-        if not config.keep_worktrees:
-            await remove_worktrees(worktrees, repo_root=config.repo_root)
+        try:
+            await _run_sprt_inner(config, base_spec, test_spec, worktrees)
+        finally:
+            try:
+                if not config.keep_worktrees:
+                    await remove_worktrees(worktrees, repo_root=config.repo_root)
+            finally:
+                for sig in registered:
+                    loop.remove_signal_handler(sig)
+    except asyncio.CancelledError:
+        if signal.SIGINT in received:
+            raise KeyboardInterrupt from None
+        raise
 
 
 async def _run_sprt_inner(
@@ -882,10 +901,13 @@ async def _run_sprt_inner(
     """
     try:
         # Both commits are resolved before either is checked out, so a name
-        # that doesn't resolve stops the run before anything is built.
+        # that doesn't resolve stops the run before anything is built. The
+        # engines played at each commit are noted first, since base and test
+        # can share a worktree, whose build output is in either's directory.
         base_spec, test_spec = await resolve_commits(
             (base_spec, test_spec), repo_root=config.repo_root
         )
+        worktrees.plan((base_spec, test_spec))
         base_run, base_dir = await resolve_engine_path(
             base_spec, repo_root=config.repo_root, worktrees=worktrees
         )
@@ -1485,7 +1507,7 @@ def main() -> None:
         # The run has already printed why it stopped, as its last line.
         sys.exit(1)
     except KeyboardInterrupt:
-        # asyncio.run() re-raises KeyboardInterrupt after cancelling the task.
+        # run_sprt raises it once SIGINT has cancelled it and it has cleaned up.
         sys.exit(130)
     except asyncio.CancelledError:
         # SIGTERM handler cancels the task; asyncio.run() propagates CancelledError.

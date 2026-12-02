@@ -21,13 +21,28 @@ _STARTING_ENVIRONMENT = dict(os.environ)
 _GIT_CONFIG_VARIABLE = re.compile(r"GIT_CONFIG_(COUNT|PARAMETERS|KEY_[0-9]+|VALUE_[0-9]+)")
 
 
+@pytest.fixture(scope="session")
+def neutral_git_config(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A global git config that reads no global excludes or attributes file.
+
+    Without one, git reads ``git/ignore`` and ``git/attributes`` under
+    ``XDG_CONFIG_HOME``, or ``~/.config``, whatever ``GIT_CONFIG_GLOBAL``
+    names. ``XDG_CONFIG_HOME`` itself stays, since other tools read their
+    config there, as uv does its package index.
+    """
+    path = tmp_path_factory.mktemp("git") / "config"
+    path.write_text("[core]\n\texcludesFile = /dev/null\n\tattributesFile = /dev/null\n")
+    return path
+
+
 @pytest.fixture(autouse=True)
-def no_git_repository_variables(monkeypatch: pytest.MonkeyPatch) -> None:
+def no_git_repository_variables(monkeypatch: pytest.MonkeyPatch, neutral_git_config: Path) -> None:
     """Run every test without the variables that point git at another repository.
 
     Nor with the developer's own git config, whose hooks, filesystem monitor
-    or excludes file would otherwise reach the throwaway repositories, nor
-    with their ceiling, which the runner passes on to git in the repository.
+    or excludes file would otherwise reach the throwaway repositories (see
+    ``neutral_git_config``), nor with their ceiling, which the runner passes
+    on to git in the repository.
     """
     for name in list(os.environ):
         if (
@@ -36,7 +51,7 @@ def no_git_repository_variables(monkeypatch: pytest.MonkeyPatch) -> None:
             or _GIT_CONFIG_VARIABLE.fullmatch(name)
         ):
             monkeypatch.delenv(name)
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(neutral_git_config))
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
 
 

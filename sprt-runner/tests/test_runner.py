@@ -13,6 +13,7 @@ import re
 import secrets
 import shlex
 import signal
+import threading
 import time
 from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
@@ -2173,10 +2174,10 @@ class TestHangup:
     async def test_a_finished_run_leaves_no_signal_handler_behind(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """No SIGTERM or SIGHUP handler is left on the caller's loop.
+        """No SIGTERM, SIGHUP or SIGINT handler is left on the caller's loop.
 
         SIGHUP is back at its default, where asyncio leaves a signal it
-        handled, rather than ignored.
+        handled, rather than ignored, and SIGINT at Python's.
         """
         old_sighup = signal.signal(signal.SIGHUP, signal.SIG_DFL)
         try:
@@ -2188,9 +2189,173 @@ class TestHangup:
             loop = asyncio.get_running_loop()
             assert loop.remove_signal_handler(signal.SIGTERM) is False
             assert loop.remove_signal_handler(signal.SIGHUP) is False
+            assert loop.remove_signal_handler(signal.SIGINT) is False
             assert signal.getsignal(signal.SIGHUP) is signal.SIG_DFL
+            assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
         finally:
             signal.signal(signal.SIGHUP, old_sighup)
+
+
+class _Interrupter(threading.Thread):
+    """Sends SIGINT to this process at each of ``moments``, once the run handles SIGINT.
+
+    Each moment is a callable that turns true when the signal is due. The
+    signal goes only while something other than Python's own handler handles
+    it, so a run that doesn't fails its test, rather than interrupting
+    pytest. Nothing more is sent once a moment hasn't come within 10 s.
+
+    Attributes:
+        sent: How many were sent.
+    """
+
+    def __init__(self, *moments: Callable[[], bool]) -> None:
+        super().__init__(daemon=True)
+        self.sent = 0
+        self._moments = moments
+
+    def run(self) -> None:
+        for moment in self._moments:
+            deadline = time.monotonic() + 10
+            while not moment():
+                if time.monotonic() > deadline:
+                    return
+                time.sleep(0.01)
+            if signal.getsignal(signal.SIGINT) is signal.default_int_handler:
+                return
+            os.kill(os.getpid(), signal.SIGINT)
+            self.sent += 1
+
+
+class TestInterrupt:
+    """SIGINT, as Ctrl-C sends it, cancels a run as SIGTERM does, and ends it as KeyboardInterrupt.
+
+    The run handles SIGINT itself, rather than leave it to asyncio.run, so
+    that each one is a cancel, through the removal of its worktrees too:
+    there, the first lets the removals finish, and a second ends them (see
+    ``remove_worktrees``). Left to asyncio.run, a Ctrl-C there after one that
+    stopped the run would end git part-way through a removal. main() exits
+    130 for a KeyboardInterrupt. The tests run the run as main() does, with
+    asyncio.run, since a KeyboardInterrupt ends any loop it's raised in.
+    """
+
+    @staticmethod
+    def _patch(monkeypatch: pytest.MonkeyPatch, made: Path) -> tuple[list[str], threading.Event]:
+        """Workers that play on, a worktree the run made, and a removal that takes 0.5 s."""
+        _ScriptedFakeProcess.reset([], default="play_forever")
+        _patch_engines(monkeypatch, _ScriptedFakeProcess)
+
+        async def _resolve(
+            spec: object, *, repo_root: Path, worktrees: RunWorktrees
+        ) -> tuple[str, Path]:
+            if made not in worktrees.made:
+                worktrees.made.append(made)
+            return "engine_cmd", Path("/fake/dir")
+
+        monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _resolve)
+        removal: list[str] = []
+        removing = threading.Event()
+
+        async def _cleanup(path: Path, **_: object) -> None:
+            removing.set()
+            try:
+                await asyncio.sleep(0.5)
+            except asyncio.CancelledError:
+                removal.append("ended")
+                raise
+            removal.append("finished")
+
+        monkeypatch.setattr("sprt_runner.worktree.cleanup_worktree", _cleanup)
+        return removal, removing
+
+    def test_one_sigint_stops_the_run_as_an_interrupt(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    ) -> None:
+        removal, _ = self._patch(monkeypatch, tmp_path / ".worktrees" / "made")
+        interrupter = _Interrupter(lambda: len(_ScriptedFakeProcess.instances) >= 2)
+        interrupter.start()
+
+        with pytest.raises(KeyboardInterrupt):
+            asyncio.run(_run_within(_quick_config(concurrency=2), 10.0, monkeypatch))
+        interrupter.join(timeout=10)
+
+        assert interrupter.sent == 1
+        assert removal == ["finished"]
+        messages = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line]
+        assert messages[-1]["type"] == "interrupted"
+
+    def test_a_second_sigint_during_the_cleanup_lets_the_removals_finish(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        # As when someone presses Ctrl-C again while the run cleans up.
+        removal, removing = self._patch(monkeypatch, tmp_path / ".worktrees" / "made")
+        interrupter = _Interrupter(
+            lambda: len(_ScriptedFakeProcess.instances) >= 2, removing.is_set
+        )
+        interrupter.start()
+
+        with pytest.raises(KeyboardInterrupt):
+            asyncio.run(_run_within(_quick_config(concurrency=2), 10.0, monkeypatch))
+        interrupter.join(timeout=10)
+
+        assert interrupter.sent == 2
+        assert removal == ["finished"]
+
+    def test_a_third_ends_them(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # Sent once the second has reached the removal: asyncio makes one
+        # cancel of two that come before the task runs again.
+        removal, removing = self._patch(monkeypatch, tmp_path / ".worktrees" / "made")
+        interrupter = _Interrupter(
+            lambda: len(_ScriptedFakeProcess.instances) >= 2,
+            removing.is_set,
+            lambda: "interrupt again to stop at once" in caplog.text,
+        )
+        interrupter.start()
+
+        with (
+            caplog.at_level(logging.WARNING, logger="sprt_runner.worktree"),
+            pytest.raises(KeyboardInterrupt),
+        ):
+            asyncio.run(_run_within(_quick_config(concurrency=2), 10.0, monkeypatch))
+        interrupter.join(timeout=10)
+
+        assert interrupter.sent == 3
+        assert removal == ["ended"]
+
+    @pytest.mark.asyncio
+    async def test_a_run_started_ignoring_sigint_plays_on_through_one(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """As a shell starts a background job: SIGINT stays ignored, so Ctrl-C changes nothing.
+
+        The signal is sent only while it's still ignored and the run is still
+        going, so a run that took SIGINT over fails here instead of
+        interrupting pytest with it.
+        """
+        old_sigint = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        _ScriptedFakeProcess.reset([], default="play_forever")
+        _patch_engines(monkeypatch, _ScriptedFakeProcess)
+        run = asyncio.create_task(run_sprt(_quick_config(concurrency=2)))
+        try:
+            deadline = time.monotonic() + 5
+            while len(_ScriptedFakeProcess.instances) < 2:
+                assert time.monotonic() < deadline, "the run didn't start two workers within 5 s"
+                await asyncio.sleep(0.01)
+            assert signal.getsignal(signal.SIGINT) is signal.SIG_IGN
+
+            os.kill(os.getpid(), signal.SIGINT)
+            await asyncio.sleep(0.2)
+
+            assert not run.done()
+        finally:
+            if not run.done():
+                run.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await run
+            after = signal.getsignal(signal.SIGINT)
+            signal.signal(signal.SIGINT, old_sigint)
+        assert after is signal.SIG_IGN
 
 
 class TestFailedGames:
@@ -4941,9 +5106,11 @@ class TestWorktreeCleanupAfterSprt:
 
     @staticmethod
     def _config(root: Path, **changes: object) -> RunConfig:
+        # The test spec names its commit in full, as the fake git resolves
+        # it: a cleanup made from the specs would aim at its worktree.
         config = RunConfig(
             base="base-engine",
-            test="test-engine:abc123",
+            test=f"test-engine:{_GitUnderTheRun.SHA}",
             time_control=FixedTimeControl(movetime_ms=100),
             elo0=0.0,
             elo1=500.0,
@@ -4990,14 +5157,16 @@ class TestWorktreeCleanupAfterSprt:
 
         await run_sprt(self._config(tmp_path))
 
-        assert git.removed == [("--force", str(made))]
-        # Both commits were resolved first, and base and test share the
-        # run's worktrees, so a commit they share is made once.
+        assert git.removed == [("--force", "--force", str(made))]
+        # Engine resolution saw the test spec's commit resolved, and both
+        # specs shared the run's worktrees, which noted the engine played
+        # at that commit.
         assert [spec for spec, _ in seen] == [
             EngineSpec(engine_id="base-engine", commit=None),
             EngineSpec(engine_id="test-engine", commit=_GitUnderTheRun.SHA),
         ]
         assert seen[0][1] is seen[1][1]
+        assert seen[0][1].engines == {_GitUnderTheRun.SHA: {"test-engine"}}
 
     @pytest.mark.asyncio
     async def test_keep_worktrees_skips_cleanup(
@@ -5039,7 +5208,7 @@ class TestWorktreeCleanupAfterSprt:
         with pytest.raises(RunAbortedError):
             await run_sprt(self._config(tmp_path))
 
-        assert git.removed == [("--force", str(made))]
+        assert git.removed == [("--force", "--force", str(made))]
 
     @pytest.mark.asyncio
     async def test_a_refused_worktree_is_left_alone(
