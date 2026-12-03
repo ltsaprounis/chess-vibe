@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import fcntl
 import hashlib
 import itertools
 import json
@@ -866,6 +867,18 @@ def _git(root: Path, *args: str) -> str:
         timeout=30,
         check=True,
     ).stdout
+
+
+def _held(path: Path) -> bool:
+    """Whether something holds ``path`` locked, as a run's removal holds a git directory."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
+    return False
 
 
 def _registered(root: Path) -> dict[Path, list[str]]:
@@ -2731,22 +2744,184 @@ class TestCancelledWhileCheckingOut:
             time.sleep(0.1)
 
     @staticmethod
-    def _slow_to_remove(tmp_path: Path, delay_s: float) -> dict[str, str]:
-        """The environment for a run whose git waits ``delay_s`` before it removes a worktree.
+    def _slow_to_remove(
+        tmp_path: Path, delay_s: float = 0, *, begun: bool = False, until: Path | None = None
+    ) -> dict[str, str]:
+        """The environment for a run whose git waits before it removes a worktree.
 
-        So the removal is still under way when the runner stops waiting for
-        it, however fast git would be.
+        It waits ``delay_s``, or, given ``until``, until that file is there,
+        for up to 60 s: so the removal is still under way when the runner
+        stops waiting for it, however fast git would be. ``begun``, it first
+        deletes the worktree's .gitignore and the engine's notes.txt, as git
+        would have begun to.
         """
         bin_dir = tmp_path / "slow-git"
         bin_dir.mkdir()
         real = shlex.quote(shutil.which("git") or "git")
+        begin = (
+            'for path; do :; done; rm -f -- "$path/.gitignore" "$path/engines/scripted/notes.txt"; '
+            if begun
+            else ""
+        )
+        wait = (
+            f"n=0; while [ ! -e {shlex.quote(str(until))} ] && [ $n -lt 1200 ]; do "
+            "sleep 0.05; n=$((n + 1)); done"
+            if until is not None
+            else f"sleep {delay_s}"
+        )
         (bin_dir / "git").write_text(
             "#!/bin/sh\n"
-            f'case " $* " in *" worktree remove "*) sleep {delay_s};; esac\n'
+            f'case " $* " in *" worktree remove "*) {begin}{wait};; esac\n'
             f'exec {real} "$@"\n'
         )
         (bin_dir / "git").chmod(0o755)
         return {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
+
+    def _stopped_twice(self, root: Path, spec: str, log: Path, env: dict[str, str]) -> int:
+        """Run ``spec`` against itself, Ctrl-C it once it removes its worktree, then again.
+
+        Returns its exit code.
+        """
+        with log.open("w") as stderr:
+            proc = subprocess.Popen(
+                [
+                    *(sys.executable, "-m", "sprt_runner", "run"),
+                    *("--base", spec, "--test", spec, *self._ARGS),
+                ],
+                cwd=root,
+                stdout=subprocess.DEVNULL,
+                stderr=stderr,
+                start_new_session=True,
+                env=env,
+            )
+        try:
+            self._until(proc, log, "Removing worktree at")
+            proc.send_signal(signal.SIGINT)
+            self._until(proc, log, "Finishing the removal of this run's worktrees first")
+            proc.send_signal(signal.SIGINT)
+            try:
+                return proc.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                pytest.fail("the runner was still running 60 s after the second SIGINT")
+        finally:
+            _kill_session(proc.pid)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=10)
+
+    @pytest.mark.parametrize("begun", [False, True], ids=["not-begun", "begun"])
+    def test_a_run_at_the_commit_while_git_removes_its_worktree_is_told_to_wait(
+        self, worktree_repo: tuple[Path, str], tmp_path: Path, begun: bool
+    ) -> None:
+        # A run stopped with two Ctrl-Cs, then the same run at once. Before
+        # git begins deleting, what it has yet to remove reads as a clean
+        # checkout, which git would delete under the new run; once it has
+        # begun, what it deleted reads as someone's changes, and the advice
+        # for those, once git has deleted the worktree's .git, acts on the
+        # repository. git waits here until the second run has been looked
+        # at, having deleted two files if it has begun.
+        root, commit = worktree_repo
+        spec = f"scripted:{commit}"
+        tree = root / ".worktrees" / commit
+        first = tmp_path / "first.log"
+        go = tmp_path / "go"
+
+        try:
+            code = self._stopped_twice(
+                root, spec, first, self._slow_to_remove(tmp_path, begun=begun, until=go)
+            )
+
+            assert code == 130
+            deadline = time.monotonic() + 10
+            while begun and (tree / "engines" / "scripted" / "notes.txt").exists():
+                assert time.monotonic() < deadline, "the stand-in git didn't begin within 10 s"
+                time.sleep(0.05)
+            second = tmp_path / "second.log"
+            again, messages = _run_cli(
+                root, 60, *("--base", spec, "--test", spec, *self._ARGS), log=second
+            )
+            assert again == 1, messages
+            assert [m for m in messages if m["type"] in ("game_result", "complete")] == []
+            assert messages[-1] == {
+                "type": "error",
+                "message": (
+                    f"Failed to resolve engines: git is still removing the worktree directory "
+                    f"for commit {commit}, for another run: start this run again once it's done"
+                ),
+            }
+            said = second.read_text()
+            assert f"Not using {tree}: git is still removing it, for another run" in said
+            assert "switch -c" not in said
+            assert (
+                f"git goes on removing {tree} by itself, and a run at that commit is refused "
+                "until it's done"
+            ) in first.read_text()
+        finally:
+            go.touch()
+        self._removed_by_itself(root, commit, 30)
+        third, messages = _run_cli(root, 60, *("--base", spec, "--test", spec, *self._ARGS))
+        assert third == 0, messages
+
+    @pytest.mark.parametrize("stopped", [False, True], ids=["waited-for", "stopped"])
+    def test_a_removal_git_refuses_leaves_nothing_that_refuses_a_later_run(
+        self, worktree_repo: tuple[Path, str], tmp_path: Path, stopped: bool
+    ) -> None:
+        # Someone locks the worktree as the run starts to remove it, and git
+        # refuses. Whether the run still waits for git or not, nothing holds
+        # the worktree's git directory once git is done, and the next run at
+        # that commit is refused for the lock, as anyone's locked worktree
+        # is, not as one git is removing. Until then, the git directory is
+        # held, though the run has gone.
+        root, commit = worktree_repo
+        spec = f"scripted:{commit}"
+        tree = root / ".worktrees" / commit
+        git_dir = root / ".git" / "worktrees" / commit
+        first = tmp_path / "first.log"
+        go = tmp_path / "go"
+        env = self._slow_to_remove(tmp_path, until=go)
+        with first.open("w") as stderr:
+            proc = subprocess.Popen(
+                [
+                    *(sys.executable, "-m", "sprt_runner", "run"),
+                    *("--base", spec, "--test", spec, *self._ARGS),
+                ],
+                cwd=root,
+                stdout=subprocess.DEVNULL,
+                stderr=stderr,
+                start_new_session=True,
+                env=env,
+            )
+        try:
+            self._until(proc, first, "Removing worktree at")
+            _git(root, "worktree", "lock", "--reason", "someone's", str(tree))
+            if stopped:
+                proc.send_signal(signal.SIGINT)
+                self._until(proc, first, "Finishing the removal of this run's worktrees first")
+                proc.send_signal(signal.SIGINT)
+                assert proc.wait(timeout=60) == 130
+                assert _held(git_dir)
+            go.touch()
+            try:
+                code = proc.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                pytest.fail("the runner was still running 60 s on")
+        finally:
+            go.touch()
+            _kill_session(proc.pid)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=10)
+
+        assert code == (130 if stopped else 0)
+        deadline = time.monotonic() + 30
+        while _held(git_dir):
+            assert time.monotonic() < deadline, "its git directory was still held 30 s on"
+            time.sleep(0.05)
+        assert stopped or "cannot remove a locked working tree" in first.read_text()
+        again, messages = _run_cli(root, 60, *("--base", spec, "--test", spec, *self._ARGS))
+        assert again == 1, messages
+        assert f"the worktree directory for commit {commit} already exists, but it's locked" in (
+            str(messages[-1]["message"])
+        )
+        assert tree.exists()
 
     def test_a_registration_whose_directory_is_gone_is_not_named_when_the_wait_stops(
         self, worktree_repo: tuple[Path, str], tmp_path: Path
@@ -2797,8 +2972,8 @@ class TestCancelledWhileCheckingOut:
         assert code == 130
         stop = next(line for line in log.read_text().splitlines() if "Stopped waiting" in line)
         assert stop.endswith(
-            f"after another interrupt. git goes on removing {made} by itself: a run at that "
-            "commit should wait until it's done"
+            f"after another interrupt. git goes on removing {made} by itself, and a run at that "
+            "commit is refused until it's done"
         )
         assert mine in _git(root, "rev-list", "--walk-reflogs", f"worktrees/{test}/HEAD", "--")
         deadline = time.monotonic() + 30

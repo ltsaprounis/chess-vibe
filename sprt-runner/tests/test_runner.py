@@ -5466,7 +5466,12 @@ class _GitUnderTheRun:
         raise AssertionError(f"unexpected git call: {argv}")
 
     async def remove(
-        self, argv: Sequence[str], *, cwd: Path, env: Mapping[str, str]
+        self,
+        argv: Sequence[str],
+        *,
+        cwd: Path,
+        env: Mapping[str, str],
+        holding: Sequence[int] = (),
     ) -> tuple[int, str]:
         assert tuple(argv[:3]) == ("git", "worktree", "remove"), argv
         self.removed.append(tuple(argv[3:]))

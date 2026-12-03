@@ -44,16 +44,20 @@ Scope and boundaries:
   Ctrl-\, which skip the cleanup. After SIGINT, SIGTERM or SIGHUP the
   removals get up to 30 s; another Ctrl-C, or that limit, stops the
   wait: git finishes the removal under way by itself, and any not yet
-  started are left. git and engine builds lead sessions of their own,
-  with no terminal, whose process groups a cancel ends first, except
-  git's removal of a worktree, which a cancel never ends: ended
-  part-way, it would leave a worktree every later run refuses. A child
-  that leaves its group, as with setsid, is beyond that, and can still
-  write into a worktree after it's removed. A worktree the run made is
-  removed with whatever is in it, a commit made there included, unless
-  someone locked it during the run. A `.worktrees/<sha>` the run refused
-  to reuse, or one it reused that's no longer a clean checkout, is never
-  touched: it could be someone's work.
+  started are left. Until git has deleted the worktree, a run at that
+  commit is refused, wherever the removal could lock the worktree's git
+  directory, which a process running git holds for as long as git runs;
+  where it couldn't, the log says such a run should wait. git and engine
+  builds run in sessions of their own, with no terminal, whose process
+  groups a cancel ends first, except git's removal of a worktree, which
+  a cancel never ends: ended part-way, it would leave a worktree every
+  later run refuses. A child that leaves its group, as with setsid, is
+  beyond that, and can still write into a worktree after it's removed. A
+  worktree the run made is removed with whatever is in it, a commit made
+  there included, unless someone locked it during the run. A
+  `.worktrees/<sha>` the run refused to reuse, or one it reused that's
+  no longer a clean checkout, is never touched: it could be someone's
+  work.
 - New dependencies need an exact `==` pin in
   `sprt-runner/pyproject.toml` (lockfiles are gitignored).
 

@@ -14,20 +14,24 @@ where it is and how to clear it. At its end the run removes only the
 worktrees it made or reused, which ``RunWorktrees`` keeps track of, and a
 reused one only while it's still a clean checkout (see ``remove_worktrees``).
 
-git, and an engine's build, each lead a session of their own, with no
+git, and an engine's build, each run in a session of their own, with no
 terminal. If the run is cancelled while one is at work, its process group is
 ended before the cancel goes on (see ``_run_in_group``), except git's
 removal of a worktree, which a cancel never ends: ended part-way, it would
 leave a worktree every later run refuses. The removals get up to
 ``_FINISH_REMOVING_S`` once a signal has stopped the run, or once one comes
 while they run; another Ctrl-C, or that limit, stops the wait, and git
-finishes the removal under way by itself (see ``remove_worktrees``).
+finishes the removal under way by itself (see ``remove_worktrees``). Until
+git has deleted the worktree, the lock on its git directory that the
+removal holds, where it can take one, refuses a run at that commit (see
+``cleanup_worktree``).
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import fcntl
 import functools
 import logging
 import os
@@ -36,12 +40,14 @@ import shlex
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
-from collections.abc import Mapping, Sequence
+import time
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import IO, NoReturn
+from typing import IO
 
 from shared.engine_registry import EngineEntry, EngineRegistryError, load_registry
 
@@ -99,6 +105,23 @@ _EXIT_RECORDED_S = 0.5
 # the removal under way by itself, and the rest are left (see
 # remove_worktrees).
 _FINISH_REMOVING_S = 30.0
+
+# Runs what it's given with no descriptor but the standard three, holding
+# those it was handed until that exits, and exits with its code, nonzero if
+# a signal ended it. SIGINT, SIGTERM and SIGHUP end neither it nor, through
+# it, what it runs, which gets them as it was given them: its command line
+# has the runner's interpreter in it, which `pkill -f` may look for. Not a
+# shell: dash, /bin/sh on Debian and Ubuntu, reads a redirection that would
+# close a descriptor above 9 as an argument, and one that closes stdout.
+_HOLDER = (
+    "import signal, subprocess, sys\n"
+    "stops = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)\n"
+    "given = [(s, signal.signal(s, signal.SIG_IGN)) for s in stops]\n"
+    "def as_given():\n"
+    "    for s, h in given:\n"
+    "        signal.signal(s, h)\n"
+    "sys.exit(subprocess.call(sys.argv[1:], preexec_fn=as_given))\n"
+)
 
 
 class WorktreeError(Exception):
@@ -350,9 +373,9 @@ async def _run_in_group(
 
 
 async def _run_to_its_end(
-    argv: Sequence[str], *, cwd: Path, env: Mapping[str, str]
+    argv: Sequence[str], *, cwd: Path, env: Mapping[str, str], holding: Sequence[int] = ()
 ) -> tuple[int, str]:
-    """Run ``argv`` in ``cwd``, leading a session of its own, and return its exit code and stderr.
+    """Run ``argv`` in ``cwd``, in a session of its own, and return its exit code and stderr.
 
     Unlike ``_run_in_group``, a cancel only stops the wait: what it runs
     goes on to its end by itself, as git's removal of a worktree must, which
@@ -363,8 +386,15 @@ async def _run_to_its_end(
     run has gone, where a write to a pipe no one reads would end it; without
     one, as with a full temporary directory, what it says is lost, which
     what's returned says, but it still runs. A thread then waits for it, so
-    that it's reaped. It has no terminal, and reads nothing.
+    that it's reaped. The descriptors in ``holding``, with the lock on what
+    each is open on, go to a process that runs it with them closed, and
+    waits for it (see ``_HOLDER``): so they're held until it exits, whatever
+    the run does, and nothing it starts, as a daemon git may, holds them on
+    after that (see ``_lock_removal``). It has no terminal, and reads
+    nothing.
     """
+    if holding:
+        argv = (sys.executable, "-I", "-c", _HOLDER, *argv)
     with contextlib.ExitStack() as files:
         try:
             said: IO[bytes] | None = files.enter_context(tempfile.TemporaryFile())
@@ -378,6 +408,7 @@ async def _run_to_its_end(
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL if said is None else said,
             start_new_session=True,
+            pass_fds=tuple(holding),
         )
         try:
             while (code := process.poll()) is None:
@@ -499,10 +530,14 @@ def _is_link(path: Path) -> bool:
 
 
 def _same_file(one: Path, other: Path) -> bool:
-    """Whether ``one`` and ``other`` are the same file; False if either is missing."""
+    """Whether ``one`` and ``other`` are the same file; False if either is missing.
+
+    Or if either names what no path can be, as with a NUL in a name read
+    from a damaged gitdir file.
+    """
     try:
         return one.samefile(other)
-    except OSError:
+    except (OSError, ValueError):
         return False
 
 
@@ -999,11 +1034,15 @@ class _Problem:
             commands and none of git's own words.
         advice: For the log: how to clear it.
         detail: For the log too: the files the reason means, if any.
+        under_way: Whether it's that git is removing it, for another run:
+            no one's work, which git means to delete (see
+            ``_being_removed``).
     """
 
     reason: str
     advice: str
     detail: str = ""
+    under_way: bool = False
 
 
 # How to clear a directory that holds no worktree of this repository.
@@ -1101,12 +1140,8 @@ def _git_dirs(worktrees_dir: Path) -> list[Path]:
     return sorted(entry for entry in entries if _is_dir(entry))
 
 
-def _named_by(git_file: Path, worktrees_dir: Path) -> str | None:
-    """The name of the git directory in ``worktrees_dir`` that ``git_file`` names, if any.
-
-    If the one it names is gone, as after the repository moved, one of the
-    same name in ``worktrees_dir`` counts, as ``git worktree repair`` takes it.
-    """
+def _named_in(git_file: Path) -> Path | None:
+    """The git directory a worktree's ``.git`` file names, if it's a file that names one."""
     if _is_link(git_file) or not _is_file(git_file):
         return None
     try:
@@ -1115,7 +1150,18 @@ def _named_by(git_file: Path, worktrees_dir: Path) -> str | None:
         return None
     if not text.startswith("gitdir:"):
         return None
-    named = git_file.parent / text.removeprefix("gitdir:").strip()
+    return git_file.parent / text.removeprefix("gitdir:").strip()
+
+
+def _named_by(git_file: Path, worktrees_dir: Path) -> str | None:
+    """The name of the git directory in ``worktrees_dir`` that ``git_file`` names, if any.
+
+    If the one it names is gone, as after the repository moved, one of the
+    same name in ``worktrees_dir`` counts, as ``git worktree repair`` takes it.
+    """
+    named = _named_in(git_file)
+    if named is None:
+        return None
     if _same_file(named.parent, worktrees_dir):
         return named.name
     if not _exists(named) and named.name and _is_dir(worktrees_dir / named.name):
@@ -1185,6 +1231,72 @@ def _transient(worktrees_dir: Path) -> list[str]:
         elif _full_sha(linked.parent.name):
             names.append(git_dir.name)
     return names
+
+
+def _lock_held(git_dir: Path) -> bool:
+    """Whether a run's removal holds ``git_dir`` locked: git is removing its worktree.
+
+    Nothing else locks a worktree's git directory, and a removal that has
+    ended, or that git refused, holds nothing. It's tried shared, as another
+    run looking at the same moment tries it, so that neither stops the other.
+    """
+    try:
+        fd = os.open(git_dir, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+    return False
+
+
+def _names_path(linked: Path | None, worktree_path: Path) -> bool:
+    """Whether ``linked``, as a gitdir file names it, is ``worktree_path``'s ``.git``, or was.
+
+    The directory may be gone, as git deletes a worktree's files before its
+    git directory: then the names are compared, once resolved as git
+    resolves them.
+    """
+    if linked is None or linked.name != ".git":
+        return False
+    if _same_file(linked.parent, worktree_path):
+        return True
+    try:
+        return os.path.realpath(linked.parent) == os.path.realpath(worktree_path)
+    except ValueError:
+        # A NUL in the name, which no path can hold.
+        return False
+
+
+def _being_removed(worktrees_dir: Path, worktree_path: Path) -> Path | None:
+    """The git directory of ``worktree_path`` a run's removal holds locked, if any.
+
+    git is removing the worktree, for that run (see ``_lock_removal``). It's
+    one whose gitdir file names that path's ``.git``, there or deleted
+    already: git deletes the worktree's files, in no set order, before the
+    git directory. Not one kept for a directory of the same name elsewhere,
+    as in another checkout of the repository.
+    """
+    for git_dir in _git_dirs(worktrees_dir):
+        if _names_path(_linked_from(git_dir), worktree_path) and _lock_held(git_dir):
+            return git_dir
+    return None
+
+
+def _removal_problem(git_dir: Path) -> _Problem:
+    """That git is removing the worktree, for another run, which holds ``git_dir`` locked."""
+    return _Problem(
+        "git is still removing it, for another run",
+        "wait until git is done: unless git refuses, it's gone then, and a run at this commit "
+        f"checks it out afresh. Until then its git directory, {git_dir}, is locked: "
+        f"`lsof {shlex.quote(str(git_dir))}` names what holds it",
+        under_way=True,
+    )
 
 
 def _holdings(repo: str, kept: Sequence[_Kept]) -> str:
@@ -1550,8 +1662,14 @@ async def _reuse_problem(repo_root: Path, worktree_path: Path, wanted: str) -> _
     it. The advice for what git can't use as it is names the git directories
     the repository keeps for it (see ``_inspect``). Git's own messages, and
     the paths, go to the log, not into the reason.
+
+    First, and again once the rest is looked at, it looks for a removal git
+    has under way there, for another run, which leaves no one's work: what
+    git has deleted would read as changes, and what it hasn't yet, as a
+    clean checkout it would delete under this run. That run holds the
+    worktree's git directory locked until git has deleted the worktree,
+    where it can (see ``_being_removed``).
     """
-    quoted = shlex.quote(str(worktree_path))
     listing = await _list_worktrees(repo_root)
     if listing is None:
         return _Problem("git couldn't list the repository's worktrees", _ASK_GIT)
@@ -1559,6 +1677,27 @@ async def _reuse_problem(repo_root: Path, worktree_path: Path, wanted: str) -> _
     if code != 0:
         return _git_failed("state", worktree_path, code, stderr)
     worktrees_dir = repo_root / stdout.strip() / "worktrees"
+    locked = _being_removed(worktrees_dir, worktree_path)
+    if locked is not None:
+        return _removal_problem(locked)
+    problem = await _checkout_problem(repo_root, worktree_path, wanted, listing, worktrees_dir)
+    # git may have begun meanwhile: what it has deleted would read as
+    # changes, and what it hasn't, as a clean checkout it's about to delete.
+    locked = _being_removed(worktrees_dir, worktree_path)
+    if locked is not None:
+        return _removal_problem(locked)
+    return problem
+
+
+async def _checkout_problem(
+    repo_root: Path,
+    worktree_path: Path,
+    wanted: str,
+    listing: Sequence[_ListedWorktree],
+    worktrees_dir: Path,
+) -> _Problem | None:
+    """The rest of ``_reuse_problem``, given the worktrees git lists, and where it keeps them."""
+    quoted = shlex.quote(str(worktree_path))
     kept = _kept_for(worktrees_dir, worktree_path)
     at_path = [w for w in listing if _same_path(w.path, worktree_path)]
     listed = at_path[0] if at_path else None
@@ -1739,7 +1878,8 @@ async def _reuse_problem(repo_root: Path, worktree_path: Path, wanted: str) -> _
     return None
 
 
-def _refuse(sha: str, worktree_path: Path, problem: _Problem) -> NoReturn:
+def _refusal(sha: str, worktree_path: Path, problem: _Problem) -> WorktreeError:
+    """Log why the run won't use ``worktree_path``, and how to clear it; return the error."""
     detail = f" ({problem.detail})" if problem.detail else ""
     logger.warning(
         "Not using %s: %s%s. To clear it, %s",
@@ -1748,7 +1888,12 @@ def _refuse(sha: str, worktree_path: Path, problem: _Problem) -> NoReturn:
         detail,
         problem.advice,
     )
-    raise WorktreeError(
+    if problem.under_way:
+        return WorktreeError(
+            f"git is still removing the worktree directory for commit {sha}, for another run: "
+            "start this run again once it's done"
+        )
+    return WorktreeError(
         f"the worktree directory for commit {sha} already exists, but {problem.reason}. The "
         "runner reuses one only if it's a clean checkout of that commit, and leaves anything "
         "else as it is: its log says where it is and how to clear it"
@@ -1766,7 +1911,10 @@ async def _not_added(repo_root: Path, sha: str, worktree_path: Path, stderr: str
     alone, which it refuses while the worktree is locked. So the error line
     has none of git's words, and the log, the advice to keep those commits
     first. A worktree git did make, as when a post-checkout hook fails, the
-    run removes as one it made.
+    run removes as one it made. git, removing a worktree for another run,
+    deletes its git directory once its files are gone: then, while that run
+    holds it locked, the error says git is removing it (see
+    ``_being_removed``).
     """
     logger.warning("git worktree add failed for %s: %s", worktree_path, stderr.strip())
     failed = WorktreeError(f"git couldn't check out commit {sha}: the runner's log has its reason")
@@ -1779,9 +1927,13 @@ async def _not_added(repo_root: Path, sha: str, worktree_path: Path, stderr: str
     code, stdout, _ = await _git(repo_root, "rev-parse", "--git-common-dir")
     if code != 0:
         return failed
+    worktrees_dir = repo_root / stdout.strip() / "worktrees"
+    locked = _being_removed(worktrees_dir, worktree_path)
+    if locked is not None:
+        return _refusal(sha, worktree_path, _removal_problem(locked))
     # With the directory gone, each git directory kept for it names a .git
     # that's gone too.
-    kept = _kept_for(repo_root / stdout.strip() / "worktrees", worktree_path)
+    kept = _kept_for(worktrees_dir, worktree_path)
     if not kept:
         return failed
     repo = shlex.quote(str(repo_root))
@@ -1843,7 +1995,7 @@ async def _create_worktree(repo_root: Path, commit: str, worktrees: RunWorktrees
     if there is not None and stat.S_ISLNK(there.st_mode):
         # It could lead to someone's registered worktree, which git would
         # then match, so it's refused before anything reads through it.
-        _refuse(
+        raise _refusal(
             sha,
             worktree_path,
             _Problem("it's a symbolic link", "delete the link itself, not what it leads to"),
@@ -1851,7 +2003,7 @@ async def _create_worktree(repo_root: Path, commit: str, worktrees: RunWorktrees
     if there is not None:
         problem = await _reuse_problem(repo_root, worktree_path, sha)
         if problem is not None:
-            _refuse(sha, worktree_path, problem)
+            raise _refusal(sha, worktree_path, problem)
         logger.info("Reusing worktree %s, a clean checkout of %s", worktree_path, commit)
         worktrees.reused.append(worktree_path)
         return worktree_path
@@ -1959,8 +2111,80 @@ async def resolve_engine_path(
     return entry.run, engine_dir
 
 
+def _own_git_dir(worktree_path: Path) -> Path | None:
+    """The git directory the worktree's ``.git`` file names, if its gitdir file names it back."""
+    git_file = worktree_path / ".git"
+    try:
+        git_dir = _named_in(git_file)
+        linked = None if git_dir is None else _linked_from(git_dir)
+        if git_dir is None or linked is None or not _same_file(linked, git_file):
+            return None
+    except ValueError:
+        # A NUL in a name, which no path can hold.
+        return None
+    return git_dir
+
+
+class _UnderWay(Exception):
+    """Another run's removal holds the worktree's git directory locked: git is removing it."""
+
+
+# How many times, and how far apart, a removal tries for the lock on a
+# worktree's git directory while only runs looking at it hold it, shared, for
+# a moment each, before it goes ahead without.
+_LOCK_TRIES = 50
+_LOCK_RETRY_S = 0.002
+
+
+def _lock_removal(worktree_path: Path) -> int | None:
+    """Lock the worktree's git directory for its removal; return the descriptor holding it.
+
+    Handed to the process that runs git (see ``_run_to_its_end``), the lock
+    is held for as long as git runs, whatever the run does, and refuses a run
+    at the worktree's commit until git has deleted the worktree (see
+    ``_being_removed``): git deletes the git directory last, once the
+    worktree's files are gone. Without a git directory of its
+    own, or where it can't be locked, as on a file system without locks,
+    there's none, and the removal goes ahead without one. Runs looking at it
+    hold it shared, for a moment: they're waited out, briefly.
+
+    Raises:
+        _UnderWay: If another run's removal holds it already.
+    """
+    git_dir = _own_git_dir(worktree_path)
+    if git_dir is None:
+        return None
+    try:
+        fd = os.open(git_dir, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError as e:
+        logger.debug("No lock for the removal of %s: %s", worktree_path, e)
+        return None
+    for _ in range(_LOCK_TRIES):
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if _lock_held(git_dir):
+                os.close(fd)
+                raise _UnderWay from None
+            time.sleep(_LOCK_RETRY_S)
+        except OSError as e:
+            os.close(fd)
+            logger.debug("No lock for the removal of %s: %s", worktree_path, e)
+            return None
+        else:
+            return fd
+    os.close(fd)
+    logger.debug("No lock for the removal of %s: runs looking at it held it", worktree_path)
+    return None
+
+
 async def cleanup_worktree(
-    worktree_path: Path, *, repo_root: Path, force: bool = True, even_locked: bool = False
+    worktree_path: Path,
+    *,
+    repo_root: Path,
+    force: bool = True,
+    even_locked: bool = False,
+    on_locked: Callable[[bool], object] | None = None,
 ) -> None:
     """Remove a git worktree (best-effort).
 
@@ -1969,7 +2193,13 @@ async def cleanup_worktree(
     it leads to. If removal fails (non-zero exit code or unexpected
     exception), a warning is logged but the error is not propagated. A
     cancel stops the wait, but git, in a session of its own, goes on to
-    finish the removal by itself (see ``_run_to_its_end``).
+    finish the removal by itself (see ``_run_to_its_end``). Until git has
+    deleted the worktree, its git directory is held locked, where it can
+    be, which refuses a run at its commit: that run would take what git has
+    deleted for changes, or reuse what it hasn't yet, for git to delete
+    under it (see ``_lock_removal``). Where it can't be, the log says such
+    a run should wait. One another run's removal holds is left to that
+    run's git.
 
     Args:
         worktree_path: Path to the worktree directory.
@@ -1980,6 +2210,8 @@ async def cleanup_worktree(
         even_locked: Whether to remove it locked too, as git leaves a
             worktree it was stopped in the middle of adding ("initializing").
             It takes ``--force`` twice.
+        on_locked: Told, before git starts, whether its git directory is
+            held locked for the removal.
     """
     if _is_link(worktree_path):
         # As when someone put a link in place of the run's worktree while it ran.
@@ -1991,16 +2223,37 @@ async def cleanup_worktree(
     if not _exists(worktree_path):
         logger.debug("Worktree path does not exist, skipping cleanup: %s", worktree_path)
         return
+    try:
+        held = _lock_removal(worktree_path)
+    except _UnderWay:
+        # A second git would only race the first through the same files.
+        logger.info("Leaving %s to git, which is removing it for another run", worktree_path)
+        return
 
-    logger.info("Removing worktree at %s", worktree_path)
+    if held is not None:
+        logger.info("Removing worktree at %s", worktree_path)
+    else:
+        # Said now, as nothing may get to say it when the wait stops.
+        logger.info(
+            "Removing worktree at %s, without a lock on its git directory: a run at that commit "
+            "should wait until git is done",
+            worktree_path,
+        )
     argv = (
         *("git", "worktree", "remove"),
         *(("--force",) if force else ()),
         *(("--force",) if force and even_locked else ()),
         str(worktree_path),
     )
+    if on_locked is not None:
+        on_locked(held is not None)
     try:
-        code, stderr = await _run_to_its_end(argv, cwd=repo_root, env=_environment())
+        code, stderr = await _run_to_its_end(
+            argv,
+            cwd=repo_root,
+            env=_environment(),
+            holding=() if held is None else (held,),
+        )
         if code != 0:
             logger.warning(
                 "Failed to remove worktree at %s: %s",
@@ -2009,6 +2262,10 @@ async def cleanup_worktree(
             )
     except Exception:
         logger.warning("Failed to remove worktree at %s", worktree_path, exc_info=True)
+    finally:
+        if held is not None:
+            # git's side, once started, holds it on by itself.
+            os.close(held)
 
 
 @dataclass
@@ -2019,10 +2276,18 @@ class _Removals:
         done: The worktrees dealt with: removed, or left, with the log
             saying why.
         under_way: The worktree git is removing, if any.
+        locked: Whether that removal holds the worktree's git directory
+            locked, which refuses a run at its commit until git has deleted
+            the worktree (see ``_lock_removal``).
     """
 
     done: list[Path] = field(default_factory=list[Path])
     under_way: Path | None = None
+    locked: bool = False
+
+    def note_locked(self, locked: bool) -> None:
+        """Note whether the removal under way holds its worktree's git directory locked."""
+        self.locked = locked
 
 
 async def remove_worktrees(
@@ -2035,9 +2300,10 @@ async def remove_worktrees(
     adding goes locked too, as git leaves it. One it reused is checked again
     first, since someone may have worked there while the run went on, maybe
     for hours: if it's no longer a clean checkout of its commit, it's left as
-    it is, and the log says why. Otherwise it goes without ``--force``, so
-    that git still refuses if a tracked file there changes, or an untracked
-    one appears, in between. One that has gone is skipped. Best-effort: a
+    it is, and the log says why, and if git is removing it for another run,
+    it's left to that git. Otherwise it goes without ``--force``, so that
+    git still refuses if a tracked file there changes, or an untracked one
+    appears, in between. One that has gone is skipped. Best-effort: a
     failure is logged, and the rest are still removed.
 
     git, in a session of its own, doesn't see a signal, and ended part-way
@@ -2047,8 +2313,10 @@ async def remove_worktrees(
     ``stopping`` already, as when a signal stopped its games, gets that limit
     from the start: the cancel was spent, and no other may come. Another
     cancel, as ``run_sprt`` makes of a further Ctrl-C, or the limit, stops
-    the wait: git finishes the removal under way by itself, those not yet
-    started are left, and the log names them.
+    the wait: git finishes the removal under way by itself, and a run at
+    that commit is refused until git has deleted the worktree, where the
+    removal holds its git directory locked (see ``cleanup_worktree``);
+    those not yet started are left, and the log names them.
 
     Args:
         worktrees: The run's worktrees.
@@ -2121,8 +2389,10 @@ async def _stop_waiting(
     """Stop waiting for the removals, and say which worktrees are left.
 
     git, which a cancel leaves to finish a removal under way by itself, is
-    named; so is each worktree not yet removed that the run's own cleanup
-    would have removed, with how to remove it. A made path that isn't there,
+    named, with whether a run at that commit is refused meanwhile, as where
+    the removal holds the worktree's git directory locked, or should wait;
+    so is each worktree not yet removed that the run's own cleanup would
+    have removed, with how to remove it. A made path that isn't there,
     as one git refused to check out because it still had it registered, was
     never the run's to remove, and the log has already said what to do with
     it; nor is a link, which the cleanup leaves. One it reused is left as it
@@ -2142,7 +2412,12 @@ async def _stop_waiting(
     unfinished = [path for path in left if path not in worktrees.added]
     unchecked = [p for p in worktrees.reused if p not in progress.done and p != progress.under_way]
     said = [f"Stopped waiting for this run's worktrees to be removed, {when}"]
-    if progress.under_way is not None:
+    if progress.under_way is not None and progress.locked:
+        said.append(
+            f"git goes on removing {progress.under_way} by itself, and a run at that commit is "
+            "refused until it's done"
+        )
+    elif progress.under_way is not None:
         # Until it's done, a run at that commit could take what's left for
         # someone's work, or reuse it and lose it to git.
         said.append(
@@ -2176,7 +2451,12 @@ async def _remove_each(worktrees: RunWorktrees, progress: _Removals, *, repo_roo
     """Remove each of the run's worktrees, as ``remove_worktrees`` describes, noting how far."""
     for path in worktrees.made:
         progress.under_way = path
-        await cleanup_worktree(path, repo_root=repo_root, even_locked=path not in worktrees.added)
+        await cleanup_worktree(
+            path,
+            repo_root=repo_root,
+            even_locked=path not in worktrees.added,
+            on_locked=progress.note_locked,
+        )
         progress.under_way = None
         progress.done.append(path)
     for path in worktrees.reused:
@@ -2195,6 +2475,11 @@ async def _remove_reused(path: Path, progress: _Removals, *, repo_root: Path) ->
     except Exception:
         logger.warning("Leaving %s: couldn't check it again", path, exc_info=True)
         return
+    if problem is not None and problem.under_way:
+        logger.info(
+            "Leaving %s, which this run reused, to git, which is removing it for another run", path
+        )
+        return
     if problem is not None:
         detail = f" ({problem.detail})" if problem.detail else ""
         logger.warning(
@@ -2206,4 +2491,4 @@ async def _remove_reused(path: Path, progress: _Removals, *, repo_root: Path) ->
         )
         return
     progress.under_way = path
-    await cleanup_worktree(path, repo_root=repo_root, force=False)
+    await cleanup_worktree(path, repo_root=repo_root, force=False, on_locked=progress.note_locked)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import fcntl
 import json
 import logging
 import os
@@ -12,10 +13,11 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import cast
+from typing import NoReturn, cast
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -139,7 +141,9 @@ class _FakeGit:
     rather than to the commit everything else resolves to. The refs in
     ``reflogs`` have one. Not ``warns_unless_told``, git behaves as if the
     user's config turned its warning of an ambiguous name off, unless
-    ``-c core.warnAmbiguousRefs=true`` turns it on.
+    ``-c core.warnAmbiguousRefs=true`` turns it on. ``on_status`` runs as
+    ``git status`` does, as when another run's git begins removing the
+    worktree while it's checked.
 
     Attributes:
         calls: Each command's arguments after ``git``, in order.
@@ -184,6 +188,7 @@ class _FakeGit:
         peeled: dict[str, str] | None = None,
         reflogs: tuple[str, ...] = (),
         warns_unless_told: bool = True,
+        on_status: Callable[[], None] | None = None,
     ) -> None:
         self.calls: list[tuple[str, ...]] = []
         self.cwds: list[object] = []
@@ -224,6 +229,7 @@ class _FakeGit:
         self._peeled = peeled or {}
         self._reflogs = reflogs
         self._warns_unless_told = warns_unless_told
+        self._on_status = on_status
 
     def _answer(self, what: str, out: str) -> _GitResult:
         if self._failing == what:
@@ -317,6 +323,8 @@ class _FakeGit:
             listed = self._listed if "-z" in args else self._listed.replace("\0", "\n")
             return self._answer("list", listed)
         if "status" in args:
+            if self._on_status is not None:
+                self._on_status()
             return self._answer("status", self._status)
         if args[0] == "ls-files":
             return self._answer("files", self._files)
@@ -477,6 +485,63 @@ def _ref_check(ref: str) -> tuple[str, ...]:
 
 # How a refusal starts.
 EXISTS = f"the worktree directory for commit {SHA} already exists"
+
+# A run at a commit whose worktree git is still removing, for another run,
+# which holds the worktree's git directory locked meanwhile, is refused so.
+UNDER_WAY = (
+    f"git is still removing the worktree directory for commit {SHA}, for another run: start "
+    "this run again once it's done"
+)
+
+
+def _hold(path: Path, how: int = fcntl.LOCK_EX) -> int:
+    """Hold ``path``, a directory or a file, locked, as a run's removal holds a git directory.
+
+    Returns the descriptor that holds it, for the test to close.
+    """
+    fd = os.open(path, os.O_RDONLY)
+    fcntl.flock(fd, how)
+    return fd
+
+
+def _is_held(path: Path) -> bool:
+    """Whether something holds ``path`` locked."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
+    return False
+
+
+def _cannot_open(monkeypatch: pytest.MonkeyPatch, path: Path) -> None:
+    """Make ``os.open`` of ``path`` fail, as for a directory that can't be read."""
+    real_open = os.open
+
+    def opening(
+        target: str | os.PathLike[str],
+        flags: int,
+        mode: int = 0o777,
+        *,
+        dir_fd: int | None = None,
+    ) -> int:
+        if Path(target) == path:
+            raise OSError(errno.EACCES, os.strerror(errno.EACCES))
+        return real_open(target, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", opening)
+
+
+def _cannot_lock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make every ``flock`` fail, as on a file system without locks."""
+
+    def locking(*args: object, **kwargs: object) -> NoReturn:
+        raise OSError(errno.ENOLCK, os.strerror(errno.ENOLCK))
+
+    monkeypatch.setattr(fcntl, "flock", locking)
+
 
 # The advice for a worktree git can't use as it is: look by hand, keep the
 # commits the git directory the repository keeps for it holds before
@@ -2624,6 +2689,289 @@ class TestAPathGitStillHasRegistered:
         assert owned.added == []
 
 
+# Before git begins deleting, what git has yet to remove reads as a clean
+# checkout; once it has begun, the files it deleted read as changes, and the
+# build output the deleted .gitignore hid as untracked files.
+_REMOVAL_STAGES = [
+    pytest.param("", id="not-begun"),
+    pytest.param(" D .gitignore\0 D engines/x/engine.py\0?? engines/x/build/0\0", id="begun"),
+]
+
+
+class TestAWorktreeGitIsRemoving:
+    """A ``.worktrees/<sha>`` git is removing, for another run, is no one's work, and isn't reused.
+
+    A run that stops waiting for its removals, or ends, leaves git to remove
+    the worktree, and holds the worktree's git directory locked until git is
+    done. A run at that commit meanwhile is refused, saying so: what git has
+    deleted would read as changes, and the advice for those, followed once
+    git has deleted the worktree's .git, would act on the repository around
+    it. Nor is what git hasn't deleted yet reused, for git to delete under
+    the run. Only the git directory registered at the path counts.
+    """
+
+    @staticmethod
+    def _git_dir(tmp_path: Path) -> Path:
+        return tmp_path / ".git" / "worktrees" / WORKTREE_ID
+
+    @pytest.mark.parametrize("status", _REMOVAL_STAGES)
+    @pytest.mark.asyncio
+    async def test_it_is_refused_saying_so_before_it_is_checked(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, status: str
+    ) -> None:
+        path = _checkout(tmp_path)
+        git_dir = self._git_dir(tmp_path)
+        held = _hold(git_dir)
+        owned = RunWorktrees()
+        git = _FakeGit(tmp_path, listed=_detached(path), status=status)
+
+        try:
+            with (
+                patch("asyncio.create_subprocess_exec", new=git),
+                caplog.at_level(logging.WARNING, logger="sprt_runner.worktree"),
+                pytest.raises(WorktreeError) as caught,
+            ):
+                await _create_worktree(tmp_path, "abc123", owned)
+        finally:
+            os.close(held)
+
+        assert str(caught.value) == UNDER_WAY
+        assert git.calls == [
+            *RESOLVING,
+            ("worktree", "list", "--porcelain", "-z"),
+            ("rev-parse", "--git-common-dir"),
+        ]
+        assert _owned(owned) == []
+        assert (
+            f"Not using {path}: git is still removing it, for another run. To clear it, wait "
+            "until git is done: unless git refuses, it's gone then, and a run at this commit "
+            f"checks it out afresh. Until then its git directory, {git_dir}, is locked: "
+            f"`lsof {shlex.quote(str(git_dir))}` names what holds it"
+        ) in caplog.text
+        assert "switch -c" not in caplog.text
+        assert (path / "work.txt").read_text() == "someone's work\n"
+
+    @pytest.mark.asyncio
+    async def test_one_whose_git_file_git_has_deleted_is_refused_saying_so(
+        self, tmp_path: Path
+    ) -> None:
+        # git deletes the worktree's files in no set order, its .git among
+        # them: the git directory whose gitdir file names the path is still
+        # held locked.
+        path = _checkout(tmp_path)
+        (path / ".git").unlink()
+        held = _hold(self._git_dir(tmp_path))
+        owned = RunWorktrees()
+        git = _FakeGit(tmp_path, listed=_detached(path))
+
+        try:
+            with (
+                patch("asyncio.create_subprocess_exec", new=git),
+                pytest.raises(WorktreeError) as caught,
+            ):
+                await _create_worktree(tmp_path, "abc123", owned)
+        finally:
+            os.close(held)
+
+        assert str(caught.value) == UNDER_WAY
+        assert _owned(owned) == []
+
+    @pytest.mark.parametrize("status", _REMOVAL_STAGES)
+    @pytest.mark.asyncio
+    async def test_a_removal_that_begins_while_it_is_checked_is_not_taken_for_its_state(
+        self, tmp_path: Path, status: str
+    ) -> None:
+        # The lock is looked for again once the checks are done.
+        path = _checkout(tmp_path)
+        git_dir = self._git_dir(tmp_path)
+        held: list[int] = []
+        owned = RunWorktrees()
+        git = _FakeGit(
+            tmp_path,
+            listed=_detached(path),
+            status=status,
+            on_status=lambda: held.append(_hold(git_dir)),
+        )
+
+        try:
+            with (
+                patch("asyncio.create_subprocess_exec", new=git),
+                pytest.raises(WorktreeError) as caught,
+            ):
+                await _create_worktree(tmp_path, "abc123", owned)
+        finally:
+            for fd in held:
+                os.close(fd)
+
+        assert str(caught.value) == UNDER_WAY
+        assert _owned(owned) == []
+
+    @pytest.mark.asyncio
+    async def test_another_run_looking_at_it_at_the_same_moment_counts_for_nothing(
+        self, tmp_path: Path
+    ) -> None:
+        # Another run at that commit, checking it as this one does, holds it
+        # shared: neither refuses the other.
+        path = _checkout(tmp_path)
+        held = _hold(self._git_dir(tmp_path), fcntl.LOCK_SH)
+        owned = RunWorktrees()
+        git = _FakeGit(tmp_path, listed=_detached(path))
+
+        try:
+            with patch("asyncio.create_subprocess_exec", new=git):
+                result = await _create_worktree(tmp_path, "abc123", owned)
+        finally:
+            os.close(held)
+
+        assert result == path
+        assert owned.reused == [path]
+
+    @pytest.mark.parametrize("failing", ["opening", "locking"])
+    @pytest.mark.asyncio
+    async def test_one_whose_lock_cant_be_looked_at_counts_for_nothing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: str
+    ) -> None:
+        # As one that can't be read, or on a file system without locks,
+        # where no removal could have locked it either.
+        path = _checkout(tmp_path)
+        if failing == "opening":
+            _cannot_open(monkeypatch, self._git_dir(tmp_path))
+        else:
+            _cannot_lock(monkeypatch)
+        owned = RunWorktrees()
+        git = _FakeGit(tmp_path, listed=_detached(path))
+
+        with patch("asyncio.create_subprocess_exec", new=git):
+            result = await _create_worktree(tmp_path, "abc123", owned)
+
+        assert result == path
+        assert owned.reused == [path]
+
+    @pytest.mark.asyncio
+    async def test_one_kept_for_a_directory_of_the_same_name_elsewhere_counts_for_nothing(
+        self, tmp_path: Path
+    ) -> None:
+        # As another checkout of the repository, which shares its git
+        # directories, whose git is removing its own .worktrees/<sha>.
+        path = _checkout(tmp_path)
+        elsewhere = tmp_path / ".git" / "worktrees" / SHA
+        elsewhere.mkdir()
+        other = tmp_path / "other-checkout" / ".worktrees" / SHA / ".git"
+        (elsewhere / "gitdir").write_text(f"{other}\n")
+        held = _hold(elsewhere)
+        owned = RunWorktrees()
+        git = _FakeGit(tmp_path, listed=_detached(path))
+
+        try:
+            with patch("asyncio.create_subprocess_exec", new=git):
+                await _create_worktree(tmp_path, "abc123", owned)
+        finally:
+            os.close(held)
+
+        assert owned.reused == [path]
+
+    @pytest.mark.asyncio
+    async def test_a_registration_naming_what_no_path_can_be_counts_for_nothing(
+        self, tmp_path: Path
+    ) -> None:
+        # A NUL in another git directory's gitdir file, which no path can
+        # hold: neither the look for a removal nor the rest of the check
+        # stops on it.
+        path = _checkout(tmp_path)
+        garbled = tmp_path / ".git" / "worktrees" / "garbled"
+        garbled.mkdir()
+        (garbled / "gitdir").write_text("/no\0where/.git\n")
+        owned = RunWorktrees()
+        git = _FakeGit(tmp_path, listed=_detached(path))
+
+        with patch("asyncio.create_subprocess_exec", new=git):
+            result = await _create_worktree(tmp_path, "abc123", owned)
+
+        assert result == path
+        assert owned.reused == [path]
+
+    @pytest.mark.asyncio
+    async def test_one_whose_directory_git_has_deleted_is_refused_saying_so(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # git deletes a worktree's files, then its git directory: in between,
+        # git worktree add refuses the path, which git still has registered.
+        path = _checkout(tmp_path)
+        shutil.rmtree(path)
+        held = _hold(self._git_dir(tmp_path))
+        owned = RunWorktrees()
+        git = _FakeGit(tmp_path, add_code=128, owned=owned)
+
+        try:
+            with (
+                patch("asyncio.create_subprocess_exec", new=git),
+                caplog.at_level(logging.WARNING, logger="sprt_runner.worktree"),
+                pytest.raises(WorktreeError) as caught,
+            ):
+                await _create_worktree(tmp_path, "abc123", owned)
+        finally:
+            os.close(held)
+
+        assert str(caught.value) == UNDER_WAY
+        assert f"Not using {path}: git is still removing it, for another run" in caplog.text
+        assert "keep any commit you want" not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_once_its_directory_is_gone_one_kept_elsewhere_still_counts_for_nothing(
+        self, tmp_path: Path
+    ) -> None:
+        # git worktree add fails here, where git still has the path
+        # registered, while another checkout's git removes its own
+        # .worktrees/<sha>: that removal isn't this path's.
+        path = _checkout(tmp_path)
+        shutil.rmtree(path)
+        elsewhere = tmp_path / ".git" / "worktrees" / SHA
+        elsewhere.mkdir()
+        other = tmp_path / "other-checkout" / ".worktrees" / SHA / ".git"
+        (elsewhere / "gitdir").write_text(f"{other}\n")
+        held = _hold(elsewhere)
+        git = _FakeGit(tmp_path, add_code=128)
+
+        try:
+            with (
+                patch("asyncio.create_subprocess_exec", new=git),
+                pytest.raises(WorktreeError) as caught,
+            ):
+                await _create_worktree(tmp_path, "abc123", RunWorktrees())
+        finally:
+            os.close(held)
+
+        assert str(caught.value) == (
+            f"the worktree directory for commit {SHA} is gone, but git still has it registered: "
+            "the runner's log says where it was and how to clear it"
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_reused_one_git_is_removing_for_another_run_is_left_to_git(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # Two runs reused it, and the other's git is removing it.
+        path = _checkout(tmp_path)
+        held = _hold(self._git_dir(tmp_path))
+        removal = _Removal()
+        monkeypatch.setattr(_worktree_mod, "_run_to_its_end", removal)
+        git = _FakeGit(tmp_path, listed=_detached(path))
+
+        try:
+            with (
+                patch("asyncio.create_subprocess_exec", new=git),
+                caplog.at_level(logging.INFO, logger="sprt_runner.worktree"),
+            ):
+                await remove_worktrees(RunWorktrees(reused=[path]), repo_root=tmp_path)
+        finally:
+            os.close(held)
+
+        assert removal.calls == []
+        assert (
+            f"Leaving {path}, which this run reused, to git, which is removing it for another run"
+        ) in caplog.text
+
+
 # A process id no system hands out, so that nothing real is ever signalled.
 _FAKE_PID = 4_200_001
 
@@ -3674,7 +4022,12 @@ class TestRemoveWorktrees:
             return problem
 
         async def cleanup(
-            path: Path, *, repo_root: Path, force: bool = True, even_locked: bool = False
+            path: Path,
+            *,
+            repo_root: Path,
+            force: bool = True,
+            even_locked: bool = False,
+            on_locked: object = None,
         ) -> None:
             removed.append((path, force, even_locked))
 
@@ -3744,6 +4097,8 @@ class TestInterruptedWhileRemoving:
         removed: list[Path] = []
         stopped: list[Path] = []
 
+        # It reports no lock, as where none can be taken: nothing then
+        # refuses a run at that commit, so the log says it should wait.
         async def cleanup(path: Path, **_: object) -> None:
             try:
                 await release.wait()
@@ -4225,6 +4580,161 @@ class TestARemovalLeftToGit:
             await asyncio.sleep(0.05)
         assert done.read_text() == "finished\n"
 
+    @pytest.mark.asyncio
+    async def test_a_lock_it_is_handed_is_held_until_it_exits(self, tmp_path: Path) -> None:
+        # As a worktree's git directory, once the run has let go of it.
+        locked = tmp_path / "locked"
+        locked.mkdir()
+        fd = _hold(locked)
+        done = tmp_path / "done"
+        call = asyncio.ensure_future(
+            _run_to_its_end(
+                ("sh", "-c", f"sleep 0.5; touch {shlex.quote(str(done))}"),
+                cwd=tmp_path,
+                env=dict(os.environ),
+                holding=(fd,),
+            )
+        )
+        await asyncio.sleep(0.1)
+        os.close(fd)
+
+        held_while_it_ran = _is_held(locked)
+        code, _ = await call
+
+        assert held_while_it_ran
+        assert (code, done.exists()) == (0, True)
+        assert not _is_held(locked)
+
+    @pytest.mark.asyncio
+    async def test_handed_a_lock_its_exit_code_and_what_it_said_still_come_back(
+        self, tmp_path: Path
+    ) -> None:
+        fd = _hold(tmp_path)
+        try:
+            code, said = await _run_to_its_end(
+                ("sh", "-c", "echo out; echo oops >&2; exit 3"),
+                cwd=tmp_path,
+                env=dict(os.environ),
+                holding=(fd,),
+            )
+        finally:
+            os.close(fd)
+
+        assert (code, said) == (3, "oops\n")
+
+    @pytest.mark.asyncio
+    async def test_a_lock_handed_on_a_high_numbered_descriptor_changes_nothing_it_runs(
+        self, tmp_path: Path
+    ) -> None:
+        # dash, /bin/sh on Debian and Ubuntu, reads a redirection of a
+        # descriptor above 9 as an argument, and one of stdout: here it's
+        # the sh found first, where there's one.
+        env = dict(os.environ)
+        dash = shutil.which("dash")
+        if dash is not None:
+            bin_dir = tmp_path / "bin"
+            bin_dir.mkdir()
+            (bin_dir / "sh").symlink_to(dash)
+            env["PATH"] = f"{bin_dir}{os.pathsep}{env['PATH']}"
+        locked = tmp_path / "locked"
+        locked.mkdir()
+        low = _hold(locked)
+        fd = fcntl.fcntl(low, fcntl.F_DUPFD, 20)
+        os.close(low)
+        script = (
+            "import os, sys; "
+            "print(sys.argv[1:], os.path.exists(f'/dev/fd/{sys.argv[1]}'), file=sys.stderr)"
+        )
+        try:
+            code, said = await _run_to_its_end(
+                (sys.executable, "-c", script, str(fd)), cwd=tmp_path, env=env, holding=(fd,)
+            )
+        finally:
+            os.close(fd)
+
+        assert (code, said) == (0, f"['{fd}'] False\n")
+
+    @pytest.mark.asyncio
+    async def test_what_it_starts_does_not_hold_a_lock_it_is_handed(self, tmp_path: Path) -> None:
+        # As a daemon git starts, which would hold it long after git is done,
+        # and refuse every run at that commit meanwhile. Signal 0 sends
+        # nothing: it only asks whether the child it left is still there.
+        locked = tmp_path / "locked"
+        locked.mkdir()
+        fd = _hold(locked)
+        left = tmp_path / "left"
+        script = f"sleep 2 & echo $! > {shlex.quote(str(left))}"
+        try:
+            code, _ = await _run_to_its_end(
+                ("sh", "-c", script), cwd=tmp_path, env=dict(os.environ), holding=(fd,)
+            )
+        finally:
+            os.close(fd)
+
+        child = int(left.read_text())
+        os.kill(child, 0)
+        assert code == 0
+        assert not _is_held(locked)
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                os.kill(child, 0)
+            except ProcessLookupError:
+                break
+            assert time.monotonic() < deadline, f"{child} didn't end within 5 s"
+            await asyncio.sleep(0.05)
+
+    @pytest.mark.parametrize(
+        "sig", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP], ids=["int", "term", "hup"]
+    )
+    @pytest.mark.asyncio
+    async def test_a_signal_to_what_holds_a_lock_ends_neither_it_nor_what_it_runs(
+        self, tmp_path: Path, sig: signal.Signals
+    ) -> None:
+        # As `pkill -f` on the runner's interpreter sends one: git, ended
+        # part-way, would leave a worktree every later run refuses, and the
+        # lock, let go of, would no longer refuse a run at that commit. What
+        # it runs takes those signals as it would have: none is ignored
+        # there. The signal goes to the process this test started, which is
+        # what it runs's parent.
+        locked = tmp_path / "locked"
+        locked.mkdir()
+        fd = _hold(locked)
+        parent, done = tmp_path / "parent", tmp_path / "done"
+        script = (
+            "import os, signal, sys, time; "
+            "stops = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP); "
+            "ignored = [signal.getsignal(s) == signal.SIG_IGN for s in stops]; "
+            f"open({str(parent)!r}, 'w').write(str(os.getppid())); "
+            "time.sleep(0.5); "
+            f"open({str(done)!r}, 'w').write('done'); "
+            "print(ignored, file=sys.stderr)"
+        )
+        call = asyncio.ensure_future(
+            _run_to_its_end(
+                (sys.executable, "-c", script),
+                cwd=tmp_path,
+                env=dict(os.environ),
+                holding=(fd,),
+            )
+        )
+        try:
+            deadline = time.monotonic() + 5
+            while not parent.exists() or not parent.read_text():
+                assert time.monotonic() < deadline, "what it runs didn't start within 5 s"
+                await asyncio.sleep(0.01)
+        finally:
+            os.close(fd)
+        os.kill(int(parent.read_text()), sig)
+        await asyncio.sleep(0.1)
+
+        held_after_the_signal = _is_held(locked)
+        code, said = await call
+
+        assert held_after_the_signal
+        assert (code, said, done.exists()) == (0, "[False, False, False]\n", True)
+        assert not _is_held(locked)
+
 
 class TestRemoveWorktreesThatHaveGone:
     """A reused worktree that's gone by the end of the run needs no check, nor any advice."""
@@ -4524,18 +5034,38 @@ class _Removal:
 
     Attributes:
         calls: Each command, with the directory and environment it ran in.
+        holding: The descriptors each was given to hold, as the lock on a
+            worktree's git directory.
+        held: Whether ``watching``, if given, was held locked while each ran.
     """
 
-    def __init__(self, code: int = 0, said: str = "", error: Exception | None = None) -> None:
+    def __init__(
+        self,
+        code: int = 0,
+        said: str = "",
+        error: Exception | None = None,
+        watching: Path | None = None,
+    ) -> None:
         self.calls: list[tuple[tuple[str, ...], Path, Mapping[str, str]]] = []
+        self.holding: list[tuple[int, ...]] = []
+        self.held: list[bool] = []
         self._code = code
         self._said = said
         self._error = error
+        self._watching = watching
 
     async def __call__(
-        self, argv: Sequence[str], *, cwd: Path, env: Mapping[str, str]
+        self,
+        argv: Sequence[str],
+        *,
+        cwd: Path,
+        env: Mapping[str, str],
+        holding: Sequence[int] = (),
     ) -> tuple[int, str]:
         self.calls.append((tuple(argv), cwd, env))
+        self.holding.append(tuple(holding))
+        if self._watching is not None:
+            self.held.append(_is_held(self._watching))
         if self._error is not None:
             raise self._error
         return self._code, self._said
@@ -4668,3 +5198,361 @@ class TestCleanupWorktree:
             await cleanup_worktree(worktree_path, repo_root=tmp_path)
 
         assert removal.calls == []
+
+
+class TestTheLockOfARemoval:
+    """While git removes a worktree, the worktree's git directory is held locked, till git is done.
+
+    The run locks it before git starts, and hands the lock to the process
+    that runs git and waits for it, which holds it for as long as git runs,
+    the run's own wait aside. A removal another run's git holds it for is
+    left to that git. Where it can't be locked, the removal goes ahead
+    without, as before.
+    """
+
+    @staticmethod
+    def _git_dir(tmp_path: Path) -> Path:
+        return tmp_path / ".git" / "worktrees" / WORKTREE_ID
+
+    @pytest.mark.asyncio
+    async def test_the_lock_on_the_worktrees_git_directory_is_handed_on(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        path = _checkout(tmp_path)
+        git_dir = self._git_dir(tmp_path)
+        seen: list[tuple[bool, bool]] = []
+        handed: list[int] = []
+
+        async def removal(
+            argv: Sequence[str], *, cwd: Path, env: Mapping[str, str], holding: Sequence[int] = ()
+        ) -> tuple[int, str]:
+            handed.extend(holding)
+            [fd] = holding
+            seen.append((os.path.samestat(os.fstat(fd), os.stat(git_dir)), _is_held(git_dir)))
+            return 0, ""
+
+        monkeypatch.setattr(_worktree_mod, "_run_to_its_end", removal)
+
+        with caplog.at_level(logging.INFO, logger="sprt_runner.worktree"):
+            await cleanup_worktree(path, repo_root=tmp_path)
+
+        assert seen == [(True, True)]
+        assert f"Removing worktree at {path}" in caplog.messages
+        # The run lets go of its own hold, and leaves nothing behind.
+        with pytest.raises(OSError, match="Bad file descriptor"):
+            os.fstat(handed[0])
+        assert not _is_held(git_dir)
+        assert sorted(p.name for p in git_dir.iterdir()) == ["HEAD", "commondir", "gitdir"]
+
+    @pytest.mark.asyncio
+    async def test_a_removal_git_refuses_leaves_nothing_held(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # As for a worktree someone locked while the run went on: git keeps
+        # it, with its git directory, which nothing holds once git is done.
+        path = _checkout(tmp_path)
+        git_dir = self._git_dir(tmp_path)
+        removal = _Removal(128, "fatal: cannot remove a locked working tree", watching=git_dir)
+        monkeypatch.setattr(_worktree_mod, "_run_to_its_end", removal)
+
+        await cleanup_worktree(path, repo_root=tmp_path)
+
+        assert removal.held == [True]
+        assert not _is_held(git_dir)
+
+    @pytest.mark.asyncio
+    async def test_a_stopped_wait_leaves_the_lock_to_git_until_it_is_done(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        path = _checkout(tmp_path)
+        git_dir = self._git_dir(tmp_path)
+        gits: list[int] = []
+        started = asyncio.Event()
+
+        async def removal(
+            argv: Sequence[str], *, cwd: Path, env: Mapping[str, str], holding: Sequence[int] = ()
+        ) -> tuple[int, str]:
+            # What git's side inherits: the descriptor, and its lock with it.
+            gits.extend(os.dup(fd) for fd in holding)
+            started.set()
+            await asyncio.Event().wait()
+            return 0, ""
+
+        monkeypatch.setattr(_worktree_mod, "_run_to_its_end", removal)
+        call = asyncio.ensure_future(cleanup_worktree(path, repo_root=tmp_path))
+        await started.wait()
+
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+
+        try:
+            assert _is_held(git_dir)
+        finally:
+            for fd in gits:
+                os.close(fd)
+        # git is done, and the run held nothing more.
+        assert not _is_held(git_dir)
+
+    @pytest.mark.parametrize("failing", ["opening", "locking"])
+    @pytest.mark.asyncio
+    async def test_without_a_lock_the_removal_still_goes_ahead(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: str
+    ) -> None:
+        # As where the git directory can't be read, or on a file system
+        # without locks.
+        path = _checkout(tmp_path)
+        if failing == "opening":
+            _cannot_open(monkeypatch, self._git_dir(tmp_path))
+        else:
+            _cannot_lock(monkeypatch)
+        removal = _Removal()
+        monkeypatch.setattr(_worktree_mod, "_run_to_its_end", removal)
+
+        await cleanup_worktree(path, repo_root=tmp_path)
+
+        assert [argv for argv, _, _ in removal.calls] == [
+            ("git", "worktree", "remove", "--force", str(path))
+        ]
+        assert removal.holding == [()]
+
+    @pytest.mark.asyncio
+    async def test_one_another_runs_removal_holds_is_left_to_it(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # As when two runs at one commit remove it at once: a second git
+        # would race the first through the same files.
+        path = _checkout(tmp_path)
+        held = _hold(self._git_dir(tmp_path))
+        removal = _Removal()
+        monkeypatch.setattr(_worktree_mod, "_run_to_its_end", removal)
+
+        try:
+            with caplog.at_level(logging.INFO, logger="sprt_runner.worktree"):
+                await cleanup_worktree(path, repo_root=tmp_path)
+        finally:
+            os.close(held)
+
+        assert removal.calls == []
+        assert f"Leaving {path} to git, which is removing it for another run" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_a_run_looking_at_it_is_not_taken_for_a_removal(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # Another run at that commit, checking it as the removal starts,
+        # holds it shared. Here it holds it throughout, so the removal goes
+        # ahead without the lock.
+        path = _checkout(tmp_path)
+        held = _hold(self._git_dir(tmp_path), fcntl.LOCK_SH)
+        removal = _Removal()
+        monkeypatch.setattr(_worktree_mod, "_run_to_its_end", removal)
+
+        try:
+            with caplog.at_level(logging.INFO, logger="sprt_runner.worktree"):
+                await cleanup_worktree(path, repo_root=tmp_path)
+        finally:
+            os.close(held)
+
+        assert [argv for argv, _, _ in removal.calls] == [
+            ("git", "worktree", "remove", "--force", str(path))
+        ]
+        assert removal.holding == [()]
+        assert "which is removing it for another run" not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_a_run_that_looks_for_a_moment_is_waited_out(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # As a run's look does: it lets go, well within the time the
+        # removal gives it, and the removal takes the lock.
+        path = _checkout(tmp_path)
+        git_dir = self._git_dir(tmp_path)
+        held = _hold(git_dir, fcntl.LOCK_SH)
+        removal = _Removal(watching=git_dir)
+        monkeypatch.setattr(_worktree_mod, "_run_to_its_end", removal)
+        letting_go = threading.Timer(0.01, os.close, (held,))
+
+        letting_go.start()
+        try:
+            await cleanup_worktree(path, repo_root=tmp_path)
+        finally:
+            letting_go.join()
+
+        assert [len(fds) for fds in removal.holding] == [1]
+        assert removal.held == [True]
+
+    @pytest.mark.asyncio
+    async def test_a_git_directory_that_does_not_name_the_worktree_back_is_not_locked(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The one its .git file names is another worktree's, whose removal
+        # this isn't.
+        path = _checkout(tmp_path)
+        git_dir = self._git_dir(tmp_path)
+        (git_dir / "gitdir").write_text(f"{tmp_path / 'elsewhere' / '.git'}\n")
+        removal = _Removal(watching=git_dir)
+        monkeypatch.setattr(_worktree_mod, "_run_to_its_end", removal)
+
+        await cleanup_worktree(path, repo_root=tmp_path)
+
+        assert removal.holding == [()]
+        assert removal.held == [False]
+
+    @pytest.mark.asyncio
+    async def test_a_git_file_naming_what_no_path_can_be_is_removed_unlocked(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # A NUL in the name, which no path can hold: git decides what it is,
+        # as it would without the lock.
+        path = _checkout(tmp_path)
+        (path / ".git").write_text("gitdir: /no\0where\n")
+        removal = _Removal()
+        monkeypatch.setattr(_worktree_mod, "_run_to_its_end", removal)
+
+        await cleanup_worktree(path, repo_root=tmp_path)
+
+        assert [argv for argv, _, _ in removal.calls] == [
+            ("git", "worktree", "remove", "--force", str(path))
+        ]
+        assert removal.holding == [()]
+
+    @pytest.mark.parametrize(
+        ("locked", "said"),
+        [
+            pytest.param(
+                True, ", and a run at that commit is refused until it's done", id="locked"
+            ),
+            # Its .git gone, it names no git directory to lock: nothing then
+            # refuses such a run.
+            pytest.param(
+                False, ": a run at that commit should wait until it's done", id="unlocked"
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_when_the_wait_stops_the_log_says_whether_a_run_at_that_commit_is_refused(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        locked: bool,
+        said: str,
+    ) -> None:
+        path = _checkout(tmp_path)
+        if not locked:
+            (path / ".git").unlink()
+
+        async def removal(
+            argv: Sequence[str], *, cwd: Path, env: Mapping[str, str], holding: Sequence[int] = ()
+        ) -> tuple[int, str]:
+            await asyncio.Event().wait()
+            return 0, ""
+
+        monkeypatch.setattr(_worktree_mod, "_run_to_its_end", removal)
+        worktrees = RunWorktrees(made=[path], added=[path])
+        call = asyncio.ensure_future(remove_worktrees(worktrees, repo_root=tmp_path))
+        await _started(call)
+        call.cancel()
+        await _started(call)
+
+        with caplog.at_level(logging.WARNING, logger="sprt_runner.worktree"):
+            call.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(call, 2.0)
+
+        line = next(line for line in caplog.text.splitlines() if "Stopped waiting" in line)
+        assert line.endswith(
+            "Stopped waiting for this run's worktrees to be removed, after another interrupt. "
+            f"git goes on removing {path} by itself{said}"
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_removal_without_the_lock_says_a_run_at_that_commit_should_wait(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # Said as it starts, before anything, such as the backend's SIGKILL,
+        # could stop the run from saying it when the wait stops.
+        path = _checkout(tmp_path)
+        _cannot_lock(monkeypatch)
+        monkeypatch.setattr(_worktree_mod, "_run_to_its_end", _Removal())
+
+        with caplog.at_level(logging.INFO, logger="sprt_runner.worktree"):
+            await cleanup_worktree(path, repo_root=tmp_path)
+
+        assert (
+            f"Removing worktree at {path}, without a lock on its git directory: a run at that "
+            "commit should wait until git is done"
+        ) in caplog.messages
+
+    @pytest.mark.asyncio
+    async def test_when_the_wait_stops_on_a_reused_ones_removal_a_run_is_said_to_be_refused(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # One the run reused is checked again, then removed, locked too.
+        path = _checkout(tmp_path)
+
+        async def removal(
+            argv: Sequence[str], *, cwd: Path, env: Mapping[str, str], holding: Sequence[int] = ()
+        ) -> tuple[int, str]:
+            await asyncio.Event().wait()
+            return 0, ""
+
+        monkeypatch.setattr(_worktree_mod, "_run_to_its_end", removal)
+        git = _FakeGit(tmp_path, listed=_detached(path))
+
+        with (
+            patch("asyncio.create_subprocess_exec", new=git),
+            caplog.at_level(logging.WARNING, logger="sprt_runner.worktree"),
+        ):
+            call = asyncio.ensure_future(
+                remove_worktrees(RunWorktrees(reused=[path]), repo_root=tmp_path)
+            )
+            await _started(call)
+            call.cancel()
+            await _started(call)
+            call.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(call, 2.0)
+
+        line = next(line for line in caplog.text.splitlines() if "Stopped waiting" in line)
+        assert line.endswith(
+            f"git goes on removing {path} by itself, and a run at that commit is refused until "
+            "it's done"
+        )
+
+    @pytest.mark.asyncio
+    async def test_an_unlocked_removal_after_a_locked_one_is_not_taken_for_one(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # The run made two worktrees: the first's git directory is locked as
+        # git removes it; the second, with no .git, has none to lock.
+        first = _checkout(tmp_path)
+        second = tmp_path / ".worktrees" / OTHER_SHA
+        second.mkdir()
+
+        async def removal(
+            argv: Sequence[str], *, cwd: Path, env: Mapping[str, str], holding: Sequence[int] = ()
+        ) -> tuple[int, str]:
+            if argv[-1] == str(first):
+                return 0, ""
+            await asyncio.Event().wait()
+            return 0, ""
+
+        monkeypatch.setattr(_worktree_mod, "_run_to_its_end", removal)
+        worktrees = RunWorktrees(made=[first, second], added=[first, second])
+        call = asyncio.ensure_future(remove_worktrees(worktrees, repo_root=tmp_path))
+        await _started(call)
+        call.cancel()
+        await _started(call)
+
+        with caplog.at_level(logging.WARNING, logger="sprt_runner.worktree"):
+            call.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(call, 2.0)
+
+        line = next(line for line in caplog.text.splitlines() if "Stopped waiting" in line)
+        assert line.endswith(
+            f"git goes on removing {second} by itself: a run at that commit should wait until "
+            "it's done"
+        )
