@@ -4,22 +4,29 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
+import errno
+import io
 import json
 import logging
 import multiprocessing
 import os
 import re
 import secrets
+import select
 import shlex
 import signal
+import sys
+import threading
 import time
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar, cast
 from unittest.mock import MagicMock
 
 import pytest
+import sprt_runner.runner as _runner_mod
 from shared.storage.models import GameResult, Move
 from shared.time_control import (
     DepthTimeControl,
@@ -61,7 +68,7 @@ from sprt_runner.runner import (
     run_sprt,
     worker_entry,
 )
-from sprt_runner.worktree import EngineSpec, WorktreeError
+from sprt_runner.worktree import EngineSpec, RunWorktrees, WorktreeError
 
 # Re-export for monkeypatching
 _QUEUE_TIMEOUT_SECONDS = "sprt_runner.runner._QUEUE_TIMEOUT_SECONDS"
@@ -87,7 +94,9 @@ class _ProcessGroups:
         signalled: Signals ``os.kill`` was asked to send to one process other
             than this one, recorded instead of sent. Every fake worker's pid is
             made up, so such a signal could only reach a stranger. The fixture
-            fails the test if there are any.
+            fails the test if there are any. Signal 0, which sends nothing but
+            asks whether a process or group is there, is answered as for a
+            made-up id: with ProcessLookupError, and not recorded.
         sighup_when_leading: SIGHUP's disposition at each ``os.setpgid`` call.
         errors: Raised by the next ``os.killpg`` calls, one each, in order.
         log: When set, each ``os.killpg`` call also adds ``("killpg", pgid)``
@@ -114,6 +123,8 @@ class _ProcessGroups:
         return 0
 
     def killpg(self, pgid: int | None, sig: int) -> None:
+        if sig == 0:
+            raise ProcessLookupError(errno.ESRCH, "No such process")
         self.killed.append((pgid, sig))
         if self.log is not None:
             self.log.append(("killpg", pgid))
@@ -123,6 +134,8 @@ class _ProcessGroups:
     def kill(self, pid: int, sig: int) -> None:
         if pid == os.getpid():
             _REAL_KILL(pid, sig)
+        elif sig == 0:
+            raise ProcessLookupError(errno.ESRCH, "No such process")
         elif pid > 0:
             self.signalled.append((pid, sig))
         else:
@@ -1176,7 +1189,9 @@ class TestColorAlternationNoBook:
         """Without an opening book, swap_colors should alternate each game."""
         _FakeProcess.captured_tasks = []
 
-        async def _mock_resolve(spec: object, *, repo_root: Path) -> tuple[str, Path]:
+        async def _mock_resolve(
+            spec: object, *, repo_root: Path, worktrees: RunWorktrees
+        ) -> tuple[str, Path]:
             return "engine_cmd", Path("/fake/dir")
 
         monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _mock_resolve)
@@ -1208,7 +1223,9 @@ class TestColorAlternationNoBook:
         """Without an opening book, start_fen should always be None."""
         _FakeProcess.captured_tasks = []
 
-        async def _mock_resolve(spec: object, *, repo_root: Path) -> tuple[str, Path]:
+        async def _mock_resolve(
+            spec: object, *, repo_root: Path, worktrees: RunWorktrees
+        ) -> tuple[str, Path]:
             return "engine_cmd", Path("/fake/dir")
 
         monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _mock_resolve)
@@ -1250,7 +1267,9 @@ class TestColorAssignmentWithBook:
         def _mock_make_pairs(_fens: list[str]) -> list[OpeningPair]:
             return pairs
 
-        async def _mock_resolve(spec: object, *, repo_root: Path) -> tuple[str, Path]:
+        async def _mock_resolve(
+            spec: object, *, repo_root: Path, worktrees: RunWorktrees
+        ) -> tuple[str, Path]:
             return "engine_cmd", Path("/fake/dir")
 
         monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _mock_resolve)
@@ -1347,7 +1366,9 @@ class TestGamePersistence:
         """Games should be persisted as .eval.json + .pgn when output_dir is set."""
         _FakeProcessWithMoves.captured_tasks = []
 
-        async def _mock_resolve(spec: object, *, repo_root: Path) -> tuple[str, Path]:
+        async def _mock_resolve(
+            spec: object, *, repo_root: Path, worktrees: RunWorktrees
+        ) -> tuple[str, Path]:
             return "engine_cmd", Path("/fake/dir")
 
         monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _mock_resolve)
@@ -1382,7 +1403,9 @@ class TestGamePersistence:
         """Games should NOT be persisted when output_dir is not set."""
         _FakeProcessWithMoves.captured_tasks = []
 
-        async def _mock_resolve(spec: object, *, repo_root: Path) -> tuple[str, Path]:
+        async def _mock_resolve(
+            spec: object, *, repo_root: Path, worktrees: RunWorktrees
+        ) -> tuple[str, Path]:
             return "engine_cmd", Path("/fake/dir")
 
         monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _mock_resolve)
@@ -1410,7 +1433,9 @@ class TestGamePersistence:
         """Clock values reach the .eval.json unchanged, each under its own colour."""
         _FakeProcessWithMoves.captured_tasks = []
 
-        async def _mock_resolve(spec: object, *, repo_root: Path) -> tuple[str, Path]:
+        async def _mock_resolve(
+            spec: object, *, repo_root: Path, worktrees: RunWorktrees
+        ) -> tuple[str, Path]:
             return "engine_cmd", Path("/fake/dir")
 
         monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _mock_resolve)
@@ -1531,7 +1556,9 @@ class TestRunSprtNonBlocking:
         """
         _SlowFakeProcess.captured_tasks = []
 
-        async def _mock_resolve(spec: object, *, repo_root: Path) -> tuple[str, Path]:
+        async def _mock_resolve(
+            spec: object, *, repo_root: Path, worktrees: RunWorktrees
+        ) -> tuple[str, Path]:
             return "engine_cmd", Path("/fake/dir")
 
         monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _mock_resolve)
@@ -1646,7 +1673,9 @@ class TestDeadWorkerErrorReporting:
         _DeadFakeProcess.captured_tasks = []
         _DeadFakeProcess.next_pid = _FAKE_PID_BASE + 9000
 
-        async def _mock_resolve(spec: object, *, repo_root: Path) -> tuple[str, Path]:
+        async def _mock_resolve(
+            spec: object, *, repo_root: Path, worktrees: RunWorktrees
+        ) -> tuple[str, Path]:
             return "engine_cmd", Path("/fake/dir")
 
         monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _mock_resolve)
@@ -2156,12 +2185,14 @@ class TestHangup:
     async def test_a_finished_run_leaves_no_signal_handler_behind(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """No SIGTERM or SIGHUP handler is left on the caller's loop.
+        """No SIGTERM, SIGHUP or SIGINT handler is left on the caller's loop.
 
         SIGHUP is back at its default, where asyncio leaves a signal it
-        handled, rather than ignored.
+        handled, rather than ignored, and SIGINT's handler is the one the
+        caller had, which the run took over with one of Python's own.
         """
         old_sighup = signal.signal(signal.SIGHUP, signal.SIG_DFL)
+        sigint_before = signal.getsignal(signal.SIGINT)
         try:
             _ScriptedFakeProcess.reset([])
             _patch_engines(monkeypatch, _ScriptedFakeProcess)
@@ -2171,9 +2202,538 @@ class TestHangup:
             loop = asyncio.get_running_loop()
             assert loop.remove_signal_handler(signal.SIGTERM) is False
             assert loop.remove_signal_handler(signal.SIGHUP) is False
+            assert loop.remove_signal_handler(signal.SIGINT) is False
             assert signal.getsignal(signal.SIGHUP) is signal.SIG_DFL
+            assert signal.getsignal(signal.SIGINT) is sigint_before
         finally:
             signal.signal(signal.SIGHUP, old_sighup)
+
+
+class TestASpecThatDoesNotParse:
+    """A spec run_sprt can't parse stops it before it takes any signal over."""
+
+    @pytest.mark.asyncio
+    async def test_it_leaves_no_signal_handler_behind(self) -> None:
+        # As an empty engine id, which the backend's checks let through. A
+        # handler left behind would outlive the run's loop.
+        sigint_before = signal.getsignal(signal.SIGINT)
+        config = dataclasses.replace(_quick_config(concurrency=1), base=":abc")
+        try:
+            with pytest.raises(ValueError, match="Engine ID must not be empty"):
+                await run_sprt(config)
+
+            loop = asyncio.get_running_loop()
+            assert signal.getsignal(signal.SIGINT) is sigint_before
+            assert loop.remove_signal_handler(signal.SIGTERM) is False
+            assert loop.remove_signal_handler(signal.SIGHUP) is False
+        finally:
+            signal.signal(signal.SIGINT, sigint_before)
+
+
+@contextlib.contextmanager
+def _stray_sigints() -> Iterator[list[int]]:
+    """While open, a SIGINT that no run handles is recorded here, rather than raised in pytest.
+
+    asyncio.run then leaves SIGINT alone, and the run puts this handler back
+    when it ends: an ``_Interrupter`` that sends just as it does can't end
+    pytest's session.
+    """
+    strays: list[int] = []
+
+    def _stray(signum: int, frame: object) -> None:
+        strays.append(signum)
+
+    previous = signal.signal(signal.SIGINT, _stray)
+    try:
+        yield strays
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
+class _Interrupter(threading.Thread):
+    """Sends SIGINT to this process at each of ``moments``, once the run handles SIGINT.
+
+    Each moment is a callable that turns true when the signal is due, and
+    ``gap_s`` the least time between two. The signal goes only while the
+    run's own handler is in place: neither Python's nor
+    ``_stray_sigints``'s, under which a test runs, which records one that
+    comes too late, rather than interrupting pytest. Nothing more is sent
+    once a moment hasn't come within 10 s.
+
+    Attributes:
+        sent: How many were sent.
+    """
+
+    def __init__(self, *moments: Callable[[], bool], gap_s: float = 0.0) -> None:
+        super().__init__(daemon=True)
+        self.sent = 0
+        self._moments = moments
+        self._gap_s = gap_s
+
+    def run(self) -> None:
+        for moment in self._moments:
+            deadline = time.monotonic() + 10
+            while not moment():
+                if time.monotonic() > deadline:
+                    return
+                time.sleep(0.01)
+            handler = signal.getsignal(signal.SIGINT)
+            if (
+                handler is signal.default_int_handler
+                or getattr(handler, "__name__", "") == "_stray"
+            ):
+                return
+            os.kill(os.getpid(), signal.SIGINT)
+            self.sent += 1
+            time.sleep(self._gap_s)
+
+
+class _UnreadPipe(io.TextIOBase):
+    """Stands in for stdout piped to a reader that has stopped reading: a real pipe.
+
+    Its first ``room`` bytes go through, then it's filled, and every write
+    after that blocks, as on a full pipe, until a signal's handler raises in
+    it, or until ``limit_s`` is up, when the reader comes back and reads it
+    all. What's written goes to the pipe's descriptor, which the run may
+    point elsewhere.
+
+    Attributes:
+        blocked: Set once a write would block.
+        gave_up: Whether the reader had to come back.
+    """
+
+    def __init__(self, limit_s: float, room: int = 0) -> None:
+        super().__init__()
+        self.blocked = threading.Event()
+        self.gave_up = False
+        self._read_end, self._write_end = os.pipe()
+        self._room = room
+        if not room:
+            self._fill()
+        self._done = threading.Event()
+        self._reader = threading.Thread(target=self._come_back, args=(limit_s,), daemon=True)
+        self._reader.start()
+
+    def fileno(self) -> int:
+        return self._write_end
+
+    def writable(self) -> bool:
+        return True
+
+    def _fill(self) -> None:
+        """Fill the pipe to the last byte, as one no one reads ends up."""
+        os.set_blocking(self._write_end, False)
+        for chunk in (b"x" * 65536, b"x"):
+            with contextlib.suppress(BlockingIOError):
+                while True:
+                    os.write(self._write_end, chunk)
+        os.set_blocking(self._write_end, True)
+
+    def write(self, text: str) -> int:
+        data = text.encode()
+        if self._room:
+            # The pipe is empty, so these go through.
+            through, data = data[: self._room], data[self._room :]
+            os.write(self._write_end, through)
+            self._room -= len(through)
+            if not self._room:
+                self._fill()
+        if data:
+            _, ready, _ = select.select([], [self._write_end], [], 0)
+            if not ready:
+                self.blocked.set()
+        while data:
+            data = data[os.write(self._write_end, data) :]
+        return len(text)
+
+    def _come_back(self, limit_s: float) -> None:
+        if self._done.wait(limit_s):
+            return
+        self.gave_up = True
+        while not self._done.is_set():
+            readable, _, _ = select.select([self._read_end], [], [], 0.05)
+            if readable and not os.read(self._read_end, 65536):
+                return
+
+    def close(self) -> None:
+        self._done.set()
+        self._reader.join(timeout=5)
+        for fd in (self._read_end, self._write_end):
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        super().close()
+
+
+class TestInterrupt:
+    """SIGINT, as Ctrl-C sends it, cancels a run as SIGTERM does, and ends it as KeyboardInterrupt.
+
+    The run handles SIGINT itself, rather than leave it to asyncio.run, so
+    that through the removal of its worktrees only a second Ctrl-C stops the
+    wait for them (see ``remove_worktrees``): a SIGTERM after it, as the
+    backend sends when ``make dev`` is stopped with Ctrl-C, doesn't. As
+    asyncio.run does, a second SIGINT before the run has taken the first
+    raises KeyboardInterrupt where the run is, as when it's blocked writing
+    to a pipe no one reads. main() exits 130 for a KeyboardInterrupt. The
+    tests run the run as main() does, with asyncio.run, since a
+    KeyboardInterrupt ends any loop it's raised in.
+    """
+
+    @staticmethod
+    def _patch(monkeypatch: pytest.MonkeyPatch, made: Path) -> tuple[list[str], threading.Event]:
+        """Workers that play on, a worktree the run made, and a removal that takes 0.5 s."""
+        _ScriptedFakeProcess.reset([], default="play_forever")
+        _patch_engines(monkeypatch, _ScriptedFakeProcess)
+
+        async def _resolve(
+            spec: object, *, repo_root: Path, worktrees: RunWorktrees
+        ) -> tuple[str, Path]:
+            if made not in worktrees.made:
+                worktrees.made.append(made)
+                worktrees.added.append(made)
+            return "engine_cmd", Path("/fake/dir")
+
+        monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _resolve)
+        removal: list[str] = []
+        removing = threading.Event()
+
+        async def _cleanup(path: Path, **_: object) -> None:
+            removing.set()
+            try:
+                await asyncio.sleep(0.5)
+            except asyncio.CancelledError:
+                removal.append("stopped")
+                raise
+            removal.append("finished")
+
+        monkeypatch.setattr("sprt_runner.worktree.cleanup_worktree", _cleanup)
+        return removal, removing
+
+    def test_one_sigint_stops_the_run_as_an_interrupt(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    ) -> None:
+        removal, _ = self._patch(monkeypatch, tmp_path / ".worktrees" / "made")
+        interrupter = _Interrupter(lambda: len(_ScriptedFakeProcess.instances) >= 2)
+
+        with _stray_sigints() as strays, pytest.raises(KeyboardInterrupt):
+            interrupter.start()
+            asyncio.run(_run_within(_quick_config(concurrency=2), 10.0, monkeypatch))
+        interrupter.join(timeout=10)
+
+        assert (interrupter.sent, strays) == (1, [])
+        assert removal == ["finished"]
+        messages = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line]
+        assert messages[-1]["type"] == "interrupted"
+
+    def test_a_second_sigint_during_the_cleanup_stops_the_wait(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # As when someone presses Ctrl-C again while the run cleans up: git,
+        # in a session of its own, finishes the removal under way by itself.
+        removal, removing = self._patch(monkeypatch, tmp_path / ".worktrees" / "made")
+        interrupter = _Interrupter(
+            lambda: len(_ScriptedFakeProcess.instances) >= 2, removing.is_set
+        )
+
+        with (
+            caplog.at_level(logging.WARNING, logger="sprt_runner.worktree"),
+            _stray_sigints() as strays,
+            pytest.raises(KeyboardInterrupt),
+        ):
+            interrupter.start()
+            asyncio.run(_run_within(_quick_config(concurrency=2), 10.0, monkeypatch))
+        interrupter.join(timeout=10)
+
+        assert (interrupter.sent, strays) == (2, [])
+        assert removal == ["stopped"]
+        assert "after another interrupt" in caplog.text
+
+    def test_a_sigterm_that_stopped_the_run_bounds_the_removals_by_the_time_limit(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # As when the backend cancels a test: it sends nothing but SIGTERM,
+        # whose cancel stopping the games is spent, so the limit starts as the
+        # removals do. The signal is sent from the run's own loop, while the
+        # run surely handles it: sent any later, it would end pytest.
+        monkeypatch.setattr("sprt_runner.worktree._FINISH_REMOVING_S", 0.05)
+        removal, _ = self._patch(monkeypatch, tmp_path / ".worktrees" / "made")
+        resolve = cast(
+            "Callable[..., Awaitable[tuple[str, Path]]]", _runner_mod.resolve_engine_path
+        )
+
+        def _sigterm() -> None:
+            if signal.getsignal(signal.SIGTERM) not in (signal.SIG_DFL, signal.SIG_IGN, None):
+                os.kill(os.getpid(), signal.SIGTERM)
+
+        async def _resolve_then_stop(
+            spec: object, *, repo_root: Path, worktrees: RunWorktrees
+        ) -> tuple[str, Path]:
+            asyncio.get_running_loop().call_later(0.3, _sigterm)
+            return await resolve(spec, repo_root=repo_root, worktrees=worktrees)
+
+        monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _resolve_then_stop)
+
+        with (
+            caplog.at_level(logging.WARNING, logger="sprt_runner.worktree"),
+            _stray_sigints() as strays,
+            pytest.raises(asyncio.CancelledError),
+        ):
+            asyncio.run(_run_within(_quick_config(concurrency=2), 10.0, monkeypatch))
+
+        assert strays == []
+        assert removal == ["stopped"]
+        assert "Stopped waiting for this run's worktrees to be removed, after 0.05 s" in caplog.text
+
+    @pytest.mark.parametrize("after", [signal.SIGTERM, signal.SIGHUP])
+    def test_another_signal_after_sigint_lets_the_removals_finish(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+        after: signal.Signals,
+    ) -> None:
+        # As when make dev is stopped with Ctrl-C: the terminal's SIGINT
+        # reaches the runner, in the backend's process group, and the
+        # backend's own shutdown sends SIGTERM a moment later. The removal
+        # sends it itself, from the run's own thread, while the run surely
+        # handles it: sent any later, it would end pytest.
+        removal, _ = self._patch(monkeypatch, tmp_path / ".worktrees" / "made")
+
+        async def _cleanup(path: Path, **_: object) -> None:
+            # A run that didn't handle it would let it end pytest.
+            assert signal.getsignal(after) not in (signal.SIG_DFL, signal.SIG_IGN, None)
+            os.kill(os.getpid(), after)
+            try:
+                await asyncio.sleep(0.5)
+            except asyncio.CancelledError:
+                removal.append("stopped")
+                raise
+            removal.append("finished")
+
+        monkeypatch.setattr("sprt_runner.worktree.cleanup_worktree", _cleanup)
+        interrupter = _Interrupter(lambda: len(_ScriptedFakeProcess.instances) >= 2)
+        old = signal.signal(signal.SIGHUP, signal.SIG_DFL)
+        try:
+            with (
+                caplog.at_level(logging.INFO, logger="sprt_runner.runner"),
+                _stray_sigints() as strays,
+                pytest.raises(KeyboardInterrupt),
+            ):
+                interrupter.start()
+                asyncio.run(_run_within(_quick_config(concurrency=2), 10.0, monkeypatch))
+            interrupter.join(timeout=10)
+        finally:
+            signal.signal(signal.SIGHUP, old)
+
+        assert (interrupter.sent, strays) == (1, [])
+        assert removal == ["finished"]
+        assert f"Received {after.name} — the run is already stopping" in caplog.text
+
+    def test_a_second_sigint_while_the_run_is_blocked_on_its_output_ends_it(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        # As when its output goes to a pager that's open but not reading: the
+        # loop, stuck in the write, never takes the first, so the second is
+        # raised in the write, as asyncio.run would raise it. Nothing after
+        # it may block on that output, nor does it.
+        self._patch(monkeypatch, tmp_path / ".worktrees" / "made")
+        pipe = _UnreadPipe(limit_s=5.0)
+        monkeypatch.setattr(sys, "stdout", pipe)
+        interrupter = _Interrupter(pipe.blocked.is_set, pipe.blocked.is_set, gap_s=0.2)
+
+        try:
+            with _stray_sigints() as strays, pytest.raises(KeyboardInterrupt):
+                interrupter.start()
+                asyncio.run(_run_within(_quick_config(concurrency=2), 10.0, monkeypatch))
+            interrupter.join(timeout=10)
+        finally:
+            pipe.close()
+
+        assert (interrupter.sent, strays) == (2, [])
+        assert not pipe.gave_up
+
+    def test_a_second_sigint_while_the_stopping_run_is_blocked_on_its_output_ends_it(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        # The first Ctrl-C stopped the games, and the run's last line, which
+        # says so, is blocked: the loop took the first, so the second isn't
+        # raised, but no write may block the run's end any more.
+        self._patch(monkeypatch, tmp_path / ".worktrees" / "made")
+        config = dataclasses.replace(_quick_config(concurrency=2), seed=1234567890)
+        pipe = _UnreadPipe(limit_s=5.0, room=len(format_start_message(1234567890)) + 1)
+        monkeypatch.setattr(sys, "stdout", pipe)
+        interrupter = _Interrupter(
+            lambda: len(_ScriptedFakeProcess.instances) >= 2, pipe.blocked.is_set, gap_s=0.2
+        )
+
+        try:
+            with _stray_sigints() as strays, pytest.raises(KeyboardInterrupt):
+                interrupter.start()
+                asyncio.run(_run_within(config, 10.0, monkeypatch))
+            interrupter.join(timeout=10)
+        finally:
+            pipe.close()
+
+        assert (interrupter.sent, strays) == (2, [])
+        assert not pipe.gave_up
+
+    def test_two_sigints_while_another_task_runs_are_both_handed_to_the_loop(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # As when a second Ctrl-C lands before the loop has taken the first,
+        # while the removals, not the run, run something synchronous, such
+        # as starting git: raised there, it would end them, and the stop's
+        # word on what's left with them. The removal sends both itself, from
+        # the run's own thread, while the run surely handles SIGINT.
+        removal, _ = self._patch(monkeypatch, tmp_path / ".worktrees" / "made")
+
+        async def _cleanup(path: Path, **_: object) -> None:
+            handler = signal.getsignal(signal.SIGINT)
+            assert getattr(handler, "__name__", "") == "_on_sigint"
+            os.kill(os.getpid(), signal.SIGINT)
+            os.kill(os.getpid(), signal.SIGINT)
+            try:
+                await asyncio.sleep(0.5)
+            except asyncio.CancelledError:
+                removal.append("stopped")
+                raise
+            removal.append("finished")
+
+        monkeypatch.setattr("sprt_runner.worktree.cleanup_worktree", _cleanup)
+        interrupter = _Interrupter(lambda: len(_ScriptedFakeProcess.instances) >= 2)
+
+        with (
+            caplog.at_level(logging.WARNING, logger="sprt_runner.worktree"),
+            _stray_sigints() as strays,
+            pytest.raises(KeyboardInterrupt),
+        ):
+            interrupter.start()
+            asyncio.run(_run_within(_quick_config(concurrency=2), 10.0, monkeypatch))
+        interrupter.join(timeout=10)
+
+        assert (interrupter.sent, strays) == (1, [])
+        assert removal == ["stopped"]
+        assert (
+            "Stopped waiting for this run's worktrees to be removed, after another interrupt"
+            in caplog.text
+        )
+
+    def test_a_sigint_after_a_sigterm_is_not_called_a_second_sigint(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # The backend's SIGTERM stopped the run; then someone pressed Ctrl-C.
+        # Both are sent from the run's own loop, while it surely handles them.
+        removal, _ = self._patch(monkeypatch, tmp_path / ".worktrees" / "made")
+        resolve = cast(
+            "Callable[..., Awaitable[tuple[str, Path]]]", _runner_mod.resolve_engine_path
+        )
+
+        def _sigterm() -> None:
+            if signal.getsignal(signal.SIGTERM) not in (signal.SIG_DFL, signal.SIG_IGN, None):
+                os.kill(os.getpid(), signal.SIGTERM)
+
+        async def _resolve_then_stop(
+            spec: object, *, repo_root: Path, worktrees: RunWorktrees
+        ) -> tuple[str, Path]:
+            asyncio.get_running_loop().call_later(0.3, _sigterm)
+            return await resolve(spec, repo_root=repo_root, worktrees=worktrees)
+
+        async def _cleanup(path: Path, **_: object) -> None:
+            handler = signal.getsignal(signal.SIGINT)
+            assert getattr(handler, "__name__", "") == "_on_sigint"
+            os.kill(os.getpid(), signal.SIGINT)
+            try:
+                await asyncio.sleep(0.5)
+            except asyncio.CancelledError:
+                removal.append("stopped")
+                raise
+            removal.append("finished")
+
+        monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _resolve_then_stop)
+        monkeypatch.setattr("sprt_runner.worktree.cleanup_worktree", _cleanup)
+
+        with (
+            caplog.at_level(logging.INFO, logger="sprt_runner.runner"),
+            _stray_sigints() as strays,
+            pytest.raises(KeyboardInterrupt),
+        ):
+            asyncio.run(_run_within(_quick_config(concurrency=2), 10.0, monkeypatch))
+
+        assert strays == []
+        assert removal == ["stopped"]
+        assert "Received SIGINT again" not in caplog.text
+        assert (
+            "Received SIGINT while the run is stopping — cancelling SPRT task again" in caplog.text
+        )
+
+    def test_a_run_that_ignores_sigint_is_not_told_ctrl_c_stops_the_wait(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # As a background job, started ignoring SIGINT: only the time limit
+        # stops the wait. SIGTERM, sent from the run's own loop while it
+        # surely handles it, stops the run.
+        monkeypatch.setattr("sprt_runner.worktree._FINISH_REMOVING_S", 0.05)
+        self._patch(monkeypatch, tmp_path / ".worktrees" / "made")
+        resolve = cast(
+            "Callable[..., Awaitable[tuple[str, Path]]]", _runner_mod.resolve_engine_path
+        )
+
+        def _sigterm() -> None:
+            if signal.getsignal(signal.SIGTERM) not in (signal.SIG_DFL, signal.SIG_IGN, None):
+                os.kill(os.getpid(), signal.SIGTERM)
+
+        async def _resolve_then_stop(
+            spec: object, *, repo_root: Path, worktrees: RunWorktrees
+        ) -> tuple[str, Path]:
+            asyncio.get_running_loop().call_later(0.3, _sigterm)
+            return await resolve(spec, repo_root=repo_root, worktrees=worktrees)
+
+        monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _resolve_then_stop)
+        old = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        try:
+            with (
+                caplog.at_level(logging.WARNING, logger="sprt_runner.worktree"),
+                pytest.raises(asyncio.CancelledError),
+            ):
+                asyncio.run(_run_within(_quick_config(concurrency=2), 10.0, monkeypatch))
+        finally:
+            signal.signal(signal.SIGINT, old)
+
+        assert "Finishing the removal of this run's worktrees first" in caplog.text
+        assert "Ctrl-C" not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_a_run_started_ignoring_sigint_plays_on_through_one(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """As a shell starts a background job: SIGINT stays ignored, so Ctrl-C changes nothing.
+
+        The signal is sent only while it's still ignored and the run is still
+        going, so a run that took SIGINT over fails here instead of
+        interrupting pytest with it.
+        """
+        old_sigint = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        _ScriptedFakeProcess.reset([], default="play_forever")
+        _patch_engines(monkeypatch, _ScriptedFakeProcess)
+        run = asyncio.create_task(run_sprt(_quick_config(concurrency=2)))
+        try:
+            deadline = time.monotonic() + 5
+            while len(_ScriptedFakeProcess.instances) < 2:
+                assert time.monotonic() < deadline, "the run didn't start two workers within 5 s"
+                await asyncio.sleep(0.01)
+            assert signal.getsignal(signal.SIGINT) is signal.SIG_IGN
+
+            os.kill(os.getpid(), signal.SIGINT)
+            await asyncio.sleep(0.2)
+
+            assert not run.done()
+        finally:
+            if not run.done():
+                run.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await run
+            after = signal.getsignal(signal.SIGINT)
+            signal.signal(signal.SIGINT, old_sigint)
+        assert after is signal.SIG_IGN
 
 
 class TestFailedGames:
@@ -2508,7 +3068,9 @@ class TestQueueExceptionHandling:
         _DeadFakeProcess.captured_tasks = []
         _DeadFakeProcess.next_pid = _FAKE_PID_BASE + 9000
 
-        async def _mock_resolve(spec: object, *, repo_root: Path) -> tuple[str, Path]:
+        async def _mock_resolve(
+            spec: object, *, repo_root: Path, worktrees: RunWorktrees
+        ) -> tuple[str, Path]:
             return "engine_cmd", Path("/fake/dir")
 
         monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _mock_resolve)
@@ -2544,7 +3106,9 @@ class TestQueueExceptionHandling:
         _QueueErrorFakeProcess.next_pid = _FAKE_PID_BASE + 11000
         _QueueErrorFakeProcess.exception_to_raise = EOFError
 
-        async def _mock_resolve(spec: object, *, repo_root: Path) -> tuple[str, Path]:
+        async def _mock_resolve(
+            spec: object, *, repo_root: Path, worktrees: RunWorktrees
+        ) -> tuple[str, Path]:
             return "engine_cmd", Path("/fake/dir")
 
         monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _mock_resolve)
@@ -2578,7 +3142,9 @@ class TestQueueExceptionHandling:
         _QueueErrorFakeProcess.next_pid = _FAKE_PID_BASE + 11000
         _QueueErrorFakeProcess.exception_to_raise = OSError
 
-        async def _mock_resolve(spec: object, *, repo_root: Path) -> tuple[str, Path]:
+        async def _mock_resolve(
+            spec: object, *, repo_root: Path, worktrees: RunWorktrees
+        ) -> tuple[str, Path]:
             return "engine_cmd", Path("/fake/dir")
 
         monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _mock_resolve)
@@ -2627,7 +3193,9 @@ class TestSetupFailuresAreFatal:
     ) -> None:
         """A failed build is reported as the run's only line."""
 
-        async def _failing_resolve(spec: object, *, repo_root: Path) -> tuple[str, Path]:
+        async def _failing_resolve(
+            spec: object, *, repo_root: Path, worktrees: RunWorktrees
+        ) -> tuple[str, Path]:
             raise WorktreeError("Engine build failed in 'engines/x':\nboom")
 
         _patch_engines(monkeypatch, _FakeProcess)
@@ -2787,7 +3355,9 @@ async def _run_to_fatal_stop(
 def _patch_engines(monkeypatch: pytest.MonkeyPatch, process_class: type) -> None:
     """Resolve both engines to a fake command and use ``process_class`` for workers."""
 
-    async def _mock_resolve(spec: object, *, repo_root: Path) -> tuple[str, Path]:
+    async def _mock_resolve(
+        spec: object, *, repo_root: Path, worktrees: RunWorktrees
+    ) -> tuple[str, Path]:
         return "engine_cmd", Path("/fake/dir")
 
     monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _mock_resolve)
@@ -3645,19 +4215,26 @@ class TestGameLimits:
         specs.
         """
         resolved: list[object] = []
-        removed: list[Path] = []
+        removed: list[RunWorktrees] = []
 
-        async def _resolve(spec: object, *, repo_root: Path) -> tuple[str, Path]:
+        async def _resolve_commits(specs: object, *, repo_root: Path) -> object:
+            resolved.append(specs)
+            return specs
+
+        async def _resolve(
+            spec: object, *, repo_root: Path, worktrees: RunWorktrees
+        ) -> tuple[str, Path]:
             resolved.append(spec)
             return "engine_cmd", Path("/fake/dir")
 
-        async def _cleanup(worktree_path: Path, *, repo_root: Path) -> None:
-            removed.append(worktree_path)
+        async def _remove(worktrees: RunWorktrees, *, repo_root: Path) -> None:
+            removed.append(worktrees)
 
         _ScriptedFakeProcess.reset([])
         monkeypatch.setattr("sprt_runner.runner.multiprocessing.Process", _ScriptedFakeProcess)
+        monkeypatch.setattr("sprt_runner.runner.resolve_commits", _resolve_commits)
         monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _resolve)
-        monkeypatch.setattr("sprt_runner.runner.cleanup_worktree", _cleanup)
+        monkeypatch.setattr("sprt_runner.runner.remove_worktrees", _remove)
         config = _quick_config(concurrency=1)
         config.base, config.test = "lab:abc1234", "lab:def5678"
         config.early_stop = early_stop
@@ -4698,7 +5275,9 @@ class TestMainExitCodes:
         missing, so it stops before launching anything.
         """
 
-        async def _resolve(spec: object, *, repo_root: Path) -> tuple[str, Path]:
+        async def _resolve(
+            spec: object, *, repo_root: Path, worktrees: RunWorktrees
+        ) -> tuple[str, Path]:
             if failure == "build":
                 raise WorktreeError("Engine build failed")
             return "engine_cmd", Path("/fake/dir")
@@ -4796,7 +5375,9 @@ class TestRunSprtTimeLimitWiring:
         """Run the SPRT loop against fake workers and return their game configs."""
         _FakeProcess.captured_tasks = []
 
-        async def _mock_resolve(spec: object, *, repo_root: Path) -> tuple[str, Path]:
+        async def _mock_resolve(
+            spec: object, *, repo_root: Path, worktrees: RunWorktrees
+        ) -> tuple[str, Path]:
             return "engine_cmd", Path("/fake/dir")
 
         monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _mock_resolve)
@@ -4857,120 +5438,257 @@ class TestRunSprtTimeLimitWiring:
         assert config.handshake_timeout_ms == DEFAULT_HANDSHAKE_TIMEOUT_MS
 
 
+class _GitUnderTheRun:
+    """Stands in for git under ``run_sprt``: names resolve to ``SHA``, and removals are recorded.
+
+    git's removals run outside asyncio (see ``_run_to_its_end``), whose
+    stand-in, ``remove``, records them too.
+
+    Attributes:
+        resolved: Each name git was asked to resolve, as given.
+        removed: The arguments of each ``git worktree remove``, after ``remove``.
+    """
+
+    SHA = "a" * 40
+
+    def __init__(self) -> None:
+        self.resolved: list[str] = []
+        self.removed: list[tuple[str, ...]] = []
+
+    async def __call__(self, *argv: str, **kwargs: object) -> _GitDone:
+        assert argv[0] == "git"
+        args = argv[1:]
+        while args[:1] == ("-c",):
+            args = args[2:]
+        if args[0] == "rev-parse":
+            self.resolved.append(args[-1])
+            return _GitDone(f"{self.SHA}\n")
+        raise AssertionError(f"unexpected git call: {argv}")
+
+    async def remove(
+        self,
+        argv: Sequence[str],
+        *,
+        cwd: Path,
+        env: Mapping[str, str],
+        holding: Sequence[int] = (),
+    ) -> tuple[int, str]:
+        assert tuple(argv[:3]) == ("git", "worktree", "remove"), argv
+        self.removed.append(tuple(argv[3:]))
+        return 0, ""
+
+
+class _GitDone:
+    """A git process that has finished, with exit code 0."""
+
+    pid = _FAKE_PID_BASE + 13000
+    returncode = 0
+
+    def __init__(self, out: str = "") -> None:
+        self._out = out.encode()
+
+    async def communicate(self) -> tuple[bytes, bytes]:
+        return self._out, b""
+
+
 class TestWorktreeCleanupAfterSprt:
-    """Tests verifying worktree cleanup after run_sprt() completes."""
+    """run_sprt removes the worktrees its run made or reused, and nothing else.
 
-    @pytest.mark.asyncio
-    async def test_cleanup_called_after_run_sprt(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Worktree cleanup should be called after run_sprt() completes."""
-        _FakeProcess.captured_tasks = []
+    ``resolve_engine_path`` adds each worktree it makes or reuses to the run's
+    ``RunWorktrees``; a ``.worktrees/<sha>`` it refuses stays out of it, and so
+    stays where it was. git stands in for itself, so a removal made any other
+    way, such as from the specs, shows too.
+    """
 
-        created_worktrees: list[Path] = [Path("/fake/worktree/abc123")]
-
-        async def _mock_resolve(spec: object, *, repo_root: Path) -> tuple[str, Path]:
-            return "engine_cmd", Path("/fake/dir")
-
-        def _mock_collect(base: object, test: object, repo_root: Path) -> list[Path]:
-            return created_worktrees
-
-        monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _mock_resolve)
-        monkeypatch.setattr("sprt_runner.runner.parse_engine_spec", _mock_parse_engine_spec)
-        monkeypatch.setattr("sprt_runner.runner.multiprocessing.Process", _FakeProcess)
-        monkeypatch.setattr("sprt_runner.runner._collect_worktree_paths", _mock_collect)
-
-        cleanup_calls: list[Path] = []
-
-        async def _mock_cleanup(path: Path, *, repo_root: Path) -> None:
-            cleanup_calls.append(path)
-
-        monkeypatch.setattr("sprt_runner.runner.cleanup_worktree", _mock_cleanup)
-
+    @staticmethod
+    def _config(root: Path, **changes: object) -> RunConfig:
+        # The test spec names its commit in full, as the fake git resolves
+        # it: a cleanup made from the specs would aim at its worktree.
         config = RunConfig(
             base="base-engine",
-            test="test-engine:abc123",
+            test=f"test-engine:{_GitUnderTheRun.SHA}",
             time_control=FixedTimeControl(movetime_ms=100),
             elo0=0.0,
             elo1=500.0,
             book_path=None,
+            repo_root=root,
         )
+        return dataclasses.replace(config, **changes)
 
-        await run_sprt(config)
+    @staticmethod
+    def _patch(
+        monkeypatch: pytest.MonkeyPatch,
+        resolve: Callable[..., Awaitable[tuple[str, Path]]],
+    ) -> _GitUnderTheRun:
+        git = _GitUnderTheRun()
+        monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", resolve)
+        monkeypatch.setattr("sprt_runner.runner.multiprocessing.Process", _FakeProcess)
+        monkeypatch.setattr("asyncio.create_subprocess_exec", git)
+        monkeypatch.setattr("sprt_runner.worktree._run_to_its_end", git.remove)
+        return git
 
-        assert cleanup_calls == [Path("/fake/worktree/abc123")]
+    @staticmethod
+    def _worktree(root: Path) -> Path:
+        """The test spec's worktree, there on disk."""
+        path = root / ".worktrees" / _GitUnderTheRun.SHA
+        path.mkdir(parents=True)
+        return path
 
     @pytest.mark.asyncio
-    async def test_keep_worktrees_skips_cleanup(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """With keep_worktrees=True, cleanup should not be called."""
+    async def test_the_worktrees_the_run_made_are_removed(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
         _FakeProcess.captured_tasks = []
+        made = self._worktree(tmp_path)
+        seen: list[tuple[object, RunWorktrees]] = []
 
-        created_worktrees: list[Path] = [Path("/fake/worktree/abc123")]
-
-        async def _mock_resolve(spec: object, *, repo_root: Path) -> tuple[str, Path]:
+        async def _resolve(
+            spec: object, *, repo_root: Path, worktrees: RunWorktrees
+        ) -> tuple[str, Path]:
+            seen.append((spec, worktrees))
+            if not worktrees.made:
+                # As _create_worktree notes it, before git adds it and after.
+                worktrees.made.append(made)
+                worktrees.added.append(made)
             return "engine_cmd", Path("/fake/dir")
 
-        def _mock_collect(base: object, test: object, repo_root: Path) -> list[Path]:
-            return created_worktrees
+        git = self._patch(monkeypatch, _resolve)
 
-        monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _mock_resolve)
-        monkeypatch.setattr("sprt_runner.runner.parse_engine_spec", _mock_parse_engine_spec)
-        monkeypatch.setattr("sprt_runner.runner.multiprocessing.Process", _FakeProcess)
-        monkeypatch.setattr("sprt_runner.runner._collect_worktree_paths", _mock_collect)
+        await run_sprt(self._config(tmp_path))
 
-        cleanup_calls: list[Path] = []
+        # Given once, --force leaves one someone has locked since.
+        assert git.removed == [("--force", str(made))]
+        # Engine resolution saw the test spec's commit resolved, and both
+        # specs shared the run's worktrees.
+        assert [spec for spec, _ in seen] == [
+            EngineSpec(engine_id="base-engine", commit=None),
+            EngineSpec(engine_id="test-engine", commit=_GitUnderTheRun.SHA),
+        ]
+        assert seen[0][1] is seen[1][1]
 
-        async def _mock_cleanup(path: Path, *, repo_root: Path) -> None:
-            cleanup_calls.append(path)
+    @pytest.mark.asyncio
+    async def test_both_specs_commits_are_resolved_before_either_engine_is(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        # So a name that doesn't resolve stops the run before anything is
+        # checked out or built, and the engines get the commits' full SHAs.
+        _FakeProcess.captured_tasks = []
+        seen: list[tuple[object, set[str]]] = []
+        gits: list[_GitUnderTheRun] = []
 
-        monkeypatch.setattr("sprt_runner.runner.cleanup_worktree", _mock_cleanup)
+        async def _resolve(
+            spec: object, *, repo_root: Path, worktrees: RunWorktrees
+        ) -> tuple[str, Path]:
+            seen.append((spec, set(gits[0].resolved)))
+            return "engine_cmd", Path("/fake/dir")
 
-        config = RunConfig(
-            base="base-engine",
-            test="test-engine:abc123",
-            time_control=FixedTimeControl(movetime_ms=100),
-            elo0=0.0,
-            elo1=500.0,
-            book_path=None,
-            keep_worktrees=True,
-        )
+        gits.append(self._patch(monkeypatch, _resolve))
+        config = self._config(tmp_path, base="base-engine:main", test="test-engine:v2")
 
         await run_sprt(config)
 
-        assert cleanup_calls == []
+        both = {"main^{commit}", "v2^{commit}"}
+        assert seen == [
+            (EngineSpec(engine_id="base-engine", commit=_GitUnderTheRun.SHA), both),
+            (EngineSpec(engine_id="test-engine", commit=_GitUnderTheRun.SHA), both),
+        ]
 
     @pytest.mark.asyncio
-    async def test_cleanup_called_on_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Worktree cleanup should be called even when run_sprt() stops on a fatal error."""
-        created_worktrees: list[Path] = [Path("/fake/worktree/abc123")]
+    async def test_keep_worktrees_skips_cleanup(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        _FakeProcess.captured_tasks = []
+        made = self._worktree(tmp_path)
 
-        async def _failing_resolve(spec: object, *, repo_root: Path) -> tuple[str, Path]:
+        async def _resolve(
+            spec: object, *, repo_root: Path, worktrees: RunWorktrees
+        ) -> tuple[str, Path]:
+            worktrees.made.append(made)
+            worktrees.added.append(made)
+            return "engine_cmd", Path("/fake/dir")
+
+        git = self._patch(monkeypatch, _resolve)
+
+        await run_sprt(self._config(tmp_path, keep_worktrees=True))
+
+        assert git.removed == []
+
+    @pytest.mark.asyncio
+    async def test_a_worktree_made_before_a_fatal_error_is_removed(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        calls: list[object] = []
+        made = self._worktree(tmp_path)
+
+        async def _resolve(
+            spec: object, *, repo_root: Path, worktrees: RunWorktrees
+        ) -> tuple[str, Path]:
+            calls.append(spec)
+            if len(calls) == 1:
+                worktrees.made.append(made)
+                worktrees.added.append(made)
+                return "engine_cmd", Path("/fake/dir")
             raise RuntimeError("engine resolution failed")
 
-        def _mock_collect(base: object, test: object, repo_root: Path) -> list[Path]:
-            return created_worktrees
-
-        monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _failing_resolve)
-        monkeypatch.setattr("sprt_runner.runner.parse_engine_spec", _mock_parse_engine_spec)
-        monkeypatch.setattr("sprt_runner.runner._collect_worktree_paths", _mock_collect)
-
-        cleanup_calls: list[Path] = []
-
-        async def _mock_cleanup(path: Path, *, repo_root: Path) -> None:
-            cleanup_calls.append(path)
-
-        monkeypatch.setattr("sprt_runner.runner.cleanup_worktree", _mock_cleanup)
-
-        config = RunConfig(
-            base="base-engine",
-            test="test-engine:abc123",
-            time_control=FixedTimeControl(movetime_ms=100),
-            elo0=0.0,
-            elo1=500.0,
-        )
+        git = self._patch(monkeypatch, _resolve)
 
         with pytest.raises(RunAbortedError):
-            await run_sprt(config)
+            await run_sprt(self._config(tmp_path))
 
-        assert cleanup_calls == [Path("/fake/worktree/abc123")]
+        assert git.removed == [("--force", str(made))]
+
+    @pytest.mark.asyncio
+    async def test_a_worktree_git_did_not_finish_adding_is_removed_though_locked(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        # git locks a worktree as it adds it ("initializing"), and leaves the
+        # lock if it's stopped part-way, as when the run is cancelled.
+        made = self._worktree(tmp_path)
+
+        async def _resolve(
+            spec: object, *, repo_root: Path, worktrees: RunWorktrees
+        ) -> tuple[str, Path]:
+            if spec == EngineSpec(engine_id="base-engine", commit=None):
+                return "engine_cmd", Path("/fake/dir")
+            worktrees.made.append(made)
+            raise WorktreeError("git couldn't check out commit")
+
+        git = self._patch(monkeypatch, _resolve)
+
+        with pytest.raises(RunAbortedError):
+            await run_sprt(self._config(tmp_path))
+
+        assert git.removed == [("--force", "--force", str(made))]
+
+    @pytest.mark.asyncio
+    async def test_a_refused_worktree_is_left_alone(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        tmp_path: Path,
+    ) -> None:
+        # The test spec names a commit, whose .worktrees/<sha> is there on
+        # disk: removed from the specs, as before, it would show.
+        refused = self._worktree(tmp_path)
+
+        async def _resolve(
+            spec: object, *, repo_root: Path, worktrees: RunWorktrees
+        ) -> tuple[str, Path]:
+            raise WorktreeError(
+                f"the worktree directory for commit {_GitUnderTheRun.SHA} already exists, but it "
+                "has uncommitted changes"
+            )
+
+        git = self._patch(monkeypatch, _resolve)
+
+        with pytest.raises(RunAbortedError):
+            await run_sprt(self._config(tmp_path))
+
+        assert git.removed == []
+        assert refused.exists()
+        last = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+        assert last["type"] == "error"
+        assert "already exists, but it has uncommitted changes" in last["message"]
 
 
 # ---------------------------------------------------------------------------
@@ -5047,7 +5765,9 @@ class TestSigkillFallback:
         _StubbornFakeProcess.next_pid = _FAKE_PID_BASE + 11000
         _StubbornFakeProcess.kill_called = []
 
-        async def _mock_resolve(spec: object, *, repo_root: Path) -> tuple[str, Path]:
+        async def _mock_resolve(
+            spec: object, *, repo_root: Path, worktrees: RunWorktrees
+        ) -> tuple[str, Path]:
             return "engine_cmd", Path("/fake/dir")
 
         monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _mock_resolve)
@@ -5116,7 +5836,9 @@ class TestSigkillFallback:
         _PromptFakeProcess.captured_tasks = []
         _PromptFakeProcess.next_pid = _FAKE_PID_BASE + 7000
 
-        async def _mock_resolve(spec: object, *, repo_root: Path) -> tuple[str, Path]:
+        async def _mock_resolve(
+            spec: object, *, repo_root: Path, worktrees: RunWorktrees
+        ) -> tuple[str, Path]:
             return "engine_cmd", Path("/fake/dir")
 
         monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _mock_resolve)
@@ -5281,6 +6003,29 @@ class TestTerminateAllWorkers:
             *(("terminate", _PID_B), ("join", _PID_B), ("killpg", _PID_B)),
         ]
 
+    def test_an_interrupt_while_a_worker_is_joined_kills_the_rest_first(
+        self, process_groups: _ProcessGroups
+    ) -> None:
+        """A second Ctrl-C can raise KeyboardInterrupt here (see ``run_sprt``).
+
+        Every worker not yet ended, and its engines, gets SIGKILL before it goes
+        on: left, they'd play out their games, which the runner would then wait
+        for as it exits.
+        """
+        events: list[tuple[str, int | None]] = []
+        process_groups.log = events
+        stuck = _RecordedWorker(_PID_A, events, interrupted_at_join=True)
+        workers = [stuck, _RecordedWorker(_PID_B, events)]
+
+        with pytest.raises(KeyboardInterrupt):
+            _terminate_all_workers(cast("list[multiprocessing.Process]", workers))
+
+        assert events == [
+            *(("terminate", _PID_A), ("join", _PID_A)),
+            *(("kill", _PID_A), ("killpg", _PID_A)),
+            *(("kill", _PID_B), ("killpg", _PID_B)),
+        ]
+
     def test_a_worker_that_never_started_has_no_group_to_kill(
         self, process_groups: _ProcessGroups
     ) -> None:
@@ -5301,7 +6046,8 @@ class _RecordedWorker:
 
     It exits on ``terminate()``, unless it ignores SIGTERM, and on ``kill()``,
     unless it survives SIGKILL for a while, as a process in uninterruptible
-    sleep does.
+    sleep does. ``interrupted_at_join``, its first ``join()`` raises
+    KeyboardInterrupt.
     """
 
     def __init__(
@@ -5311,11 +6057,13 @@ class _RecordedWorker:
         *,
         ignores_sigterm: bool = False,
         survives_sigkill: bool = False,
+        interrupted_at_join: bool = False,
     ) -> None:
         self.pid = pid
         self._events = events
         self._ignores_sigterm = ignores_sigterm
         self._survives_sigkill = survives_sigkill
+        self._interrupted_at_join = interrupted_at_join
         self._alive = True
 
     def terminate(self) -> None:
@@ -5330,6 +6078,10 @@ class _RecordedWorker:
 
     def join(self, timeout: float | None = None) -> None:
         self._events.append(("join", self.pid))
+        if self._interrupted_at_join:
+            # As a second Ctrl-C would raise it, the first time only.
+            self._interrupted_at_join = False
+            raise KeyboardInterrupt
 
     def is_alive(self) -> bool:
         return self._alive
@@ -5424,7 +6176,9 @@ class TestGracefulShutdown:
         """Cancelling run_sprt() terminates workers that are still running."""
         self._reset_interruptible()
 
-        async def _mock_resolve(spec: object, *, repo_root: Path) -> tuple[str, Path]:
+        async def _mock_resolve(
+            spec: object, *, repo_root: Path, worktrees: RunWorktrees
+        ) -> tuple[str, Path]:
             return "engine_cmd", Path("/fake/dir")
 
         monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _mock_resolve)
@@ -5459,7 +6213,9 @@ class TestGracefulShutdown:
         """Partial progress is output before the interrupted message on cancel."""
         self._reset_interruptible()
 
-        async def _mock_resolve(spec: object, *, repo_root: Path) -> tuple[str, Path]:
+        async def _mock_resolve(
+            spec: object, *, repo_root: Path, worktrees: RunWorktrees
+        ) -> tuple[str, Path]:
             return "engine_cmd", Path("/fake/dir")
 
         monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _mock_resolve)
@@ -5510,7 +6266,9 @@ class TestGracefulShutdown:
         self._reset_interruptible()
         _InterruptibleFakeProcess.interrupt_after = 0  # All workers stay alive
 
-        async def _mock_resolve(spec: object, *, repo_root: Path) -> tuple[str, Path]:
+        async def _mock_resolve(
+            spec: object, *, repo_root: Path, worktrees: RunWorktrees
+        ) -> tuple[str, Path]:
             return "engine_cmd", Path("/fake/dir")
 
         monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _mock_resolve)

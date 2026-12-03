@@ -40,6 +40,7 @@ import multiprocessing.forkserver
 import os
 import queue
 import secrets
+import select
 import shlex
 import signal
 import sys
@@ -48,7 +49,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import NoReturn, cast
+from types import FrameType
+from typing import IO, NoReturn, cast
 
 from shared.storage.models import Game, GameResult, Move
 from shared.storage.pgn_export import export_game_to_pgn
@@ -75,8 +77,10 @@ from sprt_runner.openings import (
 from sprt_runner.sprt import SPRTDecision, estimate_elo, sprt_test
 from sprt_runner.worktree import (
     EngineSpec,
-    cleanup_worktree,
+    RunWorktrees,
     parse_engine_spec,
+    remove_worktrees,
+    resolve_commits,
     resolve_engine_path,
 )
 
@@ -751,44 +755,60 @@ def _terminate_all_workers(active_workers: list[multiprocessing.Process]) -> Non
     Sends ``SIGTERM`` to each worker, waits briefly, and escalates to
     ``SIGKILL`` if the worker does not exit in time. Once it has exited, or
     been sent SIGKILL, its process group is killed, taking any engine still
-    running with it.
+    running with it. A KeyboardInterrupt meanwhile, as a further Ctrl-C can
+    raise while the run is blocked here (see ``run_sprt``), sends each
+    worker not yet ended, and its engines, SIGKILL before it goes on: left,
+    they'd play out their games, which the runner would wait for as it
+    exits.
 
     Args:
         active_workers: Workers to terminate.
     """
-    for w in active_workers:
-        w.terminate()
-        w.join(timeout=5)
-        if w.is_alive():
-            logger.warning(
-                "Worker %d did not exit after SIGTERM, sending SIGKILL",
-                w.pid,
-            )
-            w.kill()
-            w.join(timeout=2)
-        _kill_worker_group(w)
+    for ended, w in enumerate(active_workers):
+        try:
+            w.terminate()
+            w.join(timeout=5)
+            if w.is_alive():
+                logger.warning(
+                    "Worker %d did not exit after SIGTERM, sending SIGKILL",
+                    w.pid,
+                )
+                w.kill()
+                w.join(timeout=2)
+            _kill_worker_group(w)
+        except BaseException:
+            for rest in active_workers[ended:]:
+                rest.kill()
+                _kill_worker_group(rest)
+            raise
 
 
-def _collect_worktree_paths(
-    base_spec: EngineSpec, test_spec: EngineSpec, repo_root: Path
-) -> list[Path]:
-    """Return the list of worktree paths that would be created for the given specs.
+def _stalled(stream: object) -> bool:
+    """Whether ``stream`` has no room for a write now, as select sees it: a pipe no one reads.
 
-    Args:
-        base_spec: Parsed base engine specification.
-        test_spec: Parsed test engine specification.
-        repo_root: Path to the git repository root.
-
-    Returns:
-        List of worktree paths (may be empty if neither spec uses a commit).
+    On macOS, a pipe with a little room left but less than a whole atomic
+    write's counts too.
     """
-    paths: list[Path] = []
-    seen: set[str] = set()
-    for spec in (base_spec, test_spec):
-        if spec.commit is not None and spec.commit not in seen:
-            seen.add(spec.commit)
-            paths.append(repo_root / ".worktrees" / spec.commit)
-    return paths
+    try:
+        _, ready, _ = select.select([], [cast("IO[str]", stream).fileno()], [], 0)
+    except (AttributeError, OSError, ValueError):
+        return False
+    return not ready
+
+
+def _output_nowhere(stream: object) -> None:
+    """Point the descriptor ``stream`` writes to at /dev/null, so that nothing written blocks."""
+    try:
+        fd = cast("IO[str]", stream).fileno()
+        nowhere = os.open(os.devnull, os.O_WRONLY)
+    except (AttributeError, OSError, ValueError):
+        return
+    try:
+        os.dup2(nowhere, fd)
+    except OSError:
+        pass
+    finally:
+        os.close(nowhere)
 
 
 async def run_sprt(config: RunConfig) -> None:
@@ -803,12 +823,25 @@ async def run_sprt(config: RunConfig) -> None:
     decision, unless ``config.early_stop`` is off, or once
     ``config.max_games`` games are scored.
 
-    Worktrees created during engine resolution are cleaned up after the
-    test completes (or fails), unless ``config.keep_worktrees`` is True.
+    Both specs' commits are resolved before either is checked out. The
+    worktrees engine resolution makes, or reuses as clean checkouts of
+    their commits, are removed however the run ends, unless
+    ``config.keep_worktrees`` is True; a reused one only if it's still a
+    clean checkout. A ``.worktrees/<sha>`` it refuses to reuse stops the
+    run and is left as it was.
 
-    On ``SIGTERM``, or ``SIGHUP`` unless the run started out ignoring it, the
-    current asyncio task is cancelled, which triggers graceful worker
-    termination inside ``_run_sprt_inner``.
+    On ``SIGTERM``, and on ``SIGHUP`` and ``SIGINT`` unless the run started
+    out ignoring them, the current asyncio task is cancelled, which triggers
+    graceful worker termination inside ``_run_sprt_inner``. The handlers
+    stay until the run's worktrees are removed. The first signal cancels
+    the run; the removals then get up to 30 s, and any later Ctrl-C stops
+    the wait, though not git (see ``remove_worktrees``). Any later SIGTERM
+    or SIGHUP is logged. A SIGINT that comes before the loop has taken the
+    last one, as when the run is blocked writing to a pipe no one reads,
+    raises KeyboardInterrupt where the run is, as ``asyncio.run`` would, if
+    it's the run's own task that's blocked; and a Ctrl-C once a signal has
+    stopped the run, or while one is waiting, points the run's output
+    nowhere if no one reads it, so that nothing more blocks on it.
 
     Args:
         config: Run configuration.
@@ -824,6 +857,9 @@ async def run_sprt(config: RunConfig) -> None:
             or a full round of worker deaths or of failed games. It's raised
             after the error is printed and after the workers and worktrees
             are cleaned up.
+        KeyboardInterrupt: If SIGINT cancelled the run, once it has cleaned
+            up, as ``asyncio.run`` would raise it: Ctrl-C ends the run as it
+            ends any program, and ``main()`` exits 130.
     """
     # main() refuses these with an error line. A caller that builds its own
     # config would otherwise get a run that never ends.
@@ -835,50 +871,122 @@ async def run_sprt(config: RunConfig) -> None:
     # would record a seed that --seed refuses.
     if config.seed is not None and config.seed < 0:
         raise ValueError(f"seed must not be negative, got {config.seed}")
-
-    # SIGTERM cancels the task, which triggers the same graceful shutdown path
-    # as SIGINT (KeyboardInterrupt → CancelledError). So does SIGHUP. A
-    # terminal that hangs up sends it to the runner's process group, which no
-    # longer holds the workers (#209), so without a handler the runner would
-    # die without its cleanup and leave every worker to play out its game. A
-    # run started out ignoring SIGHUP, as under nohup, goes on ignoring it.
-    loop = asyncio.get_running_loop()
-    current_task = asyncio.current_task()
-
-    def _cancel_on_signal(sig: signal.Signals) -> None:
-        logger.info("Received %s — cancelling SPRT task", sig.name)
-        if current_task is not None:
-            current_task.cancel()
-
-    handled = [signal.SIGTERM]
-    if signal.getsignal(signal.SIGHUP) is not signal.SIG_IGN:
-        handled.append(signal.SIGHUP)
-    registered: list[signal.Signals] = []
-    try:
-        for sig in handled:
-            loop.add_signal_handler(sig, _cancel_on_signal, sig)
-            registered.append(sig)
-    except NotImplementedError:
-        pass  # Windows — add_signal_handler isn't supported
-
-    # Resolve engines
+    # Parsed before any signal is taken over, so a spec that doesn't parse
+    # leaves none behind.
     base_spec = parse_engine_spec(config.base)
     test_spec = parse_engine_spec(config.test)
 
-    # Determine which worktree paths may be created so we can clean them up later
-    worktree_paths = _collect_worktree_paths(base_spec, test_spec, config.repo_root)
+    # SIGTERM cancels the task, which triggers the graceful shutdown path. So
+    # does SIGHUP. A terminal that hangs up sends it to the runner's process
+    # group, which no longer holds the workers, each of which leads a group of
+    # its own, so without a handler the runner would die without its cleanup
+    # and leave every worker to play out its game. So does SIGINT, which
+    # asyncio.run would otherwise handle, cancelling the task once and raising
+    # KeyboardInterrupt on the next: then a Ctrl-C during the cleanup, after
+    # one that stopped the run, would end git part-way through a removal. A
+    # run started out ignoring SIGHUP, as under nohup, or SIGINT, as a shell
+    # starts a background job, goes on ignoring it.
+    #
+    # The first signal cancels the run, and so does any later SIGINT, which
+    # stops the wait for the removals (see remove_worktrees). A later SIGTERM
+    # or SIGHUP doesn't: stopping make dev with Ctrl-C sends the runner, in
+    # the backend's process group, SIGINT, and the backend's own SIGTERM a
+    # moment later, which mustn't count as another Ctrl-C.
+    loop = asyncio.get_running_loop()
+    current_task = asyncio.current_task()
+    received: list[signal.Signals] = []
+
+    def _on_signal(sig: signal.Signals) -> None:
+        first = not received
+        received.append(sig)
+        if first:
+            logger.info("Received %s — cancelling SPRT task", sig.name)
+        elif sig is signal.SIGINT:
+            again = "again" if received[0] is signal.SIGINT else "while the run is stopping"
+            logger.info("Received %s %s — cancelling SPRT task again", sig.name, again)
+        else:
+            logger.info("Received %s — the run is already stopping", sig.name)
+            return
+        if current_task is not None:
+            current_task.cancel()
+
+    # SIGINT is taken with a handler of Python's own, not the loop's, which
+    # only runs once the loop does: blocked writing to a pipe no one reads,
+    # it never would. The handler hands the signal to the loop. If the loop
+    # hasn't taken the last one yet, it raises KeyboardInterrupt where the
+    # run is, as asyncio.run's own does on a second SIGINT, but only in the
+    # run's own task: raised in another, such as the removals', it would end
+    # that one instead, and the run would go on. A Ctrl-C once a signal has
+    # stopped the run, or while one is waiting, with the run's output going
+    # to a reader that has stopped reading, points that output nowhere, so
+    # that nothing more blocks on it, the run's end included: its last lines
+    # are lost to a reader that comes back.
+    sigint_waiting = False
+
+    def _take_sigint() -> None:
+        nonlocal sigint_waiting
+        sigint_waiting = False
+        _on_signal(signal.SIGINT)
+
+    def _on_sigint(signum: int, frame: FrameType | None) -> None:
+        nonlocal sigint_waiting
+        if (received or sigint_waiting) and _stalled(sys.stdout):
+            _output_nowhere(sys.stdout)
+        if sigint_waiting and asyncio.current_task(loop) is current_task:
+            raise KeyboardInterrupt
+        sigint_waiting = True
+        loop.call_soon_threadsafe(_take_sigint)
+
+    registered: list[signal.Signals] = []
+    try:
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            if sig is signal.SIGTERM or signal.getsignal(sig) is not signal.SIG_IGN:
+                loop.add_signal_handler(sig, _on_signal, sig)
+                registered.append(sig)
+    except NotImplementedError:
+        pass  # Windows — add_signal_handler isn't supported
+    sigint_taken = False
+    previous_sigint = None
+    if signal.getsignal(signal.SIGINT) is not signal.SIG_IGN:
+        with contextlib.suppress(ValueError):  # Not in the main thread.
+            previous_sigint = signal.signal(signal.SIGINT, _on_sigint)
+            sigint_taken = True
+
+    # The worktrees this run makes, or reuses, which it removes at the end.
+    # Engine resolution adds each one, a new one before it's checked out, and
+    # never one it refuses, which could be someone's work.
+    worktrees = RunWorktrees()
 
     try:
-        await _run_sprt_inner(config, base_spec, test_spec)
-    finally:
-        for sig in registered:
-            loop.remove_signal_handler(sig)
-        if not config.keep_worktrees:
-            for wt_path in worktree_paths:
-                await cleanup_worktree(wt_path, repo_root=config.repo_root)
+        try:
+            await _run_sprt_inner(config, base_spec, test_spec, worktrees)
+        finally:
+            try:
+                if not config.keep_worktrees:
+                    # A signal that stopped the run has spent its cancel: the
+                    # removals' time limit starts as they do.
+                    await remove_worktrees(
+                        worktrees,
+                        repo_root=config.repo_root,
+                        stopping=bool(received),
+                        interruptible=sigint_taken,
+                    )
+            finally:
+                for sig in registered:
+                    loop.remove_signal_handler(sig)
+                if sigint_taken:
+                    # One installed from outside Python reads as None.
+                    restored = previous_sigint if previous_sigint is not None else signal.SIG_DFL
+                    signal.signal(signal.SIGINT, restored)
+    except asyncio.CancelledError:
+        if signal.SIGINT in received:
+            raise KeyboardInterrupt from None
+        raise
 
 
-async def _run_sprt_inner(config: RunConfig, base_spec: EngineSpec, test_spec: EngineSpec) -> None:
+async def _run_sprt_inner(
+    config: RunConfig, base_spec: EngineSpec, test_spec: EngineSpec, worktrees: RunWorktrees
+) -> None:
     """Execute the core SPRT loop.
 
     Extracted from ``run_sprt`` so the outer function can wrap it in a
@@ -888,13 +996,23 @@ async def _run_sprt_inner(config: RunConfig, base_spec: EngineSpec, test_spec: E
         config: Run configuration.
         base_spec: Parsed base engine specification.
         test_spec: Parsed test engine specification.
+        worktrees: The run's own worktrees, which engine resolution adds to.
 
     Raises:
         RunAbortedError: If the run stopped on a fatal error.
     """
     try:
-        base_run, base_dir = await resolve_engine_path(base_spec, repo_root=config.repo_root)
-        test_run, test_dir = await resolve_engine_path(test_spec, repo_root=config.repo_root)
+        # Both commits are resolved before either is checked out, so a name
+        # that doesn't resolve stops the run before anything is built.
+        base_spec, test_spec = await resolve_commits(
+            (base_spec, test_spec), repo_root=config.repo_root
+        )
+        base_run, base_dir = await resolve_engine_path(
+            base_spec, repo_root=config.repo_root, worktrees=worktrees
+        )
+        test_run, test_dir = await resolve_engine_path(
+            test_spec, repo_root=config.repo_root, worktrees=worktrees
+        )
     except Exception as e:
         _abort(f"Failed to resolve engines: {e}")
 
@@ -1488,7 +1606,7 @@ def main() -> None:
         # The run has already printed why it stopped, as its last line.
         sys.exit(1)
     except KeyboardInterrupt:
-        # asyncio.run() re-raises KeyboardInterrupt after cancelling the task.
+        # run_sprt raises it once SIGINT has cancelled it and it has cleaned up.
         sys.exit(130)
     except asyncio.CancelledError:
         # SIGTERM handler cancels the task; asyncio.run() propagates CancelledError.
