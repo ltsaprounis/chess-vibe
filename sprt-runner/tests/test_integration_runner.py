@@ -59,6 +59,9 @@ pytestmark = pytest.mark.integration
 # Repo root — two levels up from this test file.
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
+# The refs a worktree has of its own, which go with it.
+_OWN_REFS = ("refs/worktree/", "refs/bisect/", "refs/rewritten/")
+
 
 def _add_initial_position_book(root: Path) -> None:
     """Give a temporary repo root the book the CLI plays without ``--book``: the initial position.
@@ -1758,6 +1761,71 @@ class TestWorktreesAlreadyThere:
         assert tree.exists()
         assert mine in _git(tree, "reflog", "--format=%H")
 
+    def test_a_commit_a_run_worktree_through_a_linked_worktrees_directory_holds_is_no_holder(
+        self, worktree_repo: tuple[Path, str], tmp_path: Path
+    ) -> None:
+        # .worktrees can be a symbolic link, say to a bigger disk: git
+        # records the directory it leads to, and a run removes its worktree
+        # there at its end just the same.
+        root, commit = worktree_repo
+        bigger = tmp_path / "bigger"
+        bigger.mkdir()
+        (root / ".worktrees").symlink_to(bigger, target_is_directory=True)
+        tree, mine = self._commit_only_its_reflog_holds(root, commit)
+        _git(root, "worktree", "add", "--detach", str(root / ".worktrees" / mine), mine)
+        assert (bigger / mine).resolve() in _registered(root)
+
+        code, messages = self._run(root, commit)
+
+        self._assert_refused(code, messages, commit, self._ONLY_IT_HOLDS)
+        assert tree.exists()
+        assert mine in _git(tree, "reflog", "--format=%H")
+
+    def test_a_worktree_that_cannot_be_looked_at_is_neither_checked_out_over_nor_removed(
+        self, worktree_repo: tuple[Path, str], tmp_path: Path
+    ) -> None:
+        # Someone's locked worktree, with changes, where the run can't look,
+        # as on a drive that has dropped for a moment. Here no one can look
+        # into .worktrees until a stand-in git opens it again, once git
+        # worktree add has failed there, as the drive comes back.
+        if os.geteuid() == 0:
+            pytest.skip("root can look into any directory")
+        root, commit = worktree_repo
+        tree = root / ".worktrees" / commit
+        _git(root, "worktree", "add", "--detach", str(tree), commit)
+        _git(root, "worktree", "lock", "--reason", "mine", str(tree))
+        (tree / "engines" / "scripted" / "notes.txt").write_text("my changes\n")
+        (tree / "mine.txt").write_text("my notes\n")
+        bin_dir = tmp_path / "comes-back"
+        bin_dir.mkdir()
+        real = shlex.quote(shutil.which("git") or "git")
+        (bin_dir / "git").write_text(
+            "#!/bin/sh\n"
+            'case " $* " in\n'
+            f'  *" worktree add "*) {real} "$@"; code=$?\n'
+            f"    chmod 755 {shlex.quote(str(root / '.worktrees'))}; exit $code;;\n"
+            "esac\n"
+            f'exec {real} "$@"\n'
+        )
+        (bin_dir / "git").chmod(0o755)
+        log = tmp_path / "runner.log"
+        (root / ".worktrees").chmod(0)
+        try:
+            code, messages = self._run(
+                root, commit, log=log, env={"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
+            )
+        finally:
+            (root / ".worktrees").chmod(0o755)
+
+        assert code == 1, messages
+        last = str(messages[-1]["message"])
+        assert f"the worktree directory for commit {commit} can't be looked at" in last
+        assert ".worktrees" not in last
+        assert "Creating worktree" not in log.read_text()
+        assert (tree / "mine.txt").read_text() == "my notes\n"
+        assert (tree / "engines" / "scripted" / "notes.txt").read_text() == "my changes\n"
+        assert "locked" in _registered(root)[tree.resolve()][-1]
+
     def test_the_advice_for_a_worktree_git_cannot_open_clears_its_path_alone(
         self, worktree_repo: tuple[Path, str], tmp_path: Path
     ) -> None:
@@ -1789,32 +1857,107 @@ class TestWorktreesAlreadyThere:
         assert theirs in _git(root, "rev-list", "--walk-reflogs", "worktrees/gone/HEAD", "--")
         assert sorted(_registered(root)) == sorted([root.resolve(), gone.resolve()])
 
+    @pytest.mark.parametrize(
+        ("ref_format", "reason"),
+        [("files", "git can't read its HEAD"), ("reftable", "git can't open it")],
+    )
     def test_the_advice_for_a_worktree_whose_head_git_cannot_read_finds_what_it_holds(
-        self, worktree_repo: tuple[Path, str], tmp_path: Path
+        self, worktree_repo: tuple[Path, str], tmp_path: Path, ref_format: str, reason: str
     ) -> None:
         # Its HEAD's reflog holds one commit, and its own ref another, which
-        # git worktree remove would delete with its git directory. With its
-        # HEAD damaged, git reads neither that reflog nor that directory, so
-        # the advice says what does.
+        # has no reflog, and which git worktree remove would delete with its
+        # git directory. With its HEAD file damaged, git won't open that git
+        # directory, nor, keeping its refs as files, read that reflog. A
+        # reftable repository keeps no refs as files, and its worktrees'
+        # HEAD files only name a branch that can't exist. The advice, followed
+        # as printed, finds both commits all the same.
         root, commit = worktree_repo
+        if ref_format == "reftable":
+            migrated = subprocess.run(
+                ["git", "-C", str(root), "refs", "migrate", "--ref-format=reftable"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if migrated.returncode != 0:
+                pytest.skip(f"this git can't keep refs in a reftable: {migrated.stderr.strip()}")
         tree, mine = self._commit_only_its_reflog_holds(root, commit)
-        _git(tree, "commit", "-q", "--allow-empty", "-m", "only its own ref holds this")
-        kept = _git(tree, "rev-parse", "HEAD").strip()
+        tree_object = _git(root, "rev-parse", f"{commit}^{{tree}}").strip()
+        kept = _git(
+            root, "commit-tree", "-m", "only its own ref holds this", "-p", commit, tree_object
+        ).strip()
         _git(tree, "update-ref", "refs/worktree/keep", kept)
-        _git(tree, "checkout", "-q", "--detach", commit)
-        git_dir = Path(_git(tree, "rev-parse", "--absolute-git-dir").strip())
-        assert git_dir.resolve().is_relative_to(root.resolve())
+        git_dir = root / ".git" / "worktrees" / commit
+        assert git_dir.samefile(_git(tree, "rev-parse", "--absolute-git-dir").strip())
         (git_dir / "HEAD").write_text("damaged\n")
         log = tmp_path / "runner.log"
 
         code, messages = self._run(root, commit, log=log)
 
-        self._assert_refused(code, messages, commit, "git can't read its HEAD")
-        listing = f"git -C {root} rev-list --no-walk --reflog"
-        assert f"`{listing}` lists the commits in every reflog" in log.read_text()
-        assert mine in _git(root, "rev-list", "--no-walk", "--reflog").split()
-        assert "its own refs are the files under its git directory's refs/" in log.read_text()
-        assert (git_dir / "refs" / "worktree" / "keep").read_text().strip() == kept
+        self._assert_refused(code, messages, commit, reason)
+        logged = log.read_text()
+        restore = f"echo 'ref: refs/heads/.invalid' > {git_dir / 'HEAD'}"
+        own_refs = f"git --git-dir={git_dir} for-each-ref {' '.join(_OWN_REFS)}"
+        reflogs = f"git --git-dir={git_dir} rev-list --no-walk --reflog --single-worktree"
+        for command in (restore, own_refs, reflogs):
+            assert f"`{command}`" in logged
+        (git_dir / "HEAD").write_text("ref: refs/heads/.invalid\n")
+        listed = [
+            subprocess.run(
+                shlex.split(command), capture_output=True, text=True, timeout=30, check=True
+            ).stdout
+            for command in (own_refs, reflogs)
+        ]
+        assert kept in listed[0]
+        assert mine in listed[1].split()
+
+    @pytest.mark.parametrize("ref_format", ["files", "reftable"])
+    def test_the_advice_for_a_git_directory_with_a_damaged_commondir_spares_its_head(
+        self, worktree_repo: tuple[Path, str], tmp_path: Path, ref_format: str
+    ) -> None:
+        # git won't open a git directory whose commondir file doesn't name
+        # the repository's, whatever its HEAD holds. Written over, that HEAD
+        # would be lost, and git still couldn't open it. The advice, followed
+        # as printed, mends the commondir file, and finds both commits.
+        root, commit = worktree_repo
+        if ref_format == "reftable":
+            migrated = subprocess.run(
+                ["git", "-C", str(root), "refs", "migrate", "--ref-format=reftable"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if migrated.returncode != 0:
+                pytest.skip(f"this git can't keep refs in a reftable: {migrated.stderr.strip()}")
+        tree, mine = self._commit_only_its_reflog_holds(root, commit)
+        tree_object = _git(root, "rev-parse", f"{commit}^{{tree}}").strip()
+        kept = _git(
+            root, "commit-tree", "-m", "only its own ref holds this", "-p", commit, tree_object
+        ).strip()
+        _git(tree, "update-ref", "refs/worktree/keep", kept)
+        git_dir = root / ".git" / "worktrees" / commit
+        head = (git_dir / "HEAD").read_text()
+        (git_dir / "commondir").write_text("garbage\n")
+        log = tmp_path / "runner.log"
+
+        code, messages = self._run(root, commit, log=log)
+
+        self._assert_refused(code, messages, commit, "git can't open it")
+        logged = log.read_text()
+        assert f"`echo ../.. > {git_dir / 'commondir'}` mends it" in logged
+        assert "refs/heads/.invalid' >" not in logged
+        assert (git_dir / "HEAD").read_text() == head
+        (git_dir / "commondir").write_text("../..\n")
+        reflog = _git(root, "reflog", "--format=%H", f"worktrees/{commit}/HEAD")
+        own = subprocess.run(
+            ["git", f"--git-dir={git_dir}", "for-each-ref", *_OWN_REFS],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=True,
+        ).stdout
+        assert mine in reflog.split()
+        assert kept in own
 
     def test_notes_in_a_directory_named_like_the_files_macos_leaves_are_left_alone(
         self, worktree_repo: tuple[Path, str]
@@ -2471,6 +2614,79 @@ class TestCancelledWhileCheckingOut:
         while (root / ".worktrees" / commit).exists() or list(_registered(root)) != [
             root.resolve()
         ]:
+            assert time.monotonic() < deadline, "the worktree was left part-removed"
+            time.sleep(0.1)
+
+    @staticmethod
+    def _slow_to_remove(tmp_path: Path, delay_s: float) -> dict[str, str]:
+        """The environment for a run whose git waits ``delay_s`` before it removes a worktree.
+
+        So the removal is still under way when the runner stops waiting for
+        it, however fast git would be.
+        """
+        bin_dir = tmp_path / "slow-git"
+        bin_dir.mkdir()
+        real = shlex.quote(shutil.which("git") or "git")
+        (bin_dir / "git").write_text(
+            "#!/bin/sh\n"
+            f'case " $* " in *" worktree remove "*) sleep {delay_s};; esac\n'
+            f'exec {real} "$@"\n'
+        )
+        (bin_dir / "git").chmod(0o755)
+        return {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
+
+    def test_a_registration_whose_directory_is_gone_is_not_named_when_the_wait_stops(
+        self, worktree_repo: tuple[Path, str], tmp_path: Path
+    ) -> None:
+        # The test commit's worktree was deleted by hand, and git still has
+        # it registered, with a commit only its reflog holds: the run stops
+        # on it, which it never made, and removes the base's worktree, which
+        # it did. When the wait stops, the log names what the run's own
+        # cleanup would have removed, not the path git refused, whose git
+        # directory, as the log has said, holds commits to keep first.
+        root, base = worktree_repo
+        _git(root, "commit", "-q", "--allow-empty", "-m", "the test's commit")
+        test = _git(root, "rev-parse", "HEAD").strip()
+        gone = root / ".worktrees" / test
+        _git(root, "worktree", "add", "--detach", str(gone), test)
+        _git(gone, "commit", "-q", "--allow-empty", "-m", "only its reflog holds this")
+        mine = _git(gone, "rev-parse", "HEAD").strip()
+        _git(gone, "checkout", "-q", "--detach", test)
+        shutil.rmtree(gone)
+        made = root / ".worktrees" / base
+        log = tmp_path / "runner.log"
+        with log.open("w") as stderr:
+            proc = subprocess.Popen(
+                [
+                    *(sys.executable, "-m", "sprt_runner", "run"),
+                    *("--base", f"scripted:{base}", "--test", f"scripted:{test}", *self._ARGS),
+                ],
+                cwd=root,
+                stdout=subprocess.DEVNULL,
+                stderr=stderr,
+                start_new_session=True,
+                env=self._slow_to_remove(tmp_path, 5),
+            )
+        try:
+            self._until(proc, log, "Removing worktree at")
+            proc.send_signal(signal.SIGINT)
+            self._until(proc, log, "Finishing the removal of this run's worktrees first")
+            proc.send_signal(signal.SIGINT)
+            try:
+                code = proc.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                pytest.fail("the runner was still running 60 s after the second SIGINT")
+        finally:
+            _kill_session(proc.pid)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=10)
+
+        assert code == 130
+        stop = next(line for line in log.read_text().splitlines() if "Stopped waiting" in line)
+        assert stop.endswith(f"after another interrupt. git goes on removing {made} by itself")
+        assert mine in _git(root, "rev-list", "--walk-reflogs", f"worktrees/{test}/HEAD", "--")
+        deadline = time.monotonic() + 30
+        while made.exists() or made.resolve() in _registered(root):
             assert time.monotonic() < deadline, "the worktree was left part-removed"
             time.sleep(0.1)
 

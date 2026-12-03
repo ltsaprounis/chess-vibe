@@ -31,6 +31,7 @@ import os
 import re
 import shlex
 import signal
+import stat
 import subprocess
 import tempfile
 import threading
@@ -431,7 +432,23 @@ def _linked_from(git_dir: Path) -> Path | None:
 
 # Whether a path is there, and what it is. As git does, any error looking
 # counts as its not being there: a folder macOS protects, say, or a network
-# mount that has dropped, where Path's own methods raise.
+# mount that has dropped, where Path's own methods raise. Not so for the
+# run's own .worktrees/<sha>, which it would check out, and remove (see
+# _looked_at).
+
+
+def _looked_at(path: Path) -> os.stat_result | None:
+    """What's at ``path``, a symbolic link not followed, or None if looking finds nothing there.
+
+    Raises:
+        OSError: If looking fails any other way, as on a drive or a network
+            mount that has dropped, for a moment or for good, or in a
+            directory that can't be read: what's there may be someone's.
+    """
+    try:
+        return path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
 
 
 def _exists(path: Path) -> bool:
@@ -887,6 +904,11 @@ class _Kept:
         locked: Whether git keeps it locked, as a worktree on a drive that
             isn't always there would be, which ``git worktree remove``
             refuses until it's unlocked.
+        head_damaged: Whether its HEAD file is one git won't open it with
+            (see ``_head_damaged``).
+        commondir_damaged: Whether its commondir file names no repository's
+            git directory, so that git won't open it (see
+            ``_commondir_damaged``).
     """
 
     name: str
@@ -894,6 +916,48 @@ class _Kept:
     orphaned: bool
     named: bool
     locked: bool
+    head_damaged: bool = False
+    commondir_damaged: bool = False
+
+
+# A HEAD file git opens a git directory with, by its first 255 bytes: a
+# symbolic ref into refs/, or an object's name.
+_SOUND_HEAD = re.compile(rb"ref:[ \t\n\v\f\r]*refs/|[0-9a-fA-F]{40}")
+
+
+def _head_damaged(git_dir: Path) -> bool:
+    """Whether git won't open ``git_dir`` for its HEAD file, as git checks it.
+
+    ``ref: refs/<name>``, an object's name, or a symbolic link into
+    ``refs/`` will do. A HEAD file git reads holds where the worktree is, or
+    names its branch, so it's never one to write over.
+    """
+    head = git_dir / "HEAD"
+    try:
+        if head.is_symlink():
+            return not os.readlink(head).startswith("refs/")
+        with head.open("rb") as file:
+            start = file.read(255)
+    except (OSError, ValueError):
+        return True
+    return _SOUND_HEAD.match(start) is None
+
+
+def _commondir_damaged(git_dir: Path) -> bool:
+    """Whether ``git_dir``'s commondir file names no repository's git directory, as git reads it.
+
+    git looks for ``objects`` and ``refs`` in the directory it names,
+    relative to ``git_dir`` unless it's absolute; without the file, in
+    ``git_dir`` itself, which a worktree's git directory doesn't have.
+    """
+    try:
+        named = (git_dir / "commondir").read_bytes().rstrip(b"\r\n")
+    except FileNotFoundError:
+        named = b"."
+    except OSError:
+        return True
+    common = git_dir / os.fsdecode(named)
+    return not named or not (_is_dir(common / "objects") and _is_dir(common / "refs"))
 
 
 def _git_dirs(worktrees_dir: Path) -> list[Path]:
@@ -950,18 +1014,31 @@ def _kept_for(worktrees_dir: Path, worktree_path: Path) -> list[_Kept]:
         )
         if here or git_dir.name == named:
             locked = _exists(git_dir / "locked")
-            kept.append(_Kept(git_dir.name, git_dir, orphaned, git_dir.name == named, locked))
+            kept.append(
+                _Kept(
+                    git_dir.name,
+                    git_dir,
+                    orphaned,
+                    git_dir.name == named,
+                    locked,
+                    _head_damaged(git_dir),
+                    _commondir_damaged(git_dir),
+                )
+            )
     return kept
 
 
 def _transient(worktrees_dir: Path) -> list[str]:
     """The names of the git directories of worktrees whose HEADs won't last.
 
-    Those at ``.worktrees/<sha>``, which a run may remove at its end, this
-    one or another, run from this checkout of the repository or from any
-    other, as a linked checkout, which shares this one's registry; and those
-    ``git worktree prune`` would delete: unlocked, with the ``.git`` their
-    gitdir file names gone.
+    Those a run may remove at its end, this one or another, run from this
+    checkout of the repository or from any other, as a linked checkout,
+    which shares this one's registry: every worktree whose directory is
+    named after a whole SHA, as a run's ``.worktrees/<sha>`` is. git records
+    the directory a link leads to, as when ``.worktrees`` leads to a bigger
+    disk, so where it is doesn't count; one someone named so by hand counts
+    too, which only refuses more. And those ``git worktree prune`` would
+    delete: unlocked, with the ``.git`` their gitdir file names gone.
     """
     names: list[str] = []
     for git_dir in _git_dirs(worktrees_dir):
@@ -969,7 +1046,7 @@ def _transient(worktrees_dir: Path) -> list[str]:
         if linked is None or not _exists(linked):
             if not _exists(git_dir / "locked"):
                 names.append(git_dir.name)
-        elif linked.parent.parent.name == WORKTREES_DIR and _full_sha(linked.parent.name):
+        elif _full_sha(linked.parent.name):
             names.append(git_dir.name)
     return names
 
@@ -978,20 +1055,43 @@ def _holdings(repo: str, kept: Sequence[_Kept]) -> str:
     """How to list the commits what git keeps for a worktree holds, which go with it.
 
     Its HEAD's reflog, and its own refs, such as ``refs/worktree/``, which
-    git run in the repository doesn't list. With its HEAD damaged, git reads
-    neither that reflog nor that git directory, but still lists every
-    reflog, and the refs are files there.
+    git run in the repository doesn't list. git won't open a git directory
+    whose HEAD file it can't read, nor one whose commondir file doesn't name
+    the repository's git directory, whichever way the repository keeps its
+    refs: where either is damaged, the advice is to mend that one, and never
+    a HEAD git reads. A reftable repository's worktrees' HEAD files only name
+    a branch that can't exist, which mends a damaged one under either way:
+    git reflog then fails, as on any branch with no commits, but rev-list
+    reads the reflogs git sees. A repository that keeps its refs as files
+    can be read as files too, whatever git can open.
     """
     listings = " and ".join(
         f"`git -C {repo} reflog {shlex.quote(f'worktrees/{k.name}/HEAD')}` and "
         f"`git --git-dir={shlex.quote(str(k.git_dir))} for-each-ref {' '.join(_OWN_REFS)}`"
         for k in kept
     )
+    mends: list[str] = []
+    for k in kept:
+        git_dir = shlex.quote(str(k.git_dir))
+        if k.commondir_damaged:
+            mends.append(
+                f" git won't open {git_dir} while its commondir file, which names the "
+                "repository's git directory, is damaged or gone: "
+                f"`echo ../.. > {shlex.quote(str(k.git_dir / 'commondir'))}` mends it."
+            )
+        if k.head_damaged:
+            mends.append(
+                f" git won't open {git_dir} while its HEAD file is damaged: `echo 'ref: "
+                f"refs/heads/.invalid' > {shlex.quote(str(k.git_dir / 'HEAD'))}` mends it, "
+                f"whichever way the repository keeps its refs, and then `git --git-dir={git_dir} "
+                "rev-list --no-walk --reflog --single-worktree` lists the commits in every "
+                "reflog it sees, its HEAD's among them."
+            )
     return (
         f"{listings} list the commits its HEAD visited and those its own refs hold, which go "
-        f"with it. If git can't read a HEAD, `git -C {repo} rev-list --no-walk --reflog` lists "
-        "the commits in every reflog, that HEAD's among them, and its own refs are the files "
-        "under its git directory's refs/"
+        f"with it.{''.join(mends)} Where the repository keeps its refs as files, a git "
+        "directory's own refs are also the files under its refs/, and its HEAD's reflog is its "
+        "logs/HEAD"
     )
 
 
@@ -1099,9 +1199,10 @@ def _keep_held(path: str, first: str) -> str:
     return (
         f"keep the ones you want on a branch: {first} is one, and its reflog "
         f"(`git -C {path} reflog`) and its own refs (`git -C {path} for-each-ref refs/worktree/`) "
-        "hold any others. `git branch <name> <commit>` keeps one. The HEADs of the worktrees "
-        "runs make, at .worktrees/<commit> in any checkout of this repository, don't count, "
-        "since a run may remove them, nor do those of worktrees git would prune. Once it holds "
+        "hold any others. `git branch <name> <commit>` keeps one. The HEADs of worktrees whose "
+        "directories are named after a whole commit SHA, as those runs make at "
+        ".worktrees/<commit> are, don't count, since a run may remove them, nor do those of "
+        "worktrees git would prune. Once it holds "
         "none that nothing else does, the next run reuses it; or, if no one needs them, remove "
         f"it with `git worktree remove {path}`, which loses them"
     )
@@ -1264,11 +1365,11 @@ async def _reuse_problem(repo_root: Path, worktree_path: Path, wanted: str) -> _
     nor any in its HEAD's reflog or its own refs, is one that no branch, tag
     or other ref, nor another worktree's HEAD, holds. Its own HEAD and refs,
     such as those under ``refs/worktree/``, don't count, since removing it
-    would lose them too. Nor do the HEADs of the other worktrees runs make,
-    at ``.worktrees/<sha>`` in any checkout of the repository, which a run
-    may remove, or of those ``git worktree prune`` would delete (see
-    ``_transient``). A lock is read where git keeps it, which git before
-    2.31 doesn't list.
+    would lose them too. Nor do the HEADs of other worktrees whose
+    directories are named after a whole SHA, as those runs make at
+    ``.worktrees/<sha>`` are, which a run may remove, or of those ``git
+    worktree prune`` would delete (see ``_transient``). A lock is read where
+    git keeps it, which git before 2.31 doesn't list.
 
     Git runs in it only once its ``.git`` file is known to be there, and
     never with the variables that point git elsewhere: otherwise git would
@@ -1488,7 +1589,8 @@ async def _not_added(repo_root: Path, sha: str, worktree_path: Path, stderr: str
     """Why ``git worktree add`` didn't check out ``sha`` at ``worktree_path``, which wasn't there.
 
     git refuses a path it still has registered, as when the directory was
-    deleted by hand, and advises pruning it. A prune would delete the git
+    deleted by hand, and advises pruning it. That it's gone counts only if
+    looking finds nothing there. A prune would delete the git
     directory of every worktree whose directory is gone, with any commit
     only its reflog holds, and ``git worktree remove`` that of this one
     alone, which it refuses while the worktree is locked. So the error line
@@ -1498,7 +1600,11 @@ async def _not_added(repo_root: Path, sha: str, worktree_path: Path, stderr: str
     """
     logger.warning("git worktree add failed for %s: %s", worktree_path, stderr.strip())
     failed = WorktreeError(f"git couldn't check out commit {sha}: the runner's log has its reason")
-    if _there(worktree_path):
+    try:
+        if _looked_at(worktree_path) is not None:
+            return failed
+    except OSError:
+        # It may be there all the same, which git takes as its being gone.
         return failed
     code, stdout, _ = await _git(repo_root, "rev-parse", "--git-common-dir")
     if code != 0:
@@ -1547,14 +1653,24 @@ async def _create_worktree(repo_root: Path, commit: str, worktrees: RunWorktrees
 
     Raises:
         WorktreeError: If the commit doesn't resolve, if something other
-            than a clean checkout of the commit is there, which is then left
-            as it was, or if the checkout fails.
+            than a clean checkout of the commit is there, or if looking
+            there fails other than by finding nothing, which is then left
+            as it was; or if the checkout fails.
     """
     sha = await _resolve_commit(repo_root, commit)
     worktree_path = repo_root / WORKTREES_DIR / sha
     if worktrees.owns(worktree_path):
         return worktree_path
-    if _is_link(worktree_path):
+    try:
+        there = _looked_at(worktree_path)
+    except OSError as e:
+        # It may be someone's worktree, which git worktree add would refuse,
+        # and the run's cleanup would then remove as one it made.
+        logger.warning("Can't look at %s, so it's left as it is: %s", worktree_path, e)
+        raise WorktreeError(
+            f"the worktree directory for commit {sha} can't be looked at: the runner's log says why"
+        ) from e
+    if there is not None and stat.S_ISLNK(there.st_mode):
         # It could lead to someone's registered worktree, which git would
         # then match, so it's refused before anything reads through it.
         _refuse(
@@ -1562,7 +1678,7 @@ async def _create_worktree(repo_root: Path, commit: str, worktrees: RunWorktrees
             worktree_path,
             _Problem("it's a symbolic link", "delete the link itself, not what it leads to"),
         )
-    if _exists(worktree_path):
+    if there is not None:
         problem = await _reuse_problem(repo_root, worktree_path, sha)
         if problem is not None:
             _refuse(sha, worktree_path, problem)
@@ -1812,23 +1928,41 @@ async def _stop_waiting(
     """Stop waiting for the removals, and say which worktrees are left.
 
     git, which a cancel leaves to finish a removal under way by itself, is
-    named; so is each worktree not yet removed, with how to remove one the
-    run made. One it reused is left as it was, which the next run may reuse.
+    named; so is each worktree not yet removed that the run's own cleanup
+    would have removed, with how to remove it. A path git refused to check
+    out, as one it still has registered, was never the run's, and the
+    log has already said what to do with it; nor is a link, which the
+    cleanup leaves. One it reused is left as it was, which the next run may
+    reuse.
     """
     removing.cancel()
     with contextlib.suppress(asyncio.CancelledError):
         await removing
-    left = [p for p in worktrees.made if p not in progress.done and p != progress.under_way]
+    left = [
+        path
+        for path in worktrees.made
+        if path not in progress.done
+        and path != progress.under_way
+        and not _is_link(path)
+        and _exists(path)
+    ]
+    added = [path for path in left if path in worktrees.added]
+    unfinished = [path for path in left if path not in worktrees.added]
     unchecked = [p for p in worktrees.reused if p not in progress.done and p != progress.under_way]
     said = [f"Stopped waiting for this run's worktrees to be removed, {when}"]
     if progress.under_way is not None:
         said.append(f"git goes on removing {progress.under_way} by itself")
-    if left:
-        repo = shlex.quote(str(repo_root))
+    repo = shlex.quote(str(repo_root))
+    if added:
         said.append(
-            f"Those this run made that are left: {_first_few([str(p) for p in left])}; "
-            f"`git -C {repo} worktree remove --force <path>` removes one (`--force --force` one "
-            "git didn't finish adding)"
+            f"Those this run made that are left: {_first_few([str(p) for p in added])}; "
+            f"`git -C {repo} worktree remove --force <path>` removes one"
+        )
+    if unfinished:
+        said.append(
+            "Those git didn't finish adding that are left: "
+            f"{_first_few([str(p) for p in unfinished])}; `git -C {repo} worktree remove --force "
+            "--force <path>` removes one, which git may have left locked"
         )
     if unchecked:
         said.append(

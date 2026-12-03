@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import logging
 import os
@@ -327,16 +328,54 @@ def _checkout(tmp_path: Path, name: str = SHA) -> Path:
     """Make ``.worktrees/<name>`` under ``tmp_path``, with a file in it that must survive.
 
     Its ``.git`` is a file, as ``git worktree add`` makes it, naming a git
-    directory whose ``gitdir`` file links back to it.
+    directory whose ``gitdir`` file links back to it, and git could open:
+    its HEAD names a commit, and its commondir file the repository's git
+    directory.
     """
     path = tmp_path / ".worktrees" / name
     path.mkdir(parents=True)
     git_dir = tmp_path / ".git" / "worktrees" / WORKTREE_ID
     git_dir.mkdir(parents=True, exist_ok=True)
+    for common in ("objects", "refs"):
+        (tmp_path / ".git" / common).mkdir(exist_ok=True)
+    (git_dir / "HEAD").write_text(f"{SHA}\n")
+    (git_dir / "commondir").write_text("../..\n")
     (git_dir / "gitdir").write_text(f"{path / '.git'}\n")
     (path / ".git").write_text(f"gitdir: {git_dir}\n")
     (path / "work.txt").write_text("someone's work\n")
     return path
+
+
+def _cannot_look_at(
+    monkeypatch: pytest.MonkeyPatch,
+    path: Path,
+    code: int,
+    *,
+    when: Callable[[], bool] = lambda: True,
+) -> None:
+    """Make looking at ``path`` fail with the error ``code``, ``when`` it says so.
+
+    As on a drive or a network mount that has dropped. Looking at anything
+    else goes on as usual.
+    """
+    for name in ("lstat", "stat"):
+        real = cast("Callable[..., os.stat_result]", getattr(os, name))
+
+        def failing(
+            target: object,
+            *args: object,
+            real: Callable[..., os.stat_result] = real,
+            **kwargs: object,
+        ) -> os.stat_result:
+            if (
+                isinstance(target, (str, os.PathLike))
+                and os.fspath(cast("str | os.PathLike[str]", target)) == os.fspath(path)
+                and when()
+            ):
+                raise OSError(code, os.strerror(code), os.fspath(path))
+            return real(target, *args, **kwargs)
+
+        monkeypatch.setattr(os, name, failing)
 
 
 # Stands for the worktree's path in a listing, filled in by the test.
@@ -423,11 +462,9 @@ INSPECT = (
     f"reflog worktrees/{WORKTREE_ID}/HEAD`",
     "for-each-ref refs/worktree/ refs/bisect/ refs/rewritten/`",
     "the commits its HEAD visited and those its own refs hold, which go with it",
-    # With its HEAD damaged, git won't read that reflog, nor open the git
-    # directory: it still lists every reflog, and its refs are files.
-    "If git can't read a HEAD, `git -C {repo} rev-list --no-walk --reflog` lists the commits in "
-    "every reflog, that HEAD's among them, and its own refs are the files under its git "
-    "directory's refs/",
+    # Where the repository keeps its refs as files, whatever git can open.
+    "Where the repository keeps its refs as files, a git directory's own refs are also the files "
+    "under its refs/, and its HEAD's reflog is its logs/HEAD",
     NO_PRUNE,
 )
 # Then, once the directory is deleted, git deletes what it keeps for that
@@ -696,10 +733,13 @@ class TestCreateWorktree:
         # A run removes the worktree it made or reused at .worktrees/<sha>,
         # this run or another, from this checkout of the repository or from
         # any other, as a linked checkout's, which shares this one's
-        # registry. git worktree prune deletes the git directory of a
-        # worktree whose .git is gone, unless it's locked. A commit only
-        # their HEADs hold would go with them, as would this one's reflog.
-        # A worktree someone made by hand under .worktrees/ is no run's.
+        # registry. Where .worktrees is a symbolic link, as to a bigger
+        # disk, git records the directory it leads to, so any directory named
+        # after a whole SHA counts. git worktree prune deletes the git
+        # directory of a worktree whose .git is gone, unless it's locked. A
+        # commit only their HEADs hold would go with them, as would this
+        # one's reflog. A worktree someone made by hand under .worktrees/,
+        # named otherwise, is no run's.
         path = _checkout(tmp_path)
         worktrees_dir = tmp_path / ".git" / "worktrees"
 
@@ -712,6 +752,7 @@ class TestCreateWorktree:
         for name, there in (
             ("another-run", tmp_path / ".worktrees" / OTHER_SHA),
             ("another-checkouts-run", tmp_path / "linked" / ".worktrees" / ("c" * 40)),
+            ("through-a-link", tmp_path / "bigger" / ("d" * 40)),
             ("by-hand", tmp_path / ".worktrees" / "notes"),
             ("kept", tmp_path / "kept"),
         ):
@@ -728,7 +769,10 @@ class TestCreateWorktree:
 
         assert result == path
         transient = sorted(
-            [WORKTREE_ID, "another-run", "another-checkouts-run", "gone", "no-gitdir"]
+            [
+                *(WORKTREE_ID, "another-run", "another-checkouts-run", "through-a-link"),
+                *("gone", "no-gitdir"),
+            ]
         )
         assert git.calls[-1] == (
             *("rev-list", "--max-count=1", SHA, "--not"),
@@ -806,11 +850,14 @@ class TestCreateWorktree:
     async def test_a_worktrees_directory_nothing_can_be_looked_into_is_no_path_on_the_error_line(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
     ) -> None:
+        # What's in it may be someone's worktree, which git worktree add
+        # would refuse, and the run's cleanup would then remove: nothing is
+        # checked out, and nothing claimed.
         if os.geteuid() == 0:
             pytest.skip("root can look into any directory")
         (tmp_path / ".worktrees").mkdir()
         owned = RunWorktrees()
-        git = _FakeGit(tmp_path, add_code=128, owned=owned)
+        git = _FakeGit(tmp_path, owned=owned)
         (tmp_path / ".worktrees").chmod(0)
         try:
             with (
@@ -821,6 +868,80 @@ class TestCreateWorktree:
                 await _create_worktree(tmp_path, "abc123", owned)
         finally:
             (tmp_path / ".worktrees").chmod(0o755)
+
+        assert str(caught.value) == (
+            f"the worktree directory for commit {SHA} can't be looked at: the runner's log says why"
+        )
+        assert git.calls == [*RESOLVING]
+        assert _owned(owned) == []
+        assert f"Can't look at {tmp_path / '.worktrees' / SHA}" in caplog.text
+
+    @pytest.mark.parametrize(
+        "code",
+        [errno.EIO, errno.ESTALE, errno.ETIMEDOUT, errno.EACCES],
+        ids=["io", "stale", "timed-out", "denied"],
+    )
+    @pytest.mark.asyncio
+    async def test_a_path_that_cannot_be_looked_at_is_left_and_claimed_by_nothing(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        code: int,
+    ) -> None:
+        # As on a drive or a network mount that has dropped, for a moment or
+        # for good: only looking that finds nothing there counts as its not
+        # being there. Anything else may be someone's worktree, which the
+        # run's cleanup would remove, locked or not, as one git didn't finish
+        # adding.
+        path = tmp_path / ".worktrees" / SHA
+        owned = RunWorktrees()
+        git = _FakeGit(tmp_path, owned=owned)
+        _cannot_look_at(monkeypatch, path, code)
+
+        with (
+            patch("asyncio.create_subprocess_exec", new=git),
+            caplog.at_level(logging.WARNING, logger="sprt_runner.worktree"),
+            pytest.raises(WorktreeError) as caught,
+        ):
+            await _create_worktree(tmp_path, "abc123", owned)
+
+        assert str(caught.value) == (
+            f"the worktree directory for commit {SHA} can't be looked at: the runner's log says why"
+        )
+        assert git.calls == [*RESOLVING]
+        assert _owned(owned) == []
+        assert owned.added == []
+        assert f"Can't look at {path}" in caplog.text
+        assert os.strerror(code) in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_a_path_that_can_no_longer_be_looked_at_once_git_fails_is_not_called_gone(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # git refuses a path it still has registered, as when the directory
+        # was deleted by hand. One that can't be looked at may be there all
+        # the same: the advice for a deleted one, git worktree remove, would
+        # delete that worktree's git directory, with its HEAD and index,
+        # while the worktree stays.
+        path = tmp_path / ".worktrees" / SHA
+        git_dir = tmp_path / ".git" / "worktrees" / WORKTREE_ID
+        git_dir.mkdir(parents=True)
+        (git_dir / "gitdir").write_text(f"{path / '.git'}\n")
+        owned = RunWorktrees()
+        git = _FakeGit(tmp_path, add_code=128, owned=owned)
+        _cannot_look_at(
+            monkeypatch,
+            path,
+            errno.EIO,
+            when=lambda: any(call[:2] == ("worktree", "add") for call in git.calls),
+        )
+
+        with (
+            patch("asyncio.create_subprocess_exec", new=git),
+            pytest.raises(WorktreeError) as caught,
+        ):
+            await _create_worktree(tmp_path, "abc123", owned)
 
         assert str(caught.value) == (
             f"git couldn't check out commit {SHA}: the runner's log has its reason"
@@ -1879,6 +2000,17 @@ class TestWhatGitKeepsForAWorktree:
         assert f"`git -C {tmp_path} reflog worktrees/{WORKTREE_ID}/HEAD`" in advice
         assert f"`git -C {tmp_path} reflog worktrees/twice/HEAD`" in advice
         assert "list the commits its HEAD visited" in advice
+        # git can't open the second, whose HEAD and commondir files are gone;
+        # the first is mended in neither.
+        assert (
+            f"git won't open {twice} while its commondir file, which names the repository's git "
+            f"directory, is damaged or gone: `echo ../.. > {twice}/commondir` mends it."
+        ) in advice
+        assert (
+            f"git won't open {twice} while its HEAD file is damaged: `echo 'ref: "
+            f"refs/heads/.invalid' > {twice}/HEAD` mends it"
+        ) in advice
+        assert f"git won't open {tmp_path / '.git' / 'worktrees' / WORKTREE_ID} " not in advice
         assert (
             f"`git -C {tmp_path} worktree remove {path}`, run once for each of the 2 worktrees "
             "git lists there"
@@ -1959,11 +2091,118 @@ class TestWhatGitKeepsForAWorktree:
         assert (
             f"`git -C {tmp_path} reflog worktrees/{WORKTREE_ID}/HEAD` and "
             f"`git --git-dir={git_dir} for-each-ref refs/worktree/ refs/bisect/ refs/rewritten/` "
-            "list the commits its HEAD visited and those its own refs hold, which go with it. If "
-            f"git can't read a HEAD, `git -C {tmp_path} rev-list --no-walk --reflog` lists the "
-            "commits in every reflog, that HEAD's among them, and its own refs are the files "
-            "under its git directory's refs/. `git branch <name> <commit>` keeps one."
+            "list the commits its HEAD visited and those its own refs hold, which go with it. "
+            "Where the repository keeps its refs as files, a git directory's own refs are also the "
+            "files under its refs/, and its HEAD's reflog is its logs/HEAD. `git branch <name> "
+            "<commit>` keeps one."
         ) in advice
+
+    @pytest.mark.parametrize(
+        ("head", "damaged"),
+        [
+            pytest.param(f"{SHA}\n", False, id="detached"),
+            pytest.param("ref: refs/heads/main\n", False, id="on-a-branch"),
+            pytest.param("ref:refs/heads/main", False, id="no-space"),
+            pytest.param("ref: refs/heads/.invalid\n", False, id="a-reftable-repositorys"),
+            pytest.param(f"{'c' * 64}\n", False, id="sha-256"),
+            pytest.param("damaged\n", True, id="damaged"),
+            pytest.param("", True, id="empty"),
+            pytest.param("ref: heads/main\n", True, id="outside-refs"),
+            pytest.param(f"{SHA[:39]}\n", True, id="too-short"),
+            pytest.param(None, True, id="gone"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_a_head_file_is_mended_only_where_git_will_not_read_it(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, head: str | None, damaged: bool
+    ) -> None:
+        # A HEAD file git reads holds where the worktree is, or names its
+        # branch: written over, that's lost, and git still can't open the
+        # git directory if something else is wrong.
+        path = _checkout(tmp_path)
+        (path / ".git").unlink()
+        git_dir = tmp_path / ".git" / "worktrees" / WORKTREE_ID
+        if head is None:
+            (git_dir / "HEAD").unlink()
+        else:
+            (git_dir / "HEAD").write_text(head)
+
+        advice = await self._advice(tmp_path, caplog, _detached(path, SHA))
+
+        mend = (
+            f"git won't open {git_dir} while its HEAD file is damaged: `echo 'ref: "
+            f"refs/heads/.invalid' > {git_dir}/HEAD` mends it, whichever way the repository "
+            f"keeps its refs, and then `git --git-dir={git_dir} rev-list --no-walk --reflog "
+            "--single-worktree` lists the commits in every reflog it sees, its HEAD's among them."
+        )
+        assert (mend in advice) is damaged
+        assert "its commondir file" not in advice
+
+    @pytest.mark.asyncio
+    async def test_a_head_file_that_links_into_refs_is_not_mended(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # As git once wrote HEAD, and still reads it.
+        path = _checkout(tmp_path)
+        (path / ".git").unlink()
+        git_dir = tmp_path / ".git" / "worktrees" / WORKTREE_ID
+        (git_dir / "HEAD").unlink()
+        (git_dir / "HEAD").symlink_to("refs/heads/main")
+
+        advice = await self._advice(tmp_path, caplog, _detached(path, SHA))
+
+        assert "refs/heads/.invalid" not in advice
+
+    @pytest.mark.parametrize(
+        ("commondir", "damaged"),
+        [
+            pytest.param("../..\n", False, id="as-git-writes-it"),
+            pytest.param("../..\r\n", False, id="a-crlf"),
+            pytest.param(None, True, id="gone"),
+            pytest.param("", True, id="empty"),
+            pytest.param("garbage\n", True, id="garbage"),
+            pytest.param("..\n", True, id="another-directory"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_a_commondir_file_is_mended_only_where_it_names_no_repository(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+        commondir: str | None,
+        damaged: bool,
+    ) -> None:
+        # git looks for objects and refs where it points, and without it in
+        # the git directory itself, which has neither. Its HEAD is fine.
+        path = _checkout(tmp_path)
+        (path / ".git").unlink()
+        git_dir = tmp_path / ".git" / "worktrees" / WORKTREE_ID
+        if commondir is None:
+            (git_dir / "commondir").unlink()
+        else:
+            (git_dir / "commondir").write_text(commondir)
+
+        advice = await self._advice(tmp_path, caplog, _detached(path, SHA))
+
+        mend = (
+            f"git won't open {git_dir} while its commondir file, which names the repository's "
+            f"git directory, is damaged or gone: `echo ../.. > {git_dir}/commondir` mends it."
+        )
+        assert (mend in advice) is damaged
+        assert "refs/heads/.invalid" not in advice
+
+    @pytest.mark.asyncio
+    async def test_an_absolute_commondir_naming_the_repository_is_not_mended(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        path = _checkout(tmp_path)
+        (path / ".git").unlink()
+        git_dir = tmp_path / ".git" / "worktrees" / WORKTREE_ID
+        (git_dir / "commondir").write_text(f"{tmp_path / '.git'}\n")
+
+        advice = await self._advice(tmp_path, caplog, _detached(path, SHA))
+
+        assert "its commondir file" not in advice
 
     @pytest.mark.asyncio
     async def test_a_path_git_lists_nothing_at_needs_no_unlock(
@@ -3145,8 +3384,11 @@ class TestInterruptedWhileRemoving:
         _, removed, stopped = self._patch(monkeypatch)
         under_way, made_later = tmp_path / ".worktrees" / SHA, tmp_path / ".worktrees" / OTHER_SHA
         reused = tmp_path / ".worktrees" / ("c" * 40)
-        reused.mkdir(parents=True)
-        worktrees = RunWorktrees(made=[under_way, made_later], reused=[reused])
+        for path in (under_way, made_later, reused):
+            path.mkdir(parents=True)
+        worktrees = RunWorktrees(
+            made=[under_way, made_later], reused=[reused], added=[under_way, made_later]
+        )
         call = asyncio.ensure_future(remove_worktrees(worktrees, repo_root=tmp_path))
         await _started(call)
         call.cancel()
@@ -3166,9 +3408,75 @@ class TestInterruptedWhileRemoving:
         assert (
             "Stopped waiting for this run's worktrees to be removed, after another interrupt. "
             f"git goes on removing {under_way} by itself. Those this run made that are left: "
-            f"{made_later}; `git -C {tmp_path} worktree remove --force <path>` removes one "
-            "(`--force --force` one git didn't finish adding). Those it reused are left as they "
-            f"were: {reused}"
+            f"{made_later}; `git -C {tmp_path} worktree remove --force <path>` removes one. "
+            f"Those it reused are left as they were: {reused}"
+        ) in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_what_the_runs_own_cleanup_would_not_remove_is_not_named(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # A path joins the worktrees the run made before git worktree add
+        # runs, which git refuses where it still has a worktree registered
+        # whose directory was deleted: what git keeps for that, with any
+        # commit only its reflog holds, was never the run's, and the log has
+        # already said how to keep those commits. Nor is a link put in place
+        # of one, which the cleanup leaves.
+        _, _, stopped = self._patch(monkeypatch)
+        under_way, gone, linked = (
+            tmp_path / ".worktrees" / name for name in (SHA, OTHER_SHA, "c" * 40)
+        )
+        under_way.mkdir(parents=True)
+        linked.symlink_to(tmp_path, target_is_directory=True)
+        worktrees = RunWorktrees(made=[under_way, gone, linked], added=[under_way])
+        call = asyncio.ensure_future(remove_worktrees(worktrees, repo_root=tmp_path))
+        await _started(call)
+        call.cancel()
+        await _started(call)
+
+        with caplog.at_level(logging.WARNING, logger="sprt_runner.worktree"):
+            call.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(call, 2.0)
+
+        assert stopped == [under_way]
+        line = next(line for line in caplog.text.splitlines() if "Stopped waiting" in line)
+        assert line.endswith(
+            "Stopped waiting for this run's worktrees to be removed, after another interrupt. "
+            f"git goes on removing {under_way} by itself"
+        )
+
+    @pytest.mark.asyncio
+    async def test_only_those_git_did_not_finish_adding_are_to_be_removed_locked(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # git leaves one it was stopped adding locked, which takes --force
+        # twice; a lock on one it finished adding is someone's.
+        _, _, stopped = self._patch(monkeypatch)
+        under_way, finished, unfinished = (
+            tmp_path / ".worktrees" / name for name in (SHA, OTHER_SHA, "c" * 40)
+        )
+        for path in (under_way, finished, unfinished):
+            path.mkdir(parents=True)
+        worktrees = RunWorktrees(
+            made=[under_way, finished, unfinished], added=[under_way, finished]
+        )
+        call = asyncio.ensure_future(remove_worktrees(worktrees, repo_root=tmp_path))
+        await _started(call)
+        call.cancel()
+        await _started(call)
+
+        with caplog.at_level(logging.WARNING, logger="sprt_runner.worktree"):
+            call.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(call, 2.0)
+
+        assert stopped == [under_way]
+        assert (
+            f"Those this run made that are left: {finished}; `git -C {tmp_path} worktree remove "
+            f"--force <path>` removes one. Those git didn't finish adding that are left: "
+            f"{unfinished}; `git -C {tmp_path} worktree remove --force --force <path>` removes "
+            "one, which git may have left locked"
         ) in caplog.text
 
     @pytest.mark.asyncio
