@@ -13,6 +13,7 @@ import multiprocessing
 import os
 import re
 import secrets
+import select
 import shlex
 import signal
 import sys
@@ -2208,6 +2209,27 @@ class TestHangup:
             signal.signal(signal.SIGHUP, old_sighup)
 
 
+class TestASpecThatDoesNotParse:
+    """A spec run_sprt can't parse stops it before it takes any signal over."""
+
+    @pytest.mark.asyncio
+    async def test_it_leaves_no_signal_handler_behind(self) -> None:
+        # As an empty engine id, which the backend's checks let through. A
+        # handler left behind would outlive the run's loop.
+        sigint_before = signal.getsignal(signal.SIGINT)
+        config = dataclasses.replace(_quick_config(concurrency=1), base=":abc")
+        try:
+            with pytest.raises(ValueError, match="Engine ID must not be empty"):
+                await run_sprt(config)
+
+            loop = asyncio.get_running_loop()
+            assert signal.getsignal(signal.SIGINT) is sigint_before
+            assert loop.remove_signal_handler(signal.SIGTERM) is False
+            assert loop.remove_signal_handler(signal.SIGHUP) is False
+        finally:
+            signal.signal(signal.SIGINT, sigint_before)
+
+
 @contextlib.contextmanager
 def _stray_sigints() -> Iterator[list[int]]:
     """While open, a SIGINT that no run handles is recorded here, rather than raised in pytest.
@@ -2267,34 +2289,79 @@ class _Interrupter(threading.Thread):
 
 
 class _UnreadPipe(io.TextIOBase):
-    """Stands in for stdout piped to a reader that has stopped reading.
+    """Stands in for stdout piped to a reader that has stopped reading: a real pipe.
 
-    Its first write blocks, as one to a full pipe would, until a signal's
-    handler raises in it, or until ``limit_s`` is up, when it goes through:
-    a reader came back. Every later write goes through.
+    Its first ``room`` bytes go through, then it's filled, and every write
+    after that blocks, as on a full pipe, until a signal's handler raises in
+    it, or until ``limit_s`` is up, when the reader comes back and reads it
+    all. What's written goes to the pipe's descriptor, which the run may
+    point elsewhere.
 
     Attributes:
-        blocked: Set once a write is blocked.
-        gave_up: Whether the blocked write waited out ``limit_s``.
-        written: What went through.
+        blocked: Set once a write would block.
+        gave_up: Whether the reader had to come back.
     """
 
-    def __init__(self, limit_s: float) -> None:
+    def __init__(self, limit_s: float, room: int = 0) -> None:
         super().__init__()
         self.blocked = threading.Event()
         self.gave_up = False
-        self.written: list[str] = []
-        self._limit_s = limit_s
+        self._read_end, self._write_end = os.pipe()
+        self._room = room
+        if not room:
+            self._fill()
+        self._done = threading.Event()
+        self._reader = threading.Thread(target=self._come_back, args=(limit_s,), daemon=True)
+        self._reader.start()
+
+    def fileno(self) -> int:
+        return self._write_end
+
+    def writable(self) -> bool:
+        return True
+
+    def _fill(self) -> None:
+        """Fill the pipe to the last byte, as one no one reads ends up."""
+        os.set_blocking(self._write_end, False)
+        for chunk in (b"x" * 65536, b"x"):
+            with contextlib.suppress(BlockingIOError):
+                while True:
+                    os.write(self._write_end, chunk)
+        os.set_blocking(self._write_end, True)
 
     def write(self, text: str) -> int:
-        if not self.blocked.is_set():
-            self.blocked.set()
-            deadline = time.monotonic() + self._limit_s
-            while time.monotonic() < deadline:
-                time.sleep(0.01)
-            self.gave_up = True
-        self.written.append(text)
+        data = text.encode()
+        if self._room:
+            # The pipe is empty, so these go through.
+            through, data = data[: self._room], data[self._room :]
+            os.write(self._write_end, through)
+            self._room -= len(through)
+            if not self._room:
+                self._fill()
+        if data:
+            _, ready, _ = select.select([], [self._write_end], [], 0)
+            if not ready:
+                self.blocked.set()
+        while data:
+            data = data[os.write(self._write_end, data) :]
         return len(text)
+
+    def _come_back(self, limit_s: float) -> None:
+        if self._done.wait(limit_s):
+            return
+        self.gave_up = True
+        while not self._done.is_set():
+            readable, _, _ = select.select([self._read_end], [], [], 0.05)
+            if readable and not os.read(self._read_end, 65536):
+                return
+
+    def close(self) -> None:
+        self._done.set()
+        self._reader.join(timeout=5)
+        for fd in (self._read_end, self._write_end):
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        super().close()
 
 
 class TestInterrupt:
@@ -2466,20 +2533,173 @@ class TestInterrupt:
     ) -> None:
         # As when its output goes to a pager that's open but not reading: the
         # loop, stuck in the write, never takes the first, so the second is
-        # raised in the write, as asyncio.run would raise it.
-        removal, _ = self._patch(monkeypatch, tmp_path / ".worktrees" / "made")
+        # raised in the write, as asyncio.run would raise it. Nothing after
+        # it may block on that output, nor does it.
+        self._patch(monkeypatch, tmp_path / ".worktrees" / "made")
         pipe = _UnreadPipe(limit_s=5.0)
         monkeypatch.setattr(sys, "stdout", pipe)
         interrupter = _Interrupter(pipe.blocked.is_set, pipe.blocked.is_set, gap_s=0.2)
 
-        with _stray_sigints() as strays, pytest.raises(KeyboardInterrupt):
+        try:
+            with _stray_sigints() as strays, pytest.raises(KeyboardInterrupt):
+                interrupter.start()
+                asyncio.run(_run_within(_quick_config(concurrency=2), 10.0, monkeypatch))
+            interrupter.join(timeout=10)
+        finally:
+            pipe.close()
+
+        assert (interrupter.sent, strays) == (2, [])
+        assert not pipe.gave_up
+
+    def test_a_second_sigint_while_the_stopping_run_is_blocked_on_its_output_ends_it(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        # The first Ctrl-C stopped the games, and the run's last line, which
+        # says so, is blocked: the loop took the first, so the second isn't
+        # raised, but no write may block the run's end any more.
+        self._patch(monkeypatch, tmp_path / ".worktrees" / "made")
+        config = dataclasses.replace(_quick_config(concurrency=2), seed=1234567890)
+        pipe = _UnreadPipe(limit_s=5.0, room=len(format_start_message(1234567890)) + 1)
+        monkeypatch.setattr(sys, "stdout", pipe)
+        interrupter = _Interrupter(
+            lambda: len(_ScriptedFakeProcess.instances) >= 2, pipe.blocked.is_set, gap_s=0.2
+        )
+
+        try:
+            with _stray_sigints() as strays, pytest.raises(KeyboardInterrupt):
+                interrupter.start()
+                asyncio.run(_run_within(config, 10.0, monkeypatch))
+            interrupter.join(timeout=10)
+        finally:
+            pipe.close()
+
+        assert (interrupter.sent, strays) == (2, [])
+        assert not pipe.gave_up
+
+    def test_two_sigints_while_another_task_runs_are_both_handed_to_the_loop(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # As when a second Ctrl-C lands before the loop has taken the first,
+        # while the removals, not the run, run something synchronous, such
+        # as starting git: raised there, it would end them, and the stop's
+        # word on what's left with them. The removal sends both itself, from
+        # the run's own thread, while the run surely handles SIGINT.
+        removal, _ = self._patch(monkeypatch, tmp_path / ".worktrees" / "made")
+
+        async def _cleanup(path: Path, **_: object) -> None:
+            handler = signal.getsignal(signal.SIGINT)
+            assert getattr(handler, "__name__", "") == "_on_sigint"
+            os.kill(os.getpid(), signal.SIGINT)
+            os.kill(os.getpid(), signal.SIGINT)
+            try:
+                await asyncio.sleep(0.5)
+            except asyncio.CancelledError:
+                removal.append("stopped")
+                raise
+            removal.append("finished")
+
+        monkeypatch.setattr("sprt_runner.worktree.cleanup_worktree", _cleanup)
+        interrupter = _Interrupter(lambda: len(_ScriptedFakeProcess.instances) >= 2)
+
+        with (
+            caplog.at_level(logging.WARNING, logger="sprt_runner.worktree"),
+            _stray_sigints() as strays,
+            pytest.raises(KeyboardInterrupt),
+        ):
             interrupter.start()
             asyncio.run(_run_within(_quick_config(concurrency=2), 10.0, monkeypatch))
         interrupter.join(timeout=10)
 
-        assert (interrupter.sent, strays) == (2, [])
-        assert not pipe.gave_up
-        assert removal == ["finished"]
+        assert (interrupter.sent, strays) == (1, [])
+        assert removal == ["stopped"]
+        assert (
+            "Stopped waiting for this run's worktrees to be removed, after another interrupt"
+            in caplog.text
+        )
+
+    def test_a_sigint_after_a_sigterm_is_not_called_a_second_sigint(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # The backend's SIGTERM stopped the run; then someone pressed Ctrl-C.
+        # Both are sent from the run's own loop, while it surely handles them.
+        removal, _ = self._patch(monkeypatch, tmp_path / ".worktrees" / "made")
+        resolve = cast(
+            "Callable[..., Awaitable[tuple[str, Path]]]", _runner_mod.resolve_engine_path
+        )
+
+        def _sigterm() -> None:
+            if signal.getsignal(signal.SIGTERM) not in (signal.SIG_DFL, signal.SIG_IGN, None):
+                os.kill(os.getpid(), signal.SIGTERM)
+
+        async def _resolve_then_stop(
+            spec: object, *, repo_root: Path, worktrees: RunWorktrees
+        ) -> tuple[str, Path]:
+            asyncio.get_running_loop().call_later(0.3, _sigterm)
+            return await resolve(spec, repo_root=repo_root, worktrees=worktrees)
+
+        async def _cleanup(path: Path, **_: object) -> None:
+            handler = signal.getsignal(signal.SIGINT)
+            assert getattr(handler, "__name__", "") == "_on_sigint"
+            os.kill(os.getpid(), signal.SIGINT)
+            try:
+                await asyncio.sleep(0.5)
+            except asyncio.CancelledError:
+                removal.append("stopped")
+                raise
+            removal.append("finished")
+
+        monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _resolve_then_stop)
+        monkeypatch.setattr("sprt_runner.worktree.cleanup_worktree", _cleanup)
+
+        with (
+            caplog.at_level(logging.INFO, logger="sprt_runner.runner"),
+            _stray_sigints() as strays,
+            pytest.raises(KeyboardInterrupt),
+        ):
+            asyncio.run(_run_within(_quick_config(concurrency=2), 10.0, monkeypatch))
+
+        assert strays == []
+        assert removal == ["stopped"]
+        assert "Received SIGINT again" not in caplog.text
+        assert (
+            "Received SIGINT while the run is stopping — cancelling SPRT task again" in caplog.text
+        )
+
+    def test_a_run_that_ignores_sigint_is_not_told_ctrl_c_stops_the_wait(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # As a background job, started ignoring SIGINT: only the time limit
+        # stops the wait. SIGTERM, sent from the run's own loop while it
+        # surely handles it, stops the run.
+        monkeypatch.setattr("sprt_runner.worktree._FINISH_REMOVING_S", 0.05)
+        self._patch(monkeypatch, tmp_path / ".worktrees" / "made")
+        resolve = cast(
+            "Callable[..., Awaitable[tuple[str, Path]]]", _runner_mod.resolve_engine_path
+        )
+
+        def _sigterm() -> None:
+            if signal.getsignal(signal.SIGTERM) not in (signal.SIG_DFL, signal.SIG_IGN, None):
+                os.kill(os.getpid(), signal.SIGTERM)
+
+        async def _resolve_then_stop(
+            spec: object, *, repo_root: Path, worktrees: RunWorktrees
+        ) -> tuple[str, Path]:
+            asyncio.get_running_loop().call_later(0.3, _sigterm)
+            return await resolve(spec, repo_root=repo_root, worktrees=worktrees)
+
+        monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _resolve_then_stop)
+        old = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        try:
+            with (
+                caplog.at_level(logging.WARNING, logger="sprt_runner.worktree"),
+                pytest.raises(asyncio.CancelledError),
+            ):
+                asyncio.run(_run_within(_quick_config(concurrency=2), 10.0, monkeypatch))
+        finally:
+            signal.signal(signal.SIGINT, old)
+
+        assert "Finishing the removal of this run's worktrees first" in caplog.text
+        assert "Ctrl-C" not in caplog.text
 
     @pytest.mark.asyncio
     async def test_a_run_started_ignoring_sigint_plays_on_through_one(

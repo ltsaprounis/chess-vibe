@@ -135,7 +135,11 @@ class _FakeGit:
     ``core.warnAmbiguousRefs=false``, a name more than one ref has is
     named as git would take it, not left out. A commit asked for without
     ``--quiet`` gets git's warning that its name is ambiguous, if it's
-    ``ambiguous``.
+    ``ambiguous``. A name in ``peeled`` peels to the commit it gives,
+    rather than to the commit everything else resolves to. The refs in
+    ``reflogs`` have one. Not ``warns_unless_told``, git behaves as if the
+    user's config turned its warning of an ambiguous name off, unless
+    ``-c core.warnAmbiguousRefs=true`` turns it on.
 
     Attributes:
         calls: Each command's arguments after ``git``, in order.
@@ -177,6 +181,9 @@ class _FakeGit:
         owned: RunWorktrees | None = None,
         on_add: Callable[[Path], None] | None = None,
         git_dirs: dict[str, str] | None = None,
+        peeled: dict[str, str] | None = None,
+        reflogs: tuple[str, ...] = (),
+        warns_unless_told: bool = True,
     ) -> None:
         self.calls: list[tuple[str, ...]] = []
         self.cwds: list[object] = []
@@ -214,6 +221,9 @@ class _FakeGit:
         self._owned = owned
         self._on_add = on_add
         self._git_dirs = git_dirs or {}
+        self._peeled = peeled or {}
+        self._reflogs = reflogs
+        self._warns_unless_told = warns_unless_told
 
     def _answer(self, what: str, out: str) -> _GitResult:
         if self._failing == what:
@@ -232,10 +242,16 @@ class _FakeGit:
             config.append(args[1])
             args = args[2:]
         if args[0] == "rev-parse" and args[1].startswith("--disambiguate="):
+            if self._failing == "disambiguate":
+                return _GitResult(128, "", GIT_FAILURE)
             prefix = args[1].removeprefix("--disambiguate=")
             return _GitResult(0, "".join(f"{o}\n" for o in self._objects if o.startswith(prefix)))
         if args[:2] == ("cat-file", "-t"):
+            if self._failing == "cat-file":
+                return _GitResult(128, "", GIT_FAILURE)
             return _GitResult(0, f"{self._objects[args[2]]}\n")
+        if args[:2] == ("reflog", "exists"):
+            return _GitResult(0 if args[2] in self._reflogs else 1)
         if args[0] == "for-each-ref" and "--format=%(refname)" in args:
             return self._answer("ref-list", self._refs_listed)
         if args[:2] == ("--literal-pathspecs", "ls-files"):
@@ -251,6 +267,8 @@ class _FakeGit:
             default = "".join(f"{self._repo / 'gitdir' / name}\n" for name in names)
             return self._answer("state", default if self._state_out is None else self._state_out)
         if args[0] == "rev-parse" and (args[-1].endswith("^{commit}") or args[-1][:2] == ":/"):
+            if args[-1].removesuffix("^{commit}") in self._peeled:
+                return _GitResult(0, f"{self._peeled[args[-1].removesuffix('^{commit}')]}\n")
             if self._resolves is not None:
                 if self._ambiguous and "--quiet" not in args:
                     name = args[-1].removesuffix("^{commit}")
@@ -278,7 +296,12 @@ class _FakeGit:
                 )
                 if there
             ]
-            if len(found) > 1 and "core.warnAmbiguousRefs=false" not in config:
+            warns = (
+                "core.warnAmbiguousRefs=true" in config
+                if not self._warns_unless_told
+                else "core.warnAmbiguousRefs=false" not in config
+            )
+            if len(found) > 1 and warns:
                 return _GitResult(0, "", f"error: refname '{name}' is ambiguous")
             if found:
                 return _GitResult(0, f"{found[0]}\n")
@@ -429,9 +452,18 @@ def _refs_query(ref: str) -> tuple[str, ...]:
     )
 
 
+def _ref_lookup(ref: str) -> tuple[str, ...]:
+    """How the runner asks git which ref, if any, a name like the start of an object's is."""
+    return (
+        *("-c", "core.warnAmbiguousRefs=true"),
+        *("rev-parse", "--verify", "--quiet", "--symbolic-full-name", "--end-of-options", ref),
+    )
+
+
 RESOLVE = _resolve()
-# The commit resolved, then what git says of its name looked at.
-RESOLVING = (RESOLVE, _resolve(quiet=False))
+# The commit resolved, then what git says of its name looked at, and, since
+# abc123 could be the start of an object's name, which ref it is, if any.
+RESOLVING = (RESOLVE, _resolve(quiet=False), _ref_lookup("abc123"))
 REFS = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD")
 
 
@@ -605,7 +637,7 @@ class TestCreateWorktree:
         assert result == path
         assert owned.reused == [path]
         assert owned.made == []
-        state = git.calls[5]
+        state = git.calls[len(RESOLVING) + 3]
         assert git.calls == [
             *RESOLVING,
             ("worktree", "list", "--porcelain", "-z"),
@@ -654,9 +686,10 @@ class TestCreateWorktree:
 
         repo, inside = str(tmp_path), str(path)
         assert git.calls[-1][0] == "rev-list"
-        assert git.cwds == [*[repo] * 4, *[inside] * 9, repo]
+        before = len(RESOLVING) + 2
+        assert git.cwds == [*[repo] * before, *[inside] * 9, repo]
         ceiling = str(path.parent)
-        assert git.ceilings == [*[None] * 4, *[ceiling] * 9, None]
+        assert git.ceilings == [*[None] * before, *[ceiling] * 9, None]
 
     @pytest.mark.asyncio
     async def test_git_never_gets_the_variables_that_point_it_at_another_repository(
@@ -674,7 +707,7 @@ class TestCreateWorktree:
         with patch("asyncio.create_subprocess_exec", new=git):
             await _create_worktree(tmp_path, "abc123", RunWorktrees())
 
-        assert len(git.envs) == 14
+        assert len(git.envs) == len(RESOLVING) + 12
         for env in git.envs:
             assert env is not None
             assert not {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"} & env.keys()
@@ -721,7 +754,7 @@ class TestCreateWorktree:
         with patch("asyncio.create_subprocess_exec", new=git):
             await _create_worktree(tmp_path, "abc123", RunWorktrees())
 
-        assert len(git.envs) == 14
+        assert len(git.envs) == len(RESOLVING) + 12
         for env in git.envs:
             assert env is not None
             assert {name: env.get(name) for name in config} == config
@@ -1552,6 +1585,8 @@ class TestCreateWorktree:
     ) -> None:
         # 1 means the ref is absent; anything else means git couldn't tell,
         # as when a signal kills it, which asyncio reports as a negative code.
+        # The commit is named as a branch, whose name git doesn't look up as a
+        # ref's on its own, as it would a name like the start of an object's.
         path = _checkout(tmp_path)
         git = _FakeGit(tmp_path, listed=_detached(path), ref_code=ref_code)
 
@@ -1560,7 +1595,7 @@ class TestCreateWorktree:
             caplog.at_level(logging.WARNING, logger="sprt_runner.worktree"),
             pytest.raises(WorktreeError, match="but git couldn't read its state"),
         ):
-            await _create_worktree(tmp_path, "abc123", RunWorktrees())
+            await _create_worktree(tmp_path, "main", RunWorktrees())
 
         assert GIT_FAILURE in caplog.text
 
@@ -2018,6 +2053,106 @@ class TestWhatGitKeepsForAWorktree:
         assert "repair" not in advice
 
     @pytest.mark.asyncio
+    async def test_a_lock_on_either_of_two_registrations_at_its_path_is_cleared_where_it_is(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # git worktree unlock on the path reaches only the first git lists
+        # there, and git worktree remove then refuses the second while it's
+        # locked. The lock is a file in its git directory.
+        path = _checkout(tmp_path)
+        twice = tmp_path / ".git" / "worktrees" / "twice"
+        twice.mkdir()
+        (twice / "gitdir").write_text(f"{path}/.git\n")
+        (twice / "locked").write_text("on a drive\n")
+        listed = _listing(
+            [f"worktree {path}", f"HEAD {SHA}", "detached"],
+            [f"worktree {path}", f"HEAD {OTHER_SHA}", "detached", "locked on a drive"],
+        )
+
+        advice = await self._advice(tmp_path, caplog, listed)
+
+        assert (
+            f"`git -C {tmp_path} worktree remove {path}`, run once for each of the 2 worktrees git "
+            "lists there, deletes the git directories git keeps for this path, and nothing else: "
+            "git keeps one of them locked, as for a worktree on a drive that isn't always there, "
+            "and `git worktree unlock` on this path reaches only the first git lists, so if no "
+            f"one needs it, `rm {twice / 'locked'}` first"
+        ) in advice
+
+    @pytest.mark.asyncio
+    async def test_a_lock_on_a_git_directory_kept_for_another_path_is_not_cleared(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # Another checkout's worktree at <elsewhere>/<sha>, on a drive that
+        # isn't plugged in, and locked for it, is kept for this path too, by
+        # its name: deleting its lock would let a prune delete it, and the
+        # commits only it holds. Neither registration at this path is locked.
+        path = _checkout(tmp_path)
+        twice = tmp_path / ".git" / "worktrees" / "twice"
+        twice.mkdir()
+        (twice / "gitdir").write_text(f"{path}/.git\n")
+        usb = tmp_path / ".git" / "worktrees" / "usb"
+        usb.mkdir()
+        (usb / "gitdir").write_text(f"{tmp_path / 'usb' / SHA}/.git\n")
+        (usb / "locked").write_text("on a drive that isn't plugged in\n")
+        listed = _listing(
+            [f"worktree {path}", f"HEAD {SHA}", "detached"],
+            [f"worktree {path}", f"HEAD {OTHER_SHA}", "detached"],
+        )
+
+        advice = await self._advice(tmp_path, caplog, listed)
+
+        assert "reflog worktrees/usb/HEAD" in advice
+        assert "locked" not in advice.split("Then delete it")[1]
+
+    @pytest.mark.asyncio
+    async def test_only_the_locks_registered_at_its_path_are_cleared(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # The second registration at this path is locked, and so is another
+        # checkout's worktree on a drive that isn't plugged in, kept for this
+        # path by its name: only the first lock is this path's to clear.
+        path = _checkout(tmp_path)
+        twice = tmp_path / ".git" / "worktrees" / "twice"
+        twice.mkdir()
+        (twice / "gitdir").write_text(f"{path}/.git\n")
+        (twice / "locked").write_text("mine\n")
+        usb = tmp_path / ".git" / "worktrees" / "usb"
+        usb.mkdir()
+        (usb / "gitdir").write_text(f"{tmp_path / 'usb' / SHA}/.git\n")
+        (usb / "locked").write_text("on a drive that isn't plugged in\n")
+        listed = _listing(
+            [f"worktree {path}", f"HEAD {SHA}", "detached"],
+            [f"worktree {path}", f"HEAD {OTHER_SHA}", "detached", "locked mine"],
+        )
+
+        advice = await self._advice(tmp_path, caplog, listed)
+
+        assert f"so if no one needs it, `rm {twice / 'locked'}` first" in advice
+        assert f"{usb / 'locked'}" not in advice
+
+    @pytest.mark.asyncio
+    async def test_a_repository_of_its_own_in_it_is_named_before_it_is_deleted(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # Its .git is a directory, as when a clone was put in its place:
+        # deleting the worktree's directory would take that repository's
+        # commits with it.
+        path = _checkout(tmp_path)
+        (path / ".git").unlink()
+        (path / ".git").mkdir()
+        listed = _detached(path, SHA)
+
+        advice = await self._advice(tmp_path, caplog, listed)
+
+        assert "git can't open it" in advice
+        assert (
+            "look at it by hand, since git can't use it as it is. Its .git is a directory, a "
+            "repository of its own, whose branches and reflogs go with it: keep any commit you "
+            "want from them first. Before you delete it, keep any commit"
+        ) in advice
+
+    @pytest.mark.asyncio
     async def test_the_git_directory_kept_for_a_worktree_with_no_git_file_is_named(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
     ) -> None:
@@ -2355,7 +2490,8 @@ class TestOlderGit:
 
         assert result == path
         assert owned.reused == [path]
-        assert git.calls[2:4] == [
+        listing = len(RESOLVING)
+        assert git.calls[listing : listing + 2] == [
             ("worktree", "list", "--porcelain", "-z"),
             ("worktree", "list", "--porcelain"),
         ]
@@ -2757,6 +2893,7 @@ class TestCancelWhileGitOrABuildRuns:
         assert id_taken(os.getpid())
         assert not id_taken(_FAKE_PID)
 
+    @pytest.mark.integration
     def test_an_id_is_taken_while_a_zombie_has_it(self) -> None:
         # No new process gets the id until the zombie is reaped. On macOS,
         # getsid() finds no zombie, as if its id were free.
@@ -2920,70 +3057,178 @@ class TestResolveCommits:
         assert "LANGUAGE" not in said
 
     @pytest.mark.parametrize(
-        ("name", "full"),
+        ("name", "listed", "said"),
         [
             # Both a tag and a branch.
-            pytest.param("v1", "such as refs/heads/v1, refs/tags/v1 or", id="tag-and-branch"),
+            pytest.param(
+                "v1",
+                "refs/heads/v1\nrefs/tags/v1\n",
+                "could mean refs/tags/v1 or refs/heads/v1, and git would take refs/tags/v1: give "
+                "the full name of the one you mean",
+                id="tag-and-branch",
+            ),
             # As v1~2 names the commit two before the one v1 does.
-            pytest.param("v1~2", "such as refs/heads/v1, refs/tags/v1 or", id="with-a-suffix"),
+            pytest.param(
+                "v1~2",
+                "refs/heads/v1\nrefs/tags/v1\n",
+                "could mean refs/tags/v1 or refs/heads/v1, and git would take refs/tags/v1: give "
+                "the full name of the one you mean",
+                id="with-a-suffix",
+            ),
+            # A branch named like a remote's, beside that remote's own.
+            pytest.param(
+                "origin/main",
+                "refs/heads/origin/main\nrefs/remotes/origin/main\n",
+                "could mean refs/heads/origin/main or refs/remotes/origin/main, and git would "
+                "take refs/heads/origin/main: give the full name of the one you mean",
+                id="branch-and-remote",
+            ),
+            # A branch named like a remote, whose HEAD git weighs last.
+            pytest.param(
+                "main",
+                "refs/heads/main\nrefs/remotes/main/HEAD\n",
+                "could mean refs/heads/main or refs/remotes/main/HEAD, and git would take "
+                "refs/heads/main: give the full name of the one you mean",
+                id="branch-and-remotes-head",
+            ),
             # The branch checked out before, whose name is a tag's too.
             pytest.param(
-                "@{-1}", "such as refs/heads/<branch>, refs/tags/<tag> or", id="previous-branch"
+                "@{-1}",
+                "",
+                "could mean more than one ref, or a ref and a commit, and git would take the "
+                "first it finds: give the full name of the one you mean, such as "
+                "refs/heads/<branch>, refs/tags/<tag> or the commit's SHA",
+                id="previous-branch",
             ),
-            # A branch, and a tag macOS's filesystem finds for it in another case.
-            pytest.param("release", "such as refs/heads/release", id="case-folded"),
-            # A branch named like the start of a commit's name.
-            pytest.param("4cefd675", "refs/heads/4cefd675, refs/tags/4cefd675 or", id="sha-like"),
+            # A branch, and a tag macOS's filesystem finds for it in another
+            # case, which git's weighing of the name doesn't list.
+            pytest.param(
+                "release",
+                "refs/heads/release\n",
+                "could mean more than one ref, or a ref and a commit, and git would take the "
+                "first it finds: give the full name of the one you mean, such as "
+                "refs/heads/release or the commit's SHA",
+                id="case-folded",
+            ),
         ],
     )
     @pytest.mark.asyncio
     async def test_a_name_git_calls_ambiguous_is_refused(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, name: str, full: str
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, name: str, listed: str, said: str
     ) -> None:
         # git takes whichever it weighs first, and --quiet keeps it from
         # saying the name is ambiguous: the run's result would be credited to
-        # a commit no one meant. For the name like a commit's, there's one.
-        git = _FakeGit(tmp_path, ambiguous=True, objects={"4cefd675" + "0" * 32: "commit"})
+        # a commit no one meant. The refs that clash are named where git's
+        # weighing of the name lists them.
+        git = _FakeGit(tmp_path, ambiguous=True, refs_listed=listed)
 
         with caplog.at_level(logging.WARNING, logger="sprt_runner.worktree"):
             refused = await self._refused(git, tmp_path, name)
 
-        assert refused.startswith(
-            f"'{name}' could mean more than one ref, or a ref and a commit, and git would take "
-            "the first it finds: give the full name of the one you mean, "
-        )
-        assert full in refused
-        assert refused.endswith(" the commit's SHA")
+        assert refused == f"'{name}' {said}"
         assert git.calls[:2] == [_resolve(name), _resolve(name, quiet=False)]
         assert f"would take {SHA}" in caplog.text
         assert "is ambiguous." in caplog.text
 
     @pytest.mark.parametrize(
-        ("objects", "branches", "refused"),
+        "name",
+        [
+            # Its words split at a line separator in a ref's name.
+            "v\u20281",
+            # A whole SHA-256 name, in a SHA-1 repository, is a ref's.
+            "c" * 64,
+        ],
+        ids=["line-separator", "sha-256-long"],
+    )
+    @pytest.mark.asyncio
+    async def test_a_name_git_calls_ambiguous_is_refused_however_it_is_spelled(
+        self, tmp_path: Path, name: str
+    ) -> None:
+        git = _FakeGit(tmp_path, ambiguous=True)
+
+        refused = await self._refused(git, tmp_path, name)
+
+        assert refused.startswith(f"'{name}' could mean more than one ref")
+
+    @pytest.mark.parametrize(
+        ("name", "objects", "peeled", "branches", "warned", "refused"),
         [
             # A blob's name starts with the tag's: no commit could be meant.
-            pytest.param({"abc1" + "0" * 36: "blob"}, (), False, id="a-blob"),
+            pytest.param("abc1", {"abc1" + "0" * 36: "blob"}, {}, (), True, False, id="a-blob"),
             # A commit's name starts with it: that commit could be meant.
-            pytest.param({"abc1" + "0" * 36: "commit"}, (), True, id="a-commit"),
+            pytest.param("abc1", {"abc1" + "0" * 36: "commit"}, {}, (), True, True, id="a-commit"),
             # A branch has its name too, as git finds refs.
-            pytest.param({"abc1" + "0" * 36: "blob"}, ("abc1",), True, id="another-ref"),
+            pytest.param(
+                "abc1", {"abc1" + "0" * 36: "blob"}, {}, ("abc1",), True, True, id="another-ref"
+            ),
+            # The tag is named after its own commit's short SHA, as is common:
+            # nothing else could be meant.
+            pytest.param("aaaa", {SHA: "commit"}, {}, (), True, False, id="its-own-commit"),
+            pytest.param("aaaa~1", {SHA: "commit"}, {}, (), True, False, id="its-own-commit~1"),
+            # Neither a commit and a blob both named that way makes git warn,
+            # though the commit could be meant.
+            pytest.param(
+                "abc1",
+                {"abc1" + "0" * 36: "commit", "abc1" + "1" * 36: "blob"},
+                {},
+                (),
+                False,
+                True,
+                id="a-commit-and-a-blob",
+            ),
+            # Nor does a tag object whose commit isn't the tag's.
+            pytest.param(
+                "abc1",
+                {"abc1" + "0" * 36: "tag"},
+                {"abc1" + "0" * 36: OTHER_SHA},
+                (),
+                True,
+                True,
+                id="a-tag-of-another-commit",
+            ),
+            pytest.param(
+                "abc1",
+                {"abc1" + "0" * 36: "tag"},
+                {"abc1" + "0" * 36: SHA},
+                (),
+                True,
+                False,
+                id="a-tag-of-its-commit",
+            ),
+            # More objects than are looked at: any could be a commit.
+            pytest.param(
+                "abc1",
+                {f"abc1{n:036x}": "blob" for n in range(33)},
+                {},
+                (),
+                False,
+                True,
+                id="too-many-to-tell",
+            ),
         ],
     )
     @pytest.mark.asyncio
     async def test_a_ref_named_like_the_start_of_an_objects_name_is_weighed_as_git_would(
         self,
         tmp_path: Path,
+        name: str,
         objects: dict[str, str],
+        peeled: dict[str, str],
         branches: tuple[str, ...],
+        warned: bool,
         refused: bool,
     ) -> None:
-        # git warns when a ref's name is also the start of any object's name,
-        # and takes the ref.
+        # git takes the ref. It warns when the ref's name is also the start
+        # of one object's name, or of more than one where config says which
+        # kind to take, but not of more than one otherwise: a commit or a tag
+        # of one named that way is looked for either way.
+        ref = name.split("~")[0]
         git = _FakeGit(
             tmp_path,
-            ambiguous=True,
+            ambiguous=warned,
             objects=objects,
-            tags_named=("abc1",),
+            peeled=peeled,
+            tags_named=(ref,),
             branches_named=branches,
         )
 
@@ -2991,13 +3236,154 @@ class TestResolveCommits:
             if refused:
                 with pytest.raises(WorktreeError, match="could mean more than one ref"):
                     await resolve_commits(
-                        [EngineSpec(engine_id="a", commit="abc1")], repo_root=tmp_path
+                        [EngineSpec(engine_id="a", commit=name)], repo_root=tmp_path
                     )
             else:
                 resolved = await resolve_commits(
-                    [EngineSpec(engine_id="a", commit="abc1")], repo_root=tmp_path
+                    [EngineSpec(engine_id="a", commit=name)], repo_root=tmp_path
                 )
                 assert resolved == [EngineSpec(engine_id="a", commit=SHA)]
+
+    @pytest.mark.parametrize("name", ["c2370b@{0}", "c2370b@{1}", "c2370b@{u}"])
+    @pytest.mark.asyncio
+    async def test_a_hex_named_branchs_reflog_is_read_whatever_objects_share_its_start(
+        self, tmp_path: Path, name: str
+    ) -> None:
+        # git warns, reading the name as an object's too, but no object has
+        # a reflog or an upstream: only another ref could be meant.
+        git = _FakeGit(
+            tmp_path,
+            ambiguous=True,
+            objects={"c2370b" + "0" * 34: "commit"},
+            branches_named=("c2370b",),
+        )
+
+        with patch("asyncio.create_subprocess_exec", new=git):
+            resolved = await resolve_commits(
+                [EngineSpec(engine_id="a", commit=name)], repo_root=tmp_path
+            )
+
+        assert resolved == [EngineSpec(engine_id="a", commit=SHA)]
+        assert not any(call[1].startswith("--disambiguate") for call in git.calls[2:])
+
+    @pytest.mark.parametrize(
+        ("reflogs", "refused"),
+        [
+            # A tag has none unless made with --create-reflog.
+            pytest.param(("refs/heads/c2370b",), False, id="the-branch-alone"),
+            pytest.param(("refs/heads/c2370b", "refs/tags/c2370b"), True, id="the-tag-too"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_a_hex_named_reflog_is_refused_only_where_more_than_one_ref_has_one(
+        self, tmp_path: Path, reflogs: tuple[str, ...], refused: bool
+    ) -> None:
+        # git reads the reflog of each ref it weighs that has one, and the
+        # tag's first, warning only if there's more than one: a tag with the
+        # branch's name but no reflog is no reason to refuse.
+        git = _FakeGit(
+            tmp_path,
+            objects={"c2370b" + "0" * 34: "commit"},
+            branches_named=("c2370b",),
+            tags_named=("c2370b",),
+            refs_listed="refs/heads/c2370b\nrefs/tags/c2370b\n",
+            reflogs=reflogs,
+        )
+
+        with patch("asyncio.create_subprocess_exec", new=git):
+            if refused:
+                with pytest.raises(WorktreeError) as caught:
+                    await resolve_commits(
+                        [EngineSpec(engine_id="a", commit="c2370b@{1}")], repo_root=tmp_path
+                    )
+                assert str(caught.value) == (
+                    "'c2370b@{1}' could mean refs/tags/c2370b or refs/heads/c2370b, and git "
+                    "would take refs/tags/c2370b: give the full name of the one you mean"
+                )
+            else:
+                resolved = await resolve_commits(
+                    [EngineSpec(engine_id="a", commit="c2370b@{1}")], repo_root=tmp_path
+                )
+                assert resolved == [EngineSpec(engine_id="a", commit=SHA)]
+
+    @pytest.mark.parametrize(
+        ("fake", "said"),
+        [
+            pytest.param({"ref_code": 128}, "which ref has the name", id="which-ref"),
+            pytest.param(
+                {"failing": "disambiguate"},
+                "which objects' names start with it",
+                id="which-objects",
+            ),
+            pytest.param(
+                {"failing": "cat-file", "objects": {"abc1" + "0" * 36: "commit"}},
+                "what an object named like it is",
+                id="what-kind",
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_a_git_failure_while_weighing_a_hex_named_ref_is_a_refusal(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+        fake: dict[str, object],
+        said: str,
+    ) -> None:
+        # Taken for "nothing else could be meant", it would play a ref beside
+        # commits named like it, and say nothing.
+        refs = {} if "ref_code" in fake else {"tags_named": ("abc1",)}
+        git = _FakeGit(tmp_path, **refs, **fake)  # type: ignore[arg-type]
+
+        with caplog.at_level(logging.WARNING, logger="sprt_runner.worktree"):
+            refused = await self._refused(git, tmp_path, "abc1")
+
+        assert refused == (
+            "git couldn't look up 'abc1' in this repository: the runner's log has its reason"
+        )
+        assert f"git can't weigh 'abc1' ({said}, exit 128)" in caplog.text
+        assert GIT_FAILURE in caplog.text
+
+    @pytest.mark.parametrize("mark", ["@{u}", "@{UPSTREAM}", "@{push}"])
+    @pytest.mark.asyncio
+    async def test_a_hex_named_branchs_upstream_is_read_whatever_reflogs_share_its_name(
+        self, tmp_path: Path, mark: str
+    ) -> None:
+        # git reads a branch for these, in any case, never a tag, whatever
+        # reflogs either has.
+        git = _FakeGit(
+            tmp_path,
+            objects={"c2370b" + "0" * 34: "commit"},
+            branches_named=("c2370b",),
+            tags_named=("c2370b",),
+            refs_listed="refs/heads/c2370b\nrefs/tags/c2370b\n",
+            reflogs=("refs/heads/c2370b", "refs/tags/c2370b"),
+        )
+
+        with patch("asyncio.create_subprocess_exec", new=git):
+            resolved = await resolve_commits(
+                [EngineSpec(engine_id="a", commit=f"c2370b{mark}")], repo_root=tmp_path
+            )
+
+        assert resolved == [EngineSpec(engine_id="a", commit=SHA)]
+
+    @pytest.mark.asyncio
+    async def test_refs_that_clash_are_seen_whatever_the_users_config_says(
+        self, tmp_path: Path
+    ) -> None:
+        # With core.warnAmbiguousRefs off, git would name the first of two
+        # refs, the tag, as the one the name means.
+        git = _FakeGit(
+            tmp_path,
+            ambiguous=True,
+            tags_named=("abc1",),
+            branches_named=("abc1",),
+            warns_unless_told=False,
+        )
+
+        refused = await self._refused(git, tmp_path, "abc1")
+
+        assert refused.startswith("'abc1' could mean")
 
     @pytest.mark.asyncio
     async def test_a_whole_sha_a_ref_has_as_its_name_is_played(self, tmp_path: Path) -> None:
@@ -3042,13 +3428,12 @@ class TestResolveCommits:
         assert resolved == [EngineSpec(engine_id="a", commit=SHA)]
         assert git.calls == [_resolve(name), _resolve(name, quiet=False)]
 
-    @pytest.mark.parametrize("name", [SHA, ":/the engine", "@{-1}", "@"])
+    @pytest.mark.parametrize("name", [SHA, "@{-1}", "@"])
     @pytest.mark.asyncio
     async def test_a_name_that_starts_with_no_ref_is_looked_up_as_any_other(
         self, tmp_path: Path, name: str
     ) -> None:
-        # A full SHA, a search of commit messages, the branch checked out
-        # before, and HEAD.
+        # A full SHA, the branch checked out before, and HEAD.
         git = _FakeGit(tmp_path)
 
         with patch("asyncio.create_subprocess_exec", new=git):
@@ -3060,8 +3445,12 @@ class TestResolveCommits:
         assert git.calls == [_resolve(name), _resolve(name, quiet=False)]
 
     @pytest.mark.asyncio
-    async def test_a_search_of_commit_messages_is_looked_up_as_it_is(self, tmp_path: Path) -> None:
-        # git reads everything after :/ as a pattern, so nothing can follow it.
+    async def test_a_search_of_commit_messages_is_looked_up_once_as_it_is(
+        self, tmp_path: Path
+    ) -> None:
+        # git reads everything after :/ as a pattern, so nothing can follow
+        # it, and a pattern can't be ambiguous: the search, which can take a
+        # long history a while, isn't run again to ask.
         git = _FakeGit(tmp_path)
 
         with patch("asyncio.create_subprocess_exec", new=git):
@@ -3069,14 +3458,9 @@ class TestResolveCommits:
                 [EngineSpec(engine_id="a", commit=":/the engine")], repo_root=tmp_path
             )
 
-        assert git.calls[0] == (
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            "--end-of-options",
-            ":/the engine",
-        )
-        assert git.calls[1][-1] == ":/the engine"
+        assert git.calls == [
+            ("rev-parse", "--verify", "--quiet", "--end-of-options", ":/the engine")
+        ]
         assert resolved == [EngineSpec(engine_id="a", commit=SHA)]
 
     @pytest.mark.asyncio
@@ -3209,6 +3593,18 @@ class TestResolveCommits:
         # HEAD is there: no remote's branch is looked for.
         assert git.calls == [_resolve("HEAD@{5}"), _resolve("HEAD@{5}", quiet=False)]
         assert f"git can't resolve 'HEAD@{{5}}' (exit 128): {reason}" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_an_entry_of_an_emptied_reflog_names_no_commit(self, tmp_path: Path) -> None:
+        # As after git reflog expire: git exits 128 for it too.
+        reason = "fatal: log for refs/heads/main is empty"
+        git = _FakeGit(
+            tmp_path, resolves=None, resolve_code=128, resolve_quiet_err="", resolve_err=reason
+        )
+
+        refused = await self._refused(git, tmp_path, "main@{1}")
+
+        assert refused == "'main@{1}' doesn't name a commit in this repository"
 
     @pytest.mark.parametrize(
         ("code", "said"),
@@ -3407,9 +3803,10 @@ class TestInterruptedWhileRemoving:
         ) in caplog.text
         assert (
             "Stopped waiting for this run's worktrees to be removed, after another interrupt. "
-            f"git goes on removing {under_way} by itself. Those this run made that are left: "
-            f"{made_later}; `git -C {tmp_path} worktree remove --force <path>` removes one. "
-            f"Those it reused are left as they were: {reused}"
+            f"git goes on removing {under_way} by itself: a run at that commit should wait until "
+            f"it's done. Those this run made that are left: {made_later}; `git -C {tmp_path} "
+            "worktree remove --force <path>` removes one. Those it reused are left as they were: "
+            f"{reused}"
         ) in caplog.text
 
     @pytest.mark.asyncio
@@ -3443,8 +3840,53 @@ class TestInterruptedWhileRemoving:
         line = next(line for line in caplog.text.splitlines() if "Stopped waiting" in line)
         assert line.endswith(
             "Stopped waiting for this run's worktrees to be removed, after another interrupt. "
-            f"git goes on removing {under_way} by itself"
+            f"git goes on removing {under_way} by itself: a run at that commit should wait until "
+            "it's done"
         )
+
+    @pytest.mark.asyncio
+    async def test_what_is_left_is_said_before_the_removals_have_ended(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Ending a check of a reused worktree waits for git to end, for up to
+        # 2 s: what's left is said first, in case the run is killed meanwhile,
+        # as the backend's SIGKILL kills it 5 s after its SIGTERM.
+        events: list[str] = []
+        release = asyncio.Event()
+
+        async def reuse_problem(repo_root: Path, path: Path, wanted: str) -> None:
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                await asyncio.sleep(0.1)
+                events.append("ended")
+                raise
+
+        class _Said(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                if "Stopped waiting" in record.getMessage():
+                    events.append("said")
+
+        monkeypatch.setattr(_worktree_mod, "_reuse_problem", reuse_problem)
+        reused = tmp_path / ".worktrees" / SHA
+        reused.mkdir(parents=True)
+        said = _Said()
+        logger = logging.getLogger("sprt_runner.worktree")
+        logger.addHandler(said)
+        try:
+            call = asyncio.ensure_future(
+                remove_worktrees(RunWorktrees(reused=[reused]), repo_root=tmp_path)
+            )
+            await _started(call)
+            call.cancel()
+            await _started(call)
+            call.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(call, 2.0)
+        finally:
+            logger.removeHandler(said)
+
+        assert events == ["said", "ended"]
 
     @pytest.mark.asyncio
     async def test_only_those_git_did_not_finish_adding_are_to_be_removed_locked(
@@ -3635,12 +4077,42 @@ class TestInterruptedWhileRemoving:
         assert "Those it reused are left" not in caplog.text
 
 
+class TestAStopAfterTheRemovalsEnded:
+    """The stop's word on what's left doesn't hang on how the removals ended."""
+
+    @pytest.mark.asyncio
+    async def test_removals_ended_by_an_interrupt_still_leave_word_of_what_is_left(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # As a KeyboardInterrupt raised in them, by a second Ctrl-C while they
+        # ran something synchronous: the stop goes on as any other.
+        stop_waiting = _worktree_mod._stop_waiting  # pyright: ignore[reportPrivateUsage]
+        removals = _worktree_mod._Removals  # pyright: ignore[reportPrivateUsage]
+        made = tmp_path / ".worktrees" / SHA
+        made.mkdir(parents=True)
+        removing: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        removing.set_exception(KeyboardInterrupt())
+        worktrees = RunWorktrees(made=[made], added=[made])
+
+        with caplog.at_level(logging.WARNING, logger="sprt_runner.worktree"):
+            try:
+                await stop_waiting(
+                    removing, worktrees, removals(), "after another interrupt", repo_root=tmp_path
+                )
+            except KeyboardInterrupt:
+                pytest.fail("the interrupt went on before what's left was named")
+
+        assert f"Those this run made that are left: {made}" in caplog.text
+
+
+@pytest.mark.integration
 class TestARemovalLeftToGit:
     """git removes a worktree in a session of its own, which a cancel stops waiting for, not ends.
 
     Ended part-way, it would leave a worktree that every later run refuses.
     asyncio would end it too, with SIGKILL, once its transport closed: so
     it's run outside asyncio's subprocesses, and looked at until it exits.
+    These start real processes, as only real ones show that.
     """
 
     @pytest.mark.asyncio
@@ -3698,7 +4170,10 @@ class TestARemovalLeftToGit:
             env=dict(os.environ),
         )
 
-        assert (code, said) == (3, "")
+        assert (code, said) == (
+            3,
+            "what it said wasn't kept: no temporary file could be made for it",
+        )
         assert done.exists()
 
     @pytest.mark.asyncio
@@ -3781,8 +4256,24 @@ class TestARegistryThatIsNotUtf8:
     """An engines.json that isn't UTF-8 is one that can't be read, as any other.
 
     So a worktree's falls back to the repository's, and none of the codec's
-    words reach the error line, which the web UI shows.
+    words reach the error line, which the web UI shows. So does one the JSON
+    parser gives up on, nested too deep, or with too long a number.
     """
+
+    @pytest.mark.parametrize(
+        "text",
+        ["[" * 10_000 + "]" * 10_000, "[" + "1" * 5_000 + "]"],
+        ids=["nested-too-deep", "a-number-too-long"],
+    )
+    def test_one_the_parser_gives_up_on_falls_back_too(self, tmp_path: Path, text: str) -> None:
+        worktree = tmp_path / ".worktrees" / SHA
+        worktree.mkdir(parents=True)
+        (worktree / "engines.json").write_text(text)
+        (tmp_path / "engines.json").write_text(_registry("engines/x"))
+
+        entries = _load_entries(worktree, tmp_path)
+
+        assert [entry.id for entry in entries] == ["e0"]
 
     def test_a_worktrees_falls_back_to_the_repositorys(self, tmp_path: Path) -> None:
         worktree = tmp_path / ".worktrees" / SHA

@@ -40,6 +40,7 @@ import multiprocessing.forkserver
 import os
 import queue
 import secrets
+import select
 import shlex
 import signal
 import sys
@@ -49,7 +50,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from types import FrameType
-from typing import NoReturn, cast
+from typing import IO, NoReturn, cast
 
 from shared.storage.models import Game, GameResult, Move
 from shared.storage.pgn_export import export_game_to_pgn
@@ -782,6 +783,34 @@ def _terminate_all_workers(active_workers: list[multiprocessing.Process]) -> Non
             raise
 
 
+def _stalled(stream: object) -> bool:
+    """Whether ``stream`` has no room for a write now, as select sees it: a pipe no one reads.
+
+    On macOS, a pipe with a little room left but less than a whole atomic
+    write's counts too.
+    """
+    try:
+        _, ready, _ = select.select([], [cast("IO[str]", stream).fileno()], [], 0)
+    except (AttributeError, OSError, ValueError):
+        return False
+    return not ready
+
+
+def _output_nowhere(stream: object) -> None:
+    """Point the descriptor ``stream`` writes to at /dev/null, so that nothing written blocks."""
+    try:
+        fd = cast("IO[str]", stream).fileno()
+        nowhere = os.open(os.devnull, os.O_WRONLY)
+    except (AttributeError, OSError, ValueError):
+        return
+    try:
+        os.dup2(nowhere, fd)
+    except OSError:
+        pass
+    finally:
+        os.close(nowhere)
+
+
 async def run_sprt(config: RunConfig) -> None:
     """Run a complete SPRT test.
 
@@ -809,7 +838,10 @@ async def run_sprt(config: RunConfig) -> None:
     the wait, though not git (see ``remove_worktrees``). Any later SIGTERM
     or SIGHUP is logged. A SIGINT that comes before the loop has taken the
     last one, as when the run is blocked writing to a pipe no one reads,
-    raises KeyboardInterrupt where the run is, as ``asyncio.run`` would.
+    raises KeyboardInterrupt where the run is, as ``asyncio.run`` would, if
+    it's the run's own task that's blocked; and a Ctrl-C once a signal has
+    stopped the run, or while one is waiting, points the run's output
+    nowhere if no one reads it, so that nothing more blocks on it.
 
     Args:
         config: Run configuration.
@@ -839,6 +871,10 @@ async def run_sprt(config: RunConfig) -> None:
     # would record a seed that --seed refuses.
     if config.seed is not None and config.seed < 0:
         raise ValueError(f"seed must not be negative, got {config.seed}")
+    # Parsed before any signal is taken over, so a spec that doesn't parse
+    # leaves none behind.
+    base_spec = parse_engine_spec(config.base)
+    test_spec = parse_engine_spec(config.test)
 
     # SIGTERM cancels the task, which triggers the graceful shutdown path. So
     # does SIGHUP. A terminal that hangs up sends it to the runner's process
@@ -866,7 +902,8 @@ async def run_sprt(config: RunConfig) -> None:
         if first:
             logger.info("Received %s — cancelling SPRT task", sig.name)
         elif sig is signal.SIGINT:
-            logger.info("Received %s again — cancelling SPRT task again", sig.name)
+            again = "again" if received[0] is signal.SIGINT else "while the run is stopping"
+            logger.info("Received %s %s — cancelling SPRT task again", sig.name, again)
         else:
             logger.info("Received %s — the run is already stopping", sig.name)
             return
@@ -875,9 +912,15 @@ async def run_sprt(config: RunConfig) -> None:
 
     # SIGINT is taken with a handler of Python's own, not the loop's, which
     # only runs once the loop does: blocked writing to a pipe no one reads,
-    # it never would. The handler hands the signal to the loop, and, if the
-    # loop hasn't taken the last one yet, raises KeyboardInterrupt where the
-    # run is, as asyncio.run's own does on a second SIGINT.
+    # it never would. The handler hands the signal to the loop. If the loop
+    # hasn't taken the last one yet, it raises KeyboardInterrupt where the
+    # run is, as asyncio.run's own does on a second SIGINT, but only in the
+    # run's own task: raised in another, such as the removals', it would end
+    # that one instead, and the run would go on. A Ctrl-C once a signal has
+    # stopped the run, or while one is waiting, with the run's output going
+    # to a reader that has stopped reading, points that output nowhere, so
+    # that nothing more blocks on it, the run's end included: its last lines
+    # are lost to a reader that comes back.
     sigint_waiting = False
 
     def _take_sigint() -> None:
@@ -887,7 +930,9 @@ async def run_sprt(config: RunConfig) -> None:
 
     def _on_sigint(signum: int, frame: FrameType | None) -> None:
         nonlocal sigint_waiting
-        if sigint_waiting:
+        if (received or sigint_waiting) and _stalled(sys.stdout):
+            _output_nowhere(sys.stdout)
+        if sigint_waiting and asyncio.current_task(loop) is current_task:
             raise KeyboardInterrupt
         sigint_waiting = True
         loop.call_soon_threadsafe(_take_sigint)
@@ -907,10 +952,6 @@ async def run_sprt(config: RunConfig) -> None:
             previous_sigint = signal.signal(signal.SIGINT, _on_sigint)
             sigint_taken = True
 
-    # Resolve engines
-    base_spec = parse_engine_spec(config.base)
-    test_spec = parse_engine_spec(config.test)
-
     # The worktrees this run makes, or reuses, which it removes at the end.
     # Engine resolution adds each one, a new one before it's checked out, and
     # never one it refuses, which could be someone's work.
@@ -925,7 +966,10 @@ async def run_sprt(config: RunConfig) -> None:
                     # A signal that stopped the run has spent its cancel: the
                     # removals' time limit starts as they do.
                     await remove_worktrees(
-                        worktrees, repo_root=config.repo_root, stopping=bool(received)
+                        worktrees,
+                        repo_root=config.repo_root,
+                        stopping=bool(received),
+                        interruptible=sigint_taken,
                     )
             finally:
                 for sig in registered:

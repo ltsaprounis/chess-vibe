@@ -45,7 +45,9 @@ Scope and boundaries:
   removals get up to 30 s; another Ctrl-C, or that limit, stops the
   wait: git finishes the removal under way by itself, and any not yet
   started are left. git and engine builds lead sessions of their own,
-  with no terminal, whose process groups a cancel ends first. A child
+  with no terminal, whose process groups a cancel ends first, except
+  git's removal of a worktree, which a cancel never ends: ended
+  part-way, it would leave a worktree every later run refuses. A child
   that leaves its group, as with setsid, is beyond that, and can still
   write into a worktree after it's removed. A worktree the run made is
   removed with whatever is in it, a commit made there included, unless

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import itertools
 import json
 import multiprocessing
@@ -2234,9 +2235,8 @@ class TestNamingTheCommit:
         assert code == 1, messages
         assert [m for m in messages if m["type"] in ("game_result", "complete")] == []
         assert (
-            "'v1' could mean more than one ref, or a ref and a commit, and git would take the "
-            "first it finds: give the full name of the one you mean, such as refs/heads/v1, "
-            "refs/tags/v1 or the commit's SHA"
+            "'v1' could mean refs/tags/v1 or refs/heads/v1, and git would take refs/tags/v1: give "
+            "the full name of the one you mean"
         ) in str(messages[-1]["message"])
         assert not (root / ".worktrees").exists()
 
@@ -2388,6 +2388,119 @@ class TestNamingTheCommit:
         assert "'HEAD@{5}' doesn't name a commit in this repository" in str(messages[-1]["message"])
         logged = log.read_text()
         assert "git can't resolve 'HEAD@{5}' (exit 128): fatal: log for 'HEAD' only has" in logged
+
+    def test_an_entry_of_an_emptied_reflog_names_no_commit(
+        self, worktree_repo: tuple[Path, str], tmp_path: Path
+    ) -> None:
+        # As after git reflog expire: git exits 128 for it too, and says the
+        # log is empty, not how many entries it has.
+        root, _ = worktree_repo
+        _git(root, "commit", "-q", "--allow-empty", "-m", "another")
+        _git(root, "reflog", "expire", "--expire=now", "--all")
+        log = tmp_path / "runner.log"
+
+        code, messages = self._run(root, "scripted", "scripted:@{1}", log=log)
+
+        assert code == 1, messages
+        assert "'@{1}' doesn't name a commit in this repository" in str(messages[-1]["message"])
+        assert "is empty" in log.read_text()
+
+    @pytest.mark.parametrize("suffix", ["", "~1"])
+    def test_a_tag_named_after_its_own_commits_short_sha_is_played(
+        self, worktree_repo: tuple[Path, str], suffix: str
+    ) -> None:
+        # git warns of it, as a ref named like the start of an object's name,
+        # but the only commit it could mean is the one the tag names.
+        root, _ = worktree_repo
+        _git(root, "commit", "-q", "--allow-empty", "-m", "tagged")
+        tagged = _git(root, "rev-parse", "HEAD").strip()
+        _git(root, "tag", tagged[:8])
+
+        code, messages = self._run(root, "scripted", f"scripted:{tagged[:8]}{suffix}")
+
+        assert code == 0, messages
+        assert messages[-1]["type"] == "complete"
+
+    @pytest.mark.parametrize("tag_has_a_reflog", [False, True], ids=["tag", "tag-with-reflog"])
+    def test_a_hex_named_branchs_reflog_is_read_whatever_commit_shares_its_start(
+        self, worktree_repo: tuple[Path, str], tag_has_a_reflog: bool
+    ) -> None:
+        # git warns, reading the name as an object's too, but an object has
+        # no reflog. Nor has a tag of that name, unless it was made with
+        # --create-reflog: then git reads the tag's, first, and the name is
+        # refused.
+        root, first = worktree_repo
+        _git(root, "commit", "-q", "--allow-empty", "-m", "another")
+        other = _git(root, "rev-parse", "HEAD").strip()
+        name = other[:6]
+        _git(root, "branch", name, first)
+        _git(root, "update-ref", f"refs/heads/{name}", other)
+        _git(root, "update-ref", f"refs/heads/{name}", first)
+        _git(root, "tag", *(["--create-reflog"] if tag_has_a_reflog else []), name, other)
+
+        code, messages = self._run(root, "scripted", f"scripted:{name}@{{0}}")
+
+        if tag_has_a_reflog:
+            assert code == 1, messages
+            assert (
+                f"'{name}@{{0}}' could mean refs/tags/{name} or refs/heads/{name}, and git would "
+                f"take refs/tags/{name}"
+            ) in str(messages[-1]["message"])
+        else:
+            assert code == 0, messages
+            assert messages[-1]["type"] == "complete"
+
+    def test_a_branch_named_like_a_commit_beside_a_blob_named_so_too_is_refused(
+        self, worktree_repo: tuple[Path, str]
+    ) -> None:
+        # With both a commit and a blob named that way, git doesn't warn, and
+        # takes the branch, though the commit could be meant.
+        root, first = worktree_repo
+        _git(root, "commit", "-q", "--allow-empty", "-m", "another")
+        other = _git(root, "rev-parse", "HEAD").strip()
+        name = other[:4]
+        content = next(
+            text
+            for n in itertools.count()
+            if hashlib.sha1(b"blob %d\0%s" % (len(text := f"{n}\n".encode()), text))
+            .hexdigest()
+            .startswith(name)
+        )
+        blob = (
+            subprocess.run(
+                ["git", "-C", str(root), "hash-object", "-w", "--stdin"],
+                input=content,
+                capture_output=True,
+                timeout=30,
+                check=True,
+            )
+            .stdout.decode()
+            .strip()
+        )
+        assert blob.startswith(name)
+        _git(root, "branch", name, first)
+
+        code, messages = self._run(root, "scripted", f"scripted:{name}")
+
+        assert code == 1, messages
+        assert f"'{name}' could mean more than one ref, or a ref and a commit" in str(
+            messages[-1]["message"]
+        )
+
+    def test_a_branch_named_like_a_remotes_is_refused_with_both_named(
+        self, worktree_repo: tuple[Path, str]
+    ) -> None:
+        root, _ = worktree_repo
+        _git(root, "update-ref", "refs/remotes/origin/main", "HEAD")
+        _git(root, "branch", "origin/main")
+
+        code, messages = self._run(root, "scripted", "scripted:origin/main")
+
+        assert code == 1, messages
+        assert (
+            "'origin/main' could mean refs/heads/origin/main or refs/remotes/origin/main, and "
+            "git would take refs/heads/origin/main: give the full name of the one you mean"
+        ) in str(messages[-1]["message"])
 
     def test_a_branch_only_a_remote_has_is_named_in_the_hint(
         self, worktree_repo: tuple[Path, str]
@@ -2683,7 +2796,10 @@ class TestCancelledWhileCheckingOut:
 
         assert code == 130
         stop = next(line for line in log.read_text().splitlines() if "Stopped waiting" in line)
-        assert stop.endswith(f"after another interrupt. git goes on removing {made} by itself")
+        assert stop.endswith(
+            f"after another interrupt. git goes on removing {made} by itself: a run at that "
+            "commit should wait until it's done"
+        )
         assert mine in _git(root, "rev-list", "--walk-reflogs", f"worktrees/{test}/HEAD", "--")
         deadline = time.monotonic() + 30
         while made.exists() or made.resolve() in _registered(root):
@@ -2736,10 +2852,11 @@ class TestCancelledWhileCheckingOut:
         self, worktree_repo: tuple[Path, str], tmp_path: Path
     ) -> None:
         # Ended part-way, git would leave a worktree that every later run
-        # refuses. The runner stops at once all the same.
-        root, _ = worktree_repo
-        commit = self._heavy_build(root)
+        # refuses. The runner stops at once all the same. Here git waits 5 s
+        # before it starts, so the removal is still under way when it does.
+        root, commit = worktree_repo
         spec = f"scripted:{commit}"
+        tree = root / ".worktrees" / commit
         log = tmp_path / "runner.log"
         with log.open("w") as stderr:
             proc = subprocess.Popen(
@@ -2751,6 +2868,7 @@ class TestCancelledWhileCheckingOut:
                 stdout=subprocess.DEVNULL,
                 stderr=stderr,
                 start_new_session=True,
+                env=self._slow_to_remove(tmp_path, 5),
             )
         try:
             self._until(proc, log, "Removing worktree at")
@@ -2771,10 +2889,12 @@ class TestCancelledWhileCheckingOut:
 
         assert code == 130
         assert waited < 2
+        assert tree.exists()
+        assert (
+            "Stopped waiting for this run's worktrees to be removed, after another interrupt. git "
+            f"goes on removing {tree} by itself"
+        ) in log.read_text()
         self._removed_by_itself(root, commit, 30)
-        logged = log.read_text()
-        if "Stopped waiting" in logged:
-            assert f"git goes on removing {root / '.worktrees' / commit} by itself" in logged
 
     def test_an_interrupt_while_a_worktree_is_removed_lets_git_finish(
         self, worktree_repo: tuple[Path, str], tmp_path: Path
@@ -2832,18 +2952,11 @@ class TestCancelledWhileCheckingOut:
     ) -> None:
         # Ctrl-C to stop the run, then again as it removes its worktree: the
         # second stops the wait, and git, in a session of its own, finishes
-        # the removal by itself.
-        root, _ = worktree_repo
-        script = (
-            "import os\n"
-            "os.makedirs('build', exist_ok=True)\n"
-            "for n in range(40000):\n"
-            "    open(f'build/{n}', 'w').close()\n"
-        )
-        commit = _recommit_entry(
-            root, build=f"{shlex.quote(sys.executable)} -c {shlex.quote(script)}"
-        )
+        # the removal by itself. Here git waits 5 s before it starts, so the
+        # removal is still under way when the wait stops.
+        root, commit = worktree_repo
         spec = f"scripted:{commit}"
+        tree = root / ".worktrees" / commit
         log = tmp_path / "runner.log"
         out = tmp_path / "runner.out"
         with log.open("w") as stderr, out.open("w") as stdout:
@@ -2857,6 +2970,7 @@ class TestCancelledWhileCheckingOut:
                 stdout=stdout,
                 stderr=stderr,
                 start_new_session=True,
+                env=self._slow_to_remove(tmp_path, 5),
             )
         try:
             for marker, file in (('"game_result"', out), ("Removing worktree at", log)):
@@ -2868,17 +2982,25 @@ class TestCancelledWhileCheckingOut:
                 if marker == "Removing worktree at":
                     time.sleep(0.1)
                 proc.send_signal(signal.SIGINT)
+            sent = time.monotonic()
             try:
                 code = proc.wait(timeout=60)
             except subprocess.TimeoutExpired:
                 pytest.fail("the runner was still running 60 s after the second SIGINT")
+            waited = time.monotonic() - sent
         finally:
             _kill_session(proc.pid)
             with contextlib.suppress(subprocess.TimeoutExpired):
                 proc.wait(timeout=10)
 
         assert code == 130
+        assert waited < 2
+        assert tree.exists()
         assert _parse_json_lines(out.read_text())[-1]["type"] == "interrupted"
+        assert (
+            "Stopped waiting for this run's worktrees to be removed, after another interrupt. git "
+            f"goes on removing {tree} by itself"
+        ) in log.read_text()
         self._removed_by_itself(root, commit, 30)
 
 

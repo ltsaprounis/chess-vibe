@@ -17,15 +17,18 @@ reused one only while it's still a clean checkout (see ``remove_worktrees``).
 git, and an engine's build, each lead a session of their own, with no
 terminal. If the run is cancelled while one is at work, its process group is
 ended before the cancel goes on (see ``_run_in_group``), except git's
-removal of a worktree: the first interrupt while the run removes its
-worktrees lets git finish them, and a second, or a time limit, stops the
-wait, but leaves the removal under way to git (see ``remove_worktrees``).
+removal of a worktree, which a cancel never ends: ended part-way, it would
+leave a worktree every later run refuses. The removals get up to
+``_FINISH_REMOVING_S`` once a signal has stopped the run, or once one comes
+while they run; another Ctrl-C, or that limit, stops the wait, and git
+finishes the removal under way by itself (see ``remove_worktrees``).
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import logging
 import os
 import re
@@ -81,7 +84,9 @@ _OWN_REFS = ("refs/worktree/", "refs/bisect/", "refs/rewritten/")
 # How long git, or an engine's build, gets to end after SIGTERM when the run
 # is cancelled, before SIGKILL; and how often to look in the meantime. On
 # shutdown, the backend SIGKILLs the runner 5 s after its SIGTERM
-# (SPRTService.shutdown), so this leaves the cleanup time to finish first.
+# (SPRTService.shutdown), so this leaves them time to end first. Removing
+# the run's worktrees can take longer: SIGKILL then leaves the removal under
+# way to git, which finishes it, and the rest where they are.
 _STOP_GRACE_S = 2.0
 _STOP_POLL_S = 0.05
 
@@ -89,8 +94,10 @@ _STOP_POLL_S = 0.05
 # record that the process leading it has exited.
 _EXIT_RECORDED_S = 0.5
 
-# How long the run's removals may go on after an interrupt, such as Ctrl-C,
-# before they're ended all the same (see remove_worktrees).
+# How long the run's removals may go on once a signal has stopped the run, or
+# comes while they run, before the run stops waiting for them: git finishes
+# the removal under way by itself, and the rest are left (see
+# remove_worktrees).
 _FINISH_REMOVING_S = 30.0
 
 
@@ -354,9 +361,9 @@ async def _run_to_its_end(
     asyncio's subprocesses, and is looked at until it exits. Its stderr goes
     to a file no one else can open, which it can go on writing to once the
     run has gone, where a write to a pipe no one reads would end it; without
-    one, as with a full temporary directory, what it says is lost, but it
-    still runs. A thread then waits for it, so that it's reaped. It has no
-    terminal, and reads nothing.
+    one, as with a full temporary directory, what it says is lost, which
+    what's returned says, but it still runs. A thread then waits for it, so
+    that it's reaped. It has no terminal, and reads nothing.
     """
     with contextlib.ExitStack() as files:
         try:
@@ -379,7 +386,7 @@ async def _run_to_its_end(
             threading.Thread(target=process.wait, daemon=True).start()
             raise
         if said is None:
-            return code, ""
+            return code, "what it said wasn't kept: no temporary file could be made for it"
         said.seek(0)
         return code, said.read().decode(errors="replace")
 
@@ -518,23 +525,31 @@ _NOT_IN_A_REF = frozenset("?*[\\")
 _MOST_CANDIDATES = 32
 
 
-def _full_sha(name: str) -> bool:
-    """Whether ``name`` is a whole SHA-1 or SHA-256 object name."""
-    return len(name) in (40, 64) and all(c in "0123456789abcdefABCDEF" for c in name)
+_HEX = frozenset("0123456789abcdefABCDEF")
 
 
-def _abbreviation(name: str) -> bool:
-    """Whether ``name`` could be the start of an object's name, as git reads one."""
-    return 4 <= len(name) < 64 and all(c in "0123456789abcdefABCDEF" for c in name)
+def _full_sha(name: str, length: int | None = None) -> bool:
+    """Whether ``name`` is a whole object name: ``length`` digits, or a SHA-1's or SHA-256's."""
+    lengths = (40, 64) if length is None else (length,)
+    return len(name) in lengths and all(c in _HEX for c in name)
 
 
-def _ref_part(name: str) -> str | None:
+def _abbreviation(name: str, length: int = 64) -> bool:
+    """Whether ``name`` could be the start of an object's name, as git reads one.
+
+    ``length`` is the length of a whole one, as in the repository.
+    """
+    return 4 <= len(name) < length and all(c in _HEX for c in name)
+
+
+def _ref_part(name: str, length: int | None = None) -> str | None:
     """The ref name ``name`` starts with, as git would look it up, or None if it starts with none.
 
-    A whole SHA names no ref, nor does a search of commit messages (``:/``),
-    nor ``@``, which is HEAD, nor a name such as ``@{-1}``.
+    A whole SHA names no ref, ``length`` digits long if given, nor does a
+    search of commit messages (``:/``), nor ``@``, which is HEAD, nor a
+    name such as ``@{-1}``.
     """
-    if _full_sha(name):
+    if _full_sha(name, length):
         return None
     ends = [i for i in (name.find(after) for after in _AFTER_A_REF) if i >= 0]
     ref = name[: min(ends, default=len(name))]
@@ -618,32 +633,33 @@ async def _commits_starting(repo_root: Path, prefix: str) -> list[str]:
 # takes the first it weighs, and says so only without --quiet.
 _AMBIGUOUS = re.compile(r"warning: refname '.*' is ambiguous\.")
 
-# git's words, in the C locale, when more than one ref has a name, as it
-# finds refs: under another case too, on a filesystem that doesn't tell
-# cases apart.
-_REFS_CLASH = re.compile(r"error: refname '.*' is ambiguous")
+# What follows a branch's name to mean its upstream, or where it's pushed,
+# in any case: git reads a branch for these, never a tag.
+_BRANCH_MARK = re.compile(r"@\{(?:u|upstream|push)\}", re.IGNORECASE)
 
-# The one name that names nothing for which git exits 128, not 1: a reflog
-# entry past its end. Otherwise it exits 128 when something keeps it from
-# looking, as for a repository it won't open, or a corrupt object.
-_PAST_ITS_END = re.compile(r"fatal: log for '.*' only has \d+ entries")
+# The names that name nothing for which git exits 128, not 1: a reflog
+# entry past its end, or of a reflog that's empty, as after git reflog
+# expire. Otherwise it exits 128 when something keeps it from looking, as
+# for a repository it won't open, or a corrupt object.
+_NO_SUCH_ENTRY = re.compile(r"fatal: log for '.*' only has \d+ entries|fatal: log for .+ is empty")
 
 
 async def _unresolved(repo_root: Path, commit: str, code: int, said: str) -> WorktreeError:
     """Why ``commit`` didn't resolve, given ``git rev-parse --verify --quiet``'s exit code.
 
     git exits 1 for a name that names no commit. It exits 128 for a reflog
-    entry past its end, and when something keeps it from looking, which
-    only what it ``said`` asked again without ``--quiet`` tells apart. A git
-    killed by a signal, which asyncio reports as a negative code, tells
-    nothing.
+    entry past its end, or of an empty reflog, and when something keeps it
+    from looking, which only what it ``said`` asked again without
+    ``--quiet`` tells apart. A git killed by a signal, which asyncio reports
+    as a negative code, tells nothing. Its words are split into lines at
+    newlines alone: a ref's name may hold other line separators.
     """
     failed = WorktreeError(
         f"git couldn't look up '{commit}' in this repository: the runner's log has its reason"
     )
     if code < 0:
         return failed
-    if code != 1 and not any(_PAST_ITS_END.fullmatch(line) for line in said.splitlines()):
+    if code != 1 and not any(_NO_SUCH_ENTRY.fullmatch(line) for line in said.split("\n")):
         return failed
     if _abbreviation(commit) and len(await _commits_starting(repo_root, commit)) > 1:
         return WorktreeError(
@@ -664,31 +680,130 @@ async def _unresolved(repo_root: Path, commit: str, code: int, said: str) -> Wor
     return WorktreeError(f"'{commit}' doesn't name a commit in this repository{hint}")
 
 
-async def _refs_clash(repo_root: Path, ref: str) -> bool:
-    """Whether more than one ref has the name ``ref``, as git finds refs."""
-    _, _, said = await _git(
+def _weighing_failed(name: str, what: str, code: int, stderr: str) -> WorktreeError:
+    """The refusal of a name git failed to weigh: it can't be told that nothing else is meant."""
+    logger.warning(
+        "git can't weigh '%s' (%s, exit %d): %s",
+        name,
+        what,
+        code,
+        stderr.strip() or "it said nothing",
+    )
+    return WorktreeError(
+        f"git couldn't look up '{name}' in this repository: the runner's log has its reason"
+    )
+
+
+async def _full_ref_name(repo_root: Path, ref: str) -> str | None:
+    """The full name of the ref named ``ref``: None if no ref has the name, or more than one does.
+
+    As git finds refs: under another case too, on a filesystem that doesn't
+    tell cases apart. Where the user's config turns git's warning of an
+    ambiguous name off, git would name the first of several, so it's on.
+
+    Raises:
+        WorktreeError: If git fails to look.
+    """
+    code, stdout, stderr = await _git(
         repo_root,
         *("-c", "core.warnAmbiguousRefs=true"),
         *("rev-parse", "--verify", "--quiet", "--symbolic-full-name", "--end-of-options", ref),
-        untranslated=True,
     )
-    return any(_REFS_CLASH.fullmatch(line) for line in said.splitlines())
+    # git exits 1 for a name that isn't one, as the start of more than one
+    # object's name that no ref has.
+    if code not in (0, 1):
+        raise _weighing_failed(ref, "which ref has the name", code, stderr)
+    return stdout.strip() or None
 
 
-async def _another_commit_meant(repo_root: Path, commit: str) -> bool:
-    """Whether git's warning that ``commit`` is ambiguous means another commit could be meant.
+async def _logs_named(repo_root: Path, ref: str) -> int:
+    """How many of the refs git weighs for the name ``ref`` have a reflog, which ``ref@{n}`` reads.
 
-    git also warns when a whole SHA is a ref's name too, and takes the
-    object, and when a ref's name is the start of any object's name, and
-    takes the ref. For a ref named like that, another commit could be meant
-    only if a commit's name starts that way, or another ref has the name.
+    Raises:
+        WorktreeError: If git can't list the refs (see ``_refs_named``).
     """
-    ref = _ref_part(commit)
-    if _full_sha(commit) or (ref is not None and _full_sha(ref)):
+    count = 0
+    for full in (await _refs_named(repo_root, ref)).weighed:
+        code, _, _ = await _git(repo_root, "reflog", "exists", full)
+        if code == 0:
+            count += 1
+    return count
+
+
+async def _commits_meant(repo_root: Path, prefix: str) -> set[str] | None:
+    """The commits an object whose name starts with ``prefix`` would mean, or None if too many.
+
+    A commit means itself, and a tag, the commit it peels to. Past
+    ``_MOST_CANDIDATES`` objects, which ones are commits isn't told.
+
+    Raises:
+        WorktreeError: If git fails to list them, or to tell what one is.
+    """
+    code, stdout, stderr = await _git(repo_root, "rev-parse", f"--disambiguate={prefix}")
+    if code != 0:
+        raise _weighing_failed(prefix, "which objects' names start with it", code, stderr)
+    names = stdout.split()
+    if len(names) > _MOST_CANDIDATES:
+        return None
+    commits: set[str] = set()
+    for name in names:
+        code, kind, stderr = await _git(repo_root, "cat-file", "-t", name)
+        if code != 0:
+            raise _weighing_failed(prefix, "what an object named like it is", code, stderr)
+        if kind.strip() == "commit":
+            commits.add(name)
+        elif kind.strip() == "tag":
+            # git exits 1 for a tag of something other than a commit.
+            code, peeled, stderr = await _git(
+                repo_root,
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                f"{name}^{{commit}}",
+            )
+            if code == 0:
+                commits.add(peeled.strip())
+            elif code != 1:
+                raise _weighing_failed(prefix, "what an object named like it is", code, stderr)
+    return commits
+
+
+async def _another_meant(repo_root: Path, commit: str, sha: str, *, warned: bool) -> bool:
+    """Whether ``commit``, which git resolved to ``sha``, could mean another commit too.
+
+    git takes a whole object name, as long as ``sha``, as that object, and
+    warns if a ref has the name too: nothing else is meant. A ref named like
+    the start of an object's name is weighed whether or not git ``warned``:
+    git warns when one object's name starts that way, and takes the ref, but
+    not when more than one does. Another commit could be meant if another
+    ref has the name, which git warns of, or if a commit, or a tag of one,
+    other than the one the ref names, starts that way. After ``@{``, git
+    reads a reflog, or a branch's upstream, which no object has: a branch is
+    all an upstream can mean, and a reflog, any of the refs git weighs that
+    has one. For any other name, git's warning that it's ambiguous decides.
+    """
+    length = len(sha)
+    ref = _ref_part(commit, length)
+    if _full_sha(commit, length) or (ref is not None and _full_sha(ref, length)):
         return False
-    if ref is not None and _abbreviation(ref) and not await _commits_starting(repo_root, ref):
-        return await _refs_clash(repo_root, ref)
-    return True
+    if ref is None or not _abbreviation(ref, length):
+        return warned
+    rest = commit[len(ref) :]
+    if rest.startswith("@{"):
+        return not _BRANCH_MARK.match(rest) and await _logs_named(repo_root, ref) > 1
+    full = await _full_ref_name(repo_root, ref)
+    if full is None:
+        # More than one ref has the name, which git warns of, or none does,
+        # and git took the start of a commit's name.
+        return warned
+    code, named, _ = await _git(
+        repo_root, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{full}^{{commit}}"
+    )
+    if code != 0:
+        return True
+    meant = await _commits_meant(repo_root, ref)
+    return meant is None or bool(meant - {named.strip()})
 
 
 async def _resolve_commit(repo_root: Path, commit: str) -> str:
@@ -708,7 +823,11 @@ async def _resolve_commit(repo_root: Path, commit: str) -> str:
     ``ORIG_HEAD``, expands ``@{-1}`` to a branch's name, finds a tag on
     macOS's filesystem by a name in another case, and reads a branch's
     reflog or upstream for ``v1@{1}`` or ``v1@{u}``, which a tag has none of.
-    It warns of more than that, though: see ``_another_commit_meant``.
+    It warns of more than that, though, and of a ref named like the start
+    of a commit's name, of less: see ``_another_meant``. The refusal names
+    the refs that clash where git's weighing of the name lists them (see
+    ``_RefsNamed``). A search of commit messages, which can't be ambiguous,
+    isn't run again to ask.
 
     Raises:
         WorktreeError: If it names no commit, starts more than one commit's
@@ -719,6 +838,8 @@ async def _resolve_commit(repo_root: Path, commit: str) -> str:
     code, stdout, _ = await _git(
         repo_root, "rev-parse", "--verify", "--quiet", "--end-of-options", name
     )
+    if code == 0 and commit.startswith(":/"):
+        return stdout.strip()
     # --quiet keeps git from saying why a name doesn't resolve, such as which
     # commits' names start that way, or how short a reflog is, and that it's
     # ambiguous. So it's asked again without, untranslated, as its words are
@@ -735,21 +856,27 @@ async def _resolve_commit(repo_root: Path, commit: str) -> str:
         )
         raise await _unresolved(repo_root, commit, code, said)
     sha = stdout.strip()
-    warned = any(_AMBIGUOUS.fullmatch(line) for line in said.splitlines())
-    if warned and await _another_commit_meant(repo_root, commit):
+    # A ref's name may hold a line separator other than a newline.
+    warned = any(_AMBIGUOUS.fullmatch(line) for line in said.split("\n"))
+    if await _another_meant(repo_root, commit, sha, warned=warned):
         logger.warning(
             "git finds more than one thing '%s' could mean, and would take %s: %s",
             commit,
             sha,
-            said.strip(),
+            said.strip() or "it didn't say so",
         )
-        ref = _ref_part(commit)
-        heads = f"refs/heads/{ref}" if ref else "refs/heads/<branch>"
-        tags = f"refs/tags/{ref}" if ref else "refs/tags/<tag>"
+        ref = _ref_part(commit, len(sha))
+        weighed = [] if ref is None else (await _refs_named(repo_root, ref)).weighed
+        if len(weighed) > 1:
+            raise WorktreeError(
+                f"'{commit}' could mean {', '.join(weighed[:-1])} or {weighed[-1]}, and git would "
+                f"take {weighed[0]}: give the full name of the one you mean"
+            )
+        such = weighed[0] if weighed else "refs/heads/<branch>, refs/tags/<tag>"
         raise WorktreeError(
             f"'{commit}' could mean more than one ref, or a ref and a commit, and git would take "
-            f"the first it finds: give the full name of the one you mean, such as {heads}, "
-            f"{tags} or the commit's SHA"
+            f"the first it finds: give the full name of the one you mean, such as {such} or the "
+            "commit's SHA"
         )
     return sha
 
@@ -785,7 +912,8 @@ def _load_entries(effective_root: Path, repo_root: Path) -> list[EngineEntry]:
 
     The error line, which the web UI shows, names no path, and none of the
     parser's words: those go to the log. A registry that isn't UTF-8 is one
-    that can't be read, as any other.
+    that can't be read, as any other, as is one the JSON parser gives up on,
+    nested too deep, or with too long a number.
 
     Raises:
         WorktreeError: If neither can be read.
@@ -793,7 +921,7 @@ def _load_entries(effective_root: Path, repo_root: Path) -> list[EngineEntry]:
     registry_path = effective_root / "engines.json"
     try:
         return load_registry(registry_path)
-    except (EngineRegistryError, UnicodeDecodeError) as e:
+    except (EngineRegistryError, ValueError, RecursionError) as e:
         if effective_root == repo_root:
             logger.warning("Can't read %s: %s", registry_path, e)
             raise WorktreeError(
@@ -807,7 +935,7 @@ def _load_entries(effective_root: Path, repo_root: Path) -> list[EngineEntry]:
         fallback_path = repo_root / "engines.json"
         try:
             return load_registry(fallback_path)
-        except (EngineRegistryError, UnicodeDecodeError) as e2:
+        except (EngineRegistryError, ValueError, RecursionError) as e2:
             logger.warning("Can't read %s (%s), nor %s: %s", registry_path, e, fallback_path, e2)
             raise WorktreeError(
                 "neither the worktree's engines.json nor the repository's can be read: the "
@@ -909,6 +1037,9 @@ class _Kept:
         commondir_damaged: Whether its commondir file names no repository's
             git directory, so that git won't open it (see
             ``_commondir_damaged``).
+        at_path: Whether it's the git directory of a worktree registered
+            at the path, rather than one kept for a directory elsewhere of
+            the same name, as on a drive that isn't plugged in.
     """
 
     name: str
@@ -918,6 +1049,7 @@ class _Kept:
     locked: bool
     head_damaged: bool = False
     commondir_damaged: bool = False
+    at_path: bool = False
 
 
 # A HEAD file git opens a git directory with, by its first 255 bytes: a
@@ -1004,13 +1136,16 @@ def _kept_for(worktrees_dir: Path, worktree_path: Path) -> list[_Kept]:
     for git_dir in _git_dirs(worktrees_dir):
         linked = _linked_from(git_dir)
         orphaned = linked is None or not _exists(linked)
-        here = (
+        at_path = (
             linked is not None
             and linked.name == ".git"
-            and (
-                _same_file(linked.parent, worktree_path)
-                or (orphaned and linked.parent.name == worktree_path.name)
-            )
+            and _same_file(linked.parent, worktree_path)
+        )
+        here = at_path or (
+            linked is not None
+            and linked.name == ".git"
+            and orphaned
+            and linked.parent.name == worktree_path.name
         )
         if here or git_dir.name == named:
             locked = _exists(git_dir / "locked")
@@ -1023,6 +1158,7 @@ def _kept_for(worktrees_dir: Path, worktree_path: Path) -> list[_Kept]:
                     locked,
                     _head_damaged(git_dir),
                     _commondir_damaged(git_dir),
+                    at_path,
                 )
             )
     return kept
@@ -1102,8 +1238,26 @@ _NO_PRUNE = (
 )
 
 
-def _locked(repo: str, path: str) -> str:
-    """How to clear git's lock on the worktree at ``path``, which git worktree remove refuses."""
+def _locked(repo: str, path: str, kept: Sequence[_Kept] = (), listed: int = 1) -> str:
+    """How to clear git's lock on the worktree at ``path``, which git worktree remove refuses.
+
+    git worktree unlock on a path reaches only the first of the worktrees
+    git lists there, so where it ``listed`` more than one, each lock is
+    cleared where git keeps it: a file in that one's git directory. Only
+    those registered at the path count: a lock on one kept for a directory
+    elsewhere is someone's, as for a drive that isn't plugged in.
+    """
+    locked = [k for k in kept if k.locked and k.at_path]
+    if listed > 1 and locked:
+        which, them = (
+            ("one of them", "it") if len(locked) == 1 else (f"{len(locked)} of them", "them")
+        )
+        files = " and ".join(f"`rm {shlex.quote(str(k.git_dir / 'locked'))}`" for k in locked)
+        return (
+            f"git keeps {which} locked, as for a worktree on a drive that isn't always there, and "
+            "`git worktree unlock` on this path reaches only the first git lists, so if no one "
+            f"needs {them}, {files} first"
+        )
     return (
         "git keeps it locked, as for a worktree on a drive that isn't always there, so if no one "
         f"needs it, `git -C {repo} worktree unlock {path}` first"
@@ -1111,7 +1265,14 @@ def _locked(repo: str, path: str) -> str:
 
 
 def _inspect(
-    repo: str, path: str, kept: Sequence[_Kept], *, repair: bool, listed: int, locked: bool
+    repo: str,
+    path: str,
+    kept: Sequence[_Kept],
+    *,
+    repair: bool,
+    listed: int,
+    locked: bool,
+    nested: bool = False,
 ) -> str:
     """How to clear a worktree git can't use as it is, and keep what git keeps for it.
 
@@ -1126,6 +1287,8 @@ def _inspect(
     unlocked first if it's ``locked``. If ``git worktree repair`` would
     reconnect the worktree to the only one, which nothing else uses, as
     after the repository or the worktree moved, that's the advice instead.
+    A ``.git`` that's a directory, ``nested``, is a repository of its own,
+    whose commits deleting it would take too.
     """
     if repair:
         return (
@@ -1135,6 +1298,12 @@ def _inspect(
             "git directory of every worktree git can't find, this one's included, with its HEAD, "
             "reflog and refs"
         )
+    own = (
+        " Its .git is a directory, a repository of its own, whose branches and reflogs go with "
+        "it: keep any commit you want from them first."
+        if nested
+        else ""
+    )
     if not kept:
         return (
             "look at it by hand, since git can't use it as it is: this repository keeps no git "
@@ -1158,10 +1327,10 @@ def _inspect(
             "path, and nothing else"
         )
     if listed and locked:
-        clear += f": {_locked(repo, path)}"
+        clear += f": {_locked(repo, path, kept, listed)}"
     return (
-        "look at it by hand, since git can't use it as it is. Before you delete it, keep any "
-        f"commit you want from the git {which} this repository keeps for it: "
+        f"look at it by hand, since git can't use it as it is.{own} Before you delete it, keep "
+        f"any commit you want from the git {which} this repository keeps for it: "
         f"{_holdings(repo, kept)}. `git branch <name> <commit>` keeps one. {clear}. {_NO_PRUNE}"
     )
 
@@ -1403,7 +1572,7 @@ async def _reuse_problem(repo_root: Path, worktree_path: Path, wanted: str) -> _
         # uses it.
         reconnects = [k for k in kept if k.named and k.orphaned]
         repair = has_git_file and len(kept) == 1 and len(reconnects) == 1
-        locked = any(w.locked for w in at_path) or any(k.locked for k in kept)
+        locked = any(w.locked for w in at_path) or any(k.locked and k.at_path for k in kept)
         advice = _inspect(
             shlex.quote(str(repo_root)),
             quoted,
@@ -1411,6 +1580,7 @@ async def _reuse_problem(repo_root: Path, worktree_path: Path, wanted: str) -> _
             repair=repair,
             listed=len(at_path),
             locked=locked,
+            nested=_is_dir(git_file) and not _is_link(git_file),
         )
         return _Problem(reason, advice)
 
@@ -1832,7 +2002,11 @@ async def cleanup_worktree(
     try:
         code, stderr = await _run_to_its_end(argv, cwd=repo_root, env=_environment())
         if code != 0:
-            logger.warning("Failed to remove worktree at %s: %s", worktree_path, stderr.strip())
+            logger.warning(
+                "Failed to remove worktree at %s: %s",
+                worktree_path,
+                stderr.strip() or "git said nothing",
+            )
     except Exception:
         logger.warning("Failed to remove worktree at %s", worktree_path, exc_info=True)
 
@@ -1852,7 +2026,7 @@ class _Removals:
 
 
 async def remove_worktrees(
-    worktrees: RunWorktrees, *, repo_root: Path, stopping: bool = False
+    worktrees: RunWorktrees, *, repo_root: Path, stopping: bool = False, interruptible: bool = True
 ) -> None:
     """Remove the worktrees the run made, and those it reused that are still clean checkouts.
 
@@ -1880,17 +2054,28 @@ async def remove_worktrees(
         worktrees: The run's worktrees.
         repo_root: Path to the git repository root.
         stopping: Whether the run is stopping on a signal.
+        interruptible: Whether Ctrl-C reaches the run, which one started
+            ignoring SIGINT, as a background job, doesn't: the log says what
+            stops the wait.
     """
     progress = _Removals()
     removing = asyncio.ensure_future(_remove_each(worktrees, progress, repo_root=repo_root))
+    finish = functools.partial(
+        _finish_or_stop,
+        removing,
+        worktrees,
+        progress,
+        repo_root=repo_root,
+        interruptible=interruptible,
+    )
     if stopping and (worktrees.made or worktrees.reused):
-        await _finish_or_stop(removing, worktrees, progress, repo_root=repo_root)
+        await finish()
         return
     try:
         await asyncio.shield(removing)
     except asyncio.CancelledError:
         if not removing.done():
-            await _finish_or_stop(removing, worktrees, progress, repo_root=repo_root)
+            await finish()
         raise
 
 
@@ -1900,12 +2085,20 @@ async def _finish_or_stop(
     progress: _Removals,
     *,
     repo_root: Path,
+    interruptible: bool,
 ) -> None:
     """Let the removals finish, within ``_FINISH_REMOVING_S``: a cancel, or the limit, stops it."""
-    logger.warning(
-        "Finishing the removal of this run's worktrees first: Ctrl-C again stops the wait, and "
-        "git finishes the removal under way by itself"
-    )
+    if interruptible:
+        logger.warning(
+            "Finishing the removal of this run's worktrees first: Ctrl-C again stops the wait, "
+            "and git finishes the removal under way by itself"
+        )
+    else:
+        logger.warning(
+            "Finishing the removal of this run's worktrees first, for up to %g s: after that, "
+            "git finishes the removal under way by itself",
+            _FINISH_REMOVING_S,
+        )
     try:
         await asyncio.wait_for(asyncio.shield(removing), _FINISH_REMOVING_S)
     except TimeoutError:
@@ -1929,15 +2122,14 @@ async def _stop_waiting(
 
     git, which a cancel leaves to finish a removal under way by itself, is
     named; so is each worktree not yet removed that the run's own cleanup
-    would have removed, with how to remove it. A path git refused to check
-    out, as one it still has registered, was never the run's, and the
-    log has already said what to do with it; nor is a link, which the
-    cleanup leaves. One it reused is left as it was, which the next run may
-    reuse.
+    would have removed, with how to remove it. A made path that isn't there,
+    as one git refused to check out because it still had it registered, was
+    never the run's to remove, and the log has already said what to do with
+    it; nor is a link, which the cleanup leaves. One it reused is left as it
+    was, which the next run may reuse. All that is said before the removals
+    are awaited, which may have ended some other way.
     """
     removing.cancel()
-    with contextlib.suppress(asyncio.CancelledError):
-        await removing
     left = [
         path
         for path in worktrees.made
@@ -1951,7 +2143,12 @@ async def _stop_waiting(
     unchecked = [p for p in worktrees.reused if p not in progress.done and p != progress.under_way]
     said = [f"Stopped waiting for this run's worktrees to be removed, {when}"]
     if progress.under_way is not None:
-        said.append(f"git goes on removing {progress.under_way} by itself")
+        # Until it's done, a run at that commit could take what's left for
+        # someone's work, or reuse it and lose it to git.
+        said.append(
+            f"git goes on removing {progress.under_way} by itself: a run at that commit should "
+            "wait until it's done"
+        )
     repo = shlex.quote(str(repo_root))
     if added:
         said.append(
@@ -1969,6 +2166,10 @@ async def _stop_waiting(
             f"Those it reused are left as they were: {_first_few([str(p) for p in unchecked])}"
         )
     logger.warning(". ".join(said))
+    # The removals end on the cancel, or have ended already, as on a
+    # KeyboardInterrupt raised in them: either way, it's a stop.
+    with contextlib.suppress(BaseException):
+        await removing
 
 
 async def _remove_each(worktrees: RunWorktrees, progress: _Removals, *, repo_root: Path) -> None:
