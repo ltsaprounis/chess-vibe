@@ -4,7 +4,7 @@ A run builds each ``ENGINE:COMMIT`` spec in a git worktree of its own. git
 resolves the commit's name to a full SHA first, so no spec's text reaches
 the filesystem. Each worktree is a new directory under ``.worktrees/``,
 which no other run has, and the run removes exactly the ones it made when
-it ends, killing a build still going in one first. A spec without a commit
+it ends, stopping a build still going in one first. A spec without a commit
 builds and runs in the current tree.
 """
 
@@ -17,6 +17,7 @@ import os
 import re
 import signal
 import tempfile
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -26,6 +27,10 @@ logger = logging.getLogger(__name__)
 
 # Where a run makes its worktrees, under the repository's root.
 WORKTREES_DIR = ".worktrees"
+
+# How long, in seconds, a stopped build has between SIGTERM and SIGKILL.
+# Ninja passes SIGTERM on to its jobs, and a compiler exits at once.
+BUILD_STOP_GRACE = 3.0
 
 # The variables `git rev-parse --local-env-vars` lists, which point git at a
 # repository, or at parts of one. A git hook runs with some of them set, so a
@@ -329,40 +334,94 @@ class RunWorktrees:
             )
 
 
-def _kill_process_group(pgid: int) -> None:
-    """SIGKILL what's left of the process group ``pgid``."""
+@contextlib.asynccontextmanager
+async def _held_group() -> AsyncIterator[asyncio.subprocess.Process]:
+    """A process that leads a new process group, and holds it, while the block runs.
+
+    A process group lasts while anything is in it, an exited process until
+    it's reaped, and its ID isn't reused until it's gone. So until this
+    process has exited, the run can signal the group and reach nothing else,
+    however long ago the rest of the group exited. It ignores SIGTERM, dies
+    at SIGKILL, and otherwise lasts until its input ends: once the block
+    ends, or once the runner exits.
+
+    Raises:
+        OSError: If it can't be started, or exits before it ignores SIGTERM.
+    """
+    holder = await asyncio.create_subprocess_exec(
+        "sh",
+        "-c",
+        # Ignore SIGTERM, which stays ignored through exec, and say so.
+        'trap "" TERM && echo && exec cat >/dev/null',
+        env=_environment(),
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+        process_group=0,
+    )
+    assert holder.stdin is not None and holder.stdout is not None  # piped above
+    try:
+        if not await holder.stdout.readline():
+            raise OSError("The process that holds a build's process group exited as it started")
+        yield holder
+    finally:
+        holder.stdin.close()
+        await holder.wait()
+
+
+def _signal_group(holder: asyncio.subprocess.Process, sig: signal.Signals) -> None:
+    """Send ``sig`` to the process group ``holder`` holds, unless it has exited.
+
+    Once it has, the group may be gone, and its ID another's.
+    """
+    if holder.returncode is not None:
+        return
     # An empty group raises ProcessLookupError. On macOS, a group whose only
-    # process is an unreaped zombie raises PermissionError.
+    # process is an unreaped zombie raises PermissionError. Either is possible
+    # if something else has killed the holder and asyncio hasn't seen it yet.
     with contextlib.suppress(ProcessLookupError, PermissionError):
-        os.killpg(pgid, signal.SIGKILL)
+        os.killpg(holder.pid, sig)
 
 
-async def _kill_build(
-    process: asyncio.subprocess.Process, output: asyncio.Future[tuple[bytes, bytes]]
+async def _stop_build(
+    process: asyncio.subprocess.Process,
+    output: asyncio.Future[tuple[bytes, bytes]],
+    holder: asyncio.subprocess.Process,
 ) -> None:
-    """Kill a build the run no longer waits for, and wait for it to exit.
+    """Stop a build the run no longer waits for, and wait for it to end.
 
-    The build leads its process group, so SIGKILL for the group reaches the
-    build and whatever it started that's still in the group. Jobs that Ninja
-    starts in groups of their own, and anything in a session of its own,
-    aren't reached. The group's ID can't be reused while the build is
-    unreaped. Once the build has exited, the group may be gone, and its ID
-    another's, so nothing is signalled and the run waits no longer. A
-    process outside the group that holds the build's output holds the run
-    up until it exits, as it would have held up the build's end.
+    SIGTERM goes to the build's process group first, which lets the build
+    stop what it started in groups of its own: Ninja passes it on to its
+    jobs. SIGCONT follows, so that a process stopped, as at a terminal
+    prompt, takes the SIGTERM. The build has ``BUILD_STOP_GRACE`` seconds to
+    end, or until the run is stopped again. Then SIGKILL takes whatever's
+    left in the group, whether it holds the build's output or not, and the
+    run waits for the output to end. A process outside the group that holds
+    the output holds the run up until it exits, as it would have held up the
+    build's end, or until the run is stopped once more.
 
     Args:
-        process: The build, which leads its process group.
+        process: The build.
         output: The build's ``communicate()``, which a stop mustn't cancel.
-            asyncio sees a process exit only once its output has ended, and
-            stops reading a stream it holds too much of unread, so the build
-            would never be seen to exit.
+            asyncio stops reading a stream it holds too much of unread, so
+            the output would never end. It ends once whatever holds it has
+            exited, while asyncio sees the build exit once its shell has.
+        holder: What holds the build's process group.
     """
-    if process.returncode is not None:
-        output.cancel()
-        return
-    _kill_process_group(process.pid)
-    await process.wait()
+    # If the output has ended, or reading it failed, the shell's exit is all
+    # there is to wait for.
+    ended = output if not output.done() else asyncio.ensure_future(process.wait())
+    _signal_group(holder, signal.SIGTERM)
+    _signal_group(holder, signal.SIGCONT)
+    try:
+        await asyncio.wait([ended], timeout=BUILD_STOP_GRACE)
+        if not ended.done():
+            logger.warning(
+                "The engine build hadn't ended within %g s of the stop", BUILD_STOP_GRACE
+            )
+    finally:
+        _signal_group(holder, signal.SIGKILL)
+        await asyncio.wait([ended])
 
 
 async def _build_engine(
@@ -371,10 +430,11 @@ async def _build_engine(
     """Run the build command for an engine.
 
     With ``kill_on_stop``, for a build in a worktree the run removes when it
-    ends, the build leads a process group of its own, like a worker. If the
-    run stops waiting for it, it's killed, and the run goes on only once it
-    has exited (see :func:`_kill_build`): a build left running could write
-    into the worktree after the run has removed it.
+    ends, the build runs in a process group that a process of the run's
+    holds (see :func:`_held_group`). If the run stops waiting for it, the
+    run stops it, and goes on only once it has ended (see
+    :func:`_stop_build`): a build left running could write into the worktree
+    after the run has removed it.
 
     Any other build, in the working tree or in a worktree the run keeps,
     stays in the runner's group, as before. A stop doesn't signal it, and
@@ -390,28 +450,40 @@ async def _build_engine(
 
     Raises:
         WorktreeError: If the build fails. Its output goes to the log only.
+        OSError: If the build, or what holds its process group, can't be
+            started.
     """
     logger.info("Building engine in %s: %s", engine_dir, build_cmd)
-    process = await asyncio.create_subprocess_exec(
-        "sh",
-        "-c",
-        build_cmd,
-        cwd=str(engine_dir),
-        env=_environment(),
-        # Out of the terminal's foreground group, a build that read the
-        # terminal would stop there, and hold the run up until it's stopped.
-        stdin=asyncio.subprocess.DEVNULL if kill_on_stop else None,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        process_group=0 if kill_on_stop else None,
-    )
-    output = asyncio.ensure_future(process.communicate())
-    try:
-        stdout, stderr = await (asyncio.shield(output) if kill_on_stop else output)
-    except BaseException:
-        if kill_on_stop:
-            await _kill_build(process, output)
-        raise
+    async with _held_group() if kill_on_stop else contextlib.nullcontext() as holder:
+        try:
+            process = await asyncio.create_subprocess_exec(
+                "sh",
+                "-c",
+                build_cmd,
+                cwd=str(engine_dir),
+                env=_environment(),
+                # Out of the terminal's foreground group, a build that read the
+                # terminal would stop there, and hold the run up until it's stopped.
+                stdin=None if holder is None else asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                process_group=None if holder is None else holder.pid,
+            )
+        except BaseException:
+            # asyncio kills the shell of a build stopped as it starts, but
+            # nothing the shell has started.
+            if holder is not None:
+                _signal_group(holder, signal.SIGKILL)
+            raise
+        output = asyncio.ensure_future(process.communicate())
+        if holder is None:
+            stdout, stderr = await output
+        else:
+            try:
+                stdout, stderr = await asyncio.shield(output)
+            except BaseException:
+                await _stop_build(process, output, holder)
+                raise
 
     if process.returncode != 0:
         logger.error(

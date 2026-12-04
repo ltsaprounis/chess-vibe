@@ -786,7 +786,7 @@ async def run_sprt(config: RunConfig) -> None:
     A spec at a commit is built in a git worktree of the run's own. The run
     removes the worktrees it made, and only those, however it ends, unless
     ``config.keep_worktrees`` is True. If it stops during a build in a
-    worktree it removes, it kills the build first.
+    worktree it removes, it stops the build first: SIGTERM, then SIGKILL.
 
     On ``SIGTERM``, or ``SIGHUP`` unless the run started out ignoring it, the
     current asyncio task is cancelled, which triggers graceful worker

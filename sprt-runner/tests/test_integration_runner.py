@@ -1427,6 +1427,37 @@ done
 mkdir -p "$here/built"
 """
 
+# The build ``ninja-style`` runs. As Ninja does, it runs its job, the gate, in
+# a process group of its own, which the run's signals to the build's group
+# don't reach, with an output of its own, which it passes on. It passes
+# SIGINT, SIGTERM and SIGHUP on to the job's group, and waits for the job.
+_NINJA_STYLE = """\
+import os
+import signal
+import subprocess
+import sys
+
+job = subprocess.Popen(
+    ["sh", "gate.sh"],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    process_group=0,
+)
+
+
+def _pass_on(signum, frame):
+    if job.returncode is None:
+        os.killpg(job.pid, signum)
+
+
+for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    signal.signal(sig, _pass_on)
+output, _ = job.communicate()
+sys.stdout.buffer.write(output)
+sys.exit(2 if job.returncode else 0)
+"""
+
 
 def _git_in(repo: Path, env: dict[str, str], *args: str) -> str:
     """Run git in ``repo`` with ``env``, which has no ``GIT_*`` variable, and return its stdout."""
@@ -1452,10 +1483,13 @@ def commit_repo(tmp_path: Path) -> tuple[Path, str, dict[str, str]]:
     """A git repository whose one commit registers engines for runs at that commit.
 
     ``instant`` has no build, ``broken``'s build fails, and ``gated``'s waits
-    at a gate (``_GATE``). Each runs the scripted engine, with instant
-    searches. Returns the repository's root, the commit's SHA, and the
-    environment git and the runner run in: with no ``GIT_*`` variable, which
-    would point git at another repository, and no global or system config.
+    at a gate (``_GATE``). ``ninja-style``'s runs the gate as Ninja runs a
+    job (``_NINJA_STYLE``). ``left-running``'s shell exits at once, and leaves
+    the gate running, ignoring SIGTERM and holding the build's output. Each
+    runs the scripted engine, with instant searches. Returns the repository's
+    root, the commit's SHA, and the environment git and the runner run in:
+    with no ``GIT_*`` variable, which would point git at another repository,
+    and no global or system config.
     """
     env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
     (tmp_path / "gitconfig").touch()
@@ -1463,7 +1497,14 @@ def commit_repo(tmp_path: Path) -> tuple[Path, str, dict[str, str]]:
     root = tmp_path / "repo"
     (root / "engines" / "scripted").mkdir(parents=True)
     (root / "engines" / "scripted" / "gate.sh").write_text(_GATE)
-    builds = {"instant": None, "broken": 'echo "building in $(pwd)"; exit 3', "gated": "sh gate.sh"}
+    (root / "engines" / "scripted" / "ninja_style.py").write_text(_NINJA_STYLE)
+    builds = {
+        "instant": None,
+        "broken": 'echo "building in $(pwd)"; exit 3',
+        "gated": "sh gate.sh",
+        "ninja-style": f"{sys.executable} ninja_style.py",
+        "left-running": '(trap "" TERM; sh gate.sh) & exit 0',
+    }
     entries = [
         {
             "id": engine_id,
@@ -1481,6 +1522,70 @@ def commit_repo(tmp_path: Path) -> tuple[Path, str, dict[str, str]]:
     sha = _git_in(root, env, "rev-parse", "HEAD").strip()
     _add_initial_position_book(root)
     return root, sha, env
+
+
+def _stop_while_it_builds(
+    commit_repo: tuple[Path, str, dict[str, str]],
+    gates: Path,
+    engine: str,
+    *,
+    sig: signal.Signals = signal.SIGTERM,
+    to_group: bool = False,
+    exit_code: int = 1,
+) -> None:
+    """Stop a run at the commit while ``engine``'s build waits at its gate.
+
+    ``sig`` goes to the runner, or with ``to_group`` to the runner's group,
+    as a terminal sends Ctrl-C. The run should exit with ``exit_code``,
+    having removed its worktree. Then the gate opens: anything of the
+    build's still running would go on, and write into the worktree the run
+    removed.
+    """
+    root, sha, env = commit_repo
+    run = subprocess.Popen(
+        [
+            *(sys.executable, "-m", "sprt_runner", "run"),
+            *("--base", f"{engine}:{sha}", "--test", f"{engine}:{sha}", "--tc", "depth=1"),
+        ],
+        cwd=root,
+        env={**env, "GATES": str(gates)},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        start_new_session=True,
+    )
+    emptied = False
+    try:
+        deadline = time.monotonic() + 60
+        while not list((gates / "started").glob("*")):
+            assert run.poll() is None, "the run ended before its build started"
+            assert time.monotonic() < deadline, "the build hadn't started within 60 s"
+            time.sleep(0.05)
+        (worktree,) = (root / ".worktrees").iterdir()
+
+        if to_group:
+            os.killpg(run.pid, sig)
+        else:
+            run.send_signal(sig)
+        out, _ = run.communicate(timeout=30)
+
+        assert run.returncode == exit_code, out
+        assert not worktree.exists()
+        (gates / "go" / worktree.name).touch()
+        deadline = time.monotonic() + 10
+        while not _session_is_empty(run.pid):
+            assert time.monotonic() < deadline, "the build outlived the run"
+            time.sleep(0.05)
+        emptied = True
+        assert not worktree.exists()
+        assert _worktree_list(root, env) == [str(root)]
+    finally:
+        # A build that outlived the run would be in the run's session. Once
+        # that's seen empty, its ID is no longer the run's to signal.
+        if not emptied:
+            _kill_session(run.pid)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            run.wait(timeout=10)
 
 
 class TestTheRunsOwnWorktrees:
@@ -1553,7 +1658,7 @@ class TestTheRunsOwnWorktrees:
         [(signal.SIGTERM, False, 1), (signal.SIGINT, True, 130)],
         ids=["sigterm-as-the-backend-sends", "ctrl-c-to-the-runners-group"],
     )
-    def test_a_run_stopped_while_it_builds_kills_the_build_and_removes_its_worktree(
+    def test_a_run_stopped_while_it_builds_stops_the_build_and_removes_its_worktree(
         self,
         commit_repo: tuple[Path, str, dict[str, str]],
         tmp_path: Path,
@@ -1561,59 +1666,30 @@ class TestTheRunsOwnWorktrees:
         to_group: bool,
         exit_code: int,
     ) -> None:
-        """The run is stopped while the build waits at its gate.
-
-        A terminal sends Ctrl-C to its foreground group, the runner's, which
-        the build has left. Once the run has ended, the gate opens. A build
-        still running would go on, and write into the worktree the run
-        removed.
-        """
-        root, sha, env = commit_repo
+        """A terminal sends Ctrl-C to its foreground group, the runner's: the build isn't in it."""
         gates = tmp_path / "gates"
-        run = subprocess.Popen(
-            [
-                *(sys.executable, "-m", "sprt_runner", "run"),
-                *("--base", f"gated:{sha}", "--test", f"gated:{sha}", "--tc", "depth=1"),
-            ],
-            cwd=root,
-            env={**env, "GATES": str(gates)},
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            start_new_session=True,
+        _stop_while_it_builds(
+            commit_repo, gates, "gated", sig=sig, to_group=to_group, exit_code=exit_code
         )
-        emptied = False
-        try:
-            deadline = time.monotonic() + 60
-            while not list((gates / "started").glob("*")):
-                assert run.poll() is None, "the run ended before its build started"
-                assert time.monotonic() < deadline, "the build hadn't started within 60 s"
-                time.sleep(0.05)
-            (worktree,) = (root / ".worktrees").iterdir()
 
-            if to_group:
-                os.killpg(run.pid, sig)
-            else:
-                run.send_signal(sig)
-            out, _ = run.communicate(timeout=30)
+    def test_a_ninja_style_build_passes_the_stop_on_to_its_job(
+        self, commit_repo: tuple[Path, str, dict[str, str]], tmp_path: Path
+    ) -> None:
+        """The job is in a group of its own, which SIGKILL for the build's group wouldn't reach.
 
-            assert run.returncode == exit_code, out
-            assert not worktree.exists()
-            (gates / "go" / worktree.name).touch()
-            deadline = time.monotonic() + 10
-            while not _session_is_empty(run.pid):
-                assert time.monotonic() < deadline, "the build outlived the run"
-                time.sleep(0.05)
-            emptied = True
-            assert not worktree.exists()
-            assert _worktree_list(root, env) == [str(root)]
-        finally:
-            # A build that outlived the run would be in the run's session. Once
-            # that's seen empty, its ID is no longer the run's to signal.
-            if not emptied:
-                _kill_session(run.pid)
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                run.wait(timeout=10)
+        SIGTERM lets the build pass the stop on to it, and the run waits for
+        the build, which waits for its job, before it removes the worktree.
+        """
+        _stop_while_it_builds(commit_repo, tmp_path / "gates", "ninja-style")
+
+    def test_what_a_build_left_running_is_sigkilled_after_the_grace(
+        self, commit_repo: tuple[Path, str, dict[str, str]], tmp_path: Path
+    ) -> None:
+        """The build's shell has exited, and what it left ignores SIGTERM and holds its output.
+
+        The run's holder keeps the group the run's to signal, and outlasts SIGTERM itself.
+        """
+        _stop_while_it_builds(commit_repo, tmp_path / "gates", "left-running")
 
     def test_keep_worktrees_keeps_the_runs_worktree(
         self, commit_repo: tuple[Path, str, dict[str, str]]
