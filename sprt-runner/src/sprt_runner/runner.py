@@ -785,7 +785,8 @@ async def run_sprt(config: RunConfig) -> None:
 
     A spec at a commit is built in a git worktree of the run's own. The run
     removes the worktrees it made, and only those, however it ends, unless
-    ``config.keep_worktrees`` is True.
+    ``config.keep_worktrees`` is True. If it stops during a build in a
+    worktree it removes, it kills the build first.
 
     On ``SIGTERM``, or ``SIGHUP`` unless the run started out ignoring it, the
     current asyncio task is cancelled, which triggers graceful worker
@@ -845,14 +846,14 @@ async def run_sprt(config: RunConfig) -> None:
     # Resolve engines
     base_spec = parse_engine_spec(config.base)
     test_spec = parse_engine_spec(config.test)
-    worktrees = RunWorktrees(config.repo_root)
+    worktrees = RunWorktrees(config.repo_root, keep=config.keep_worktrees)
 
     try:
         await _run_sprt_inner(config, base_spec, test_spec, worktrees)
     finally:
         for sig in registered:
             loop.remove_signal_handler(sig)
-        if not config.keep_worktrees:
+        if not worktrees.keep:
             await worktrees.remove()
 
 

@@ -2841,8 +2841,9 @@ def _quick_config(concurrency: int) -> RunConfig:
 class _RecordingWorktrees:
     """Stands in for ``RunWorktrees``, counting how often the run removes its worktrees."""
 
-    def __init__(self, repo_root: Path) -> None:
+    def __init__(self, repo_root: Path, *, keep: bool) -> None:
         self.repo_root = repo_root
+        self.keep = keep
         self.removals = 0
 
     async def remove(self) -> None:
@@ -2856,8 +2857,8 @@ def run_worktrees(monkeypatch: pytest.MonkeyPatch) -> list[_RecordingWorktrees]:
     """Stand ``_RecordingWorktrees`` in for the runner's ``RunWorktrees``; list each one made."""
     made: list[_RecordingWorktrees] = []
 
-    def _make(repo_root: Path) -> _RecordingWorktrees:
-        made.append(_RecordingWorktrees(repo_root))
+    def _make(repo_root: Path, *, keep: bool = False) -> _RecordingWorktrees:
+        made.append(_RecordingWorktrees(repo_root, keep=keep))
         return made[-1]
 
     monkeypatch.setattr("sprt_runner.runner.RunWorktrees", _make)
@@ -4950,6 +4951,7 @@ class TestTheRunsOwnWorktrees:
 
         (worktrees,) = run_worktrees
         assert worktrees.repo_root == tmp_path
+        assert not worktrees.keep
         assert given == [worktrees, worktrees]
         assert worktrees.removals == 1
 
@@ -4960,12 +4962,14 @@ class TestTheRunsOwnWorktrees:
         run_worktrees: list[_RecordingWorktrees],
         tmp_path: Path,
     ) -> None:
+        """The run's worktrees know it, so a stop doesn't kill a build in one."""
         _FakeProcess.captured_tasks = []
         _patch_engines(monkeypatch, _FakeProcess)
 
         await run_sprt(self._config(tmp_path, keep_worktrees=True))
 
         (worktrees,) = run_worktrees
+        assert worktrees.keep
         assert worktrees.removals == 0
 
     @pytest.mark.asyncio

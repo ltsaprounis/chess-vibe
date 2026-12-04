@@ -1410,10 +1410,12 @@ class TestEnginesThatStopReading:
 
 
 # The build ``gated`` runs: it records which worktree it's in, then waits up
-# to 60 s for the test to let that worktree's builds go on.
+# to 60 s for the test to let that worktree's builds go on. Then it writes
+# into its directory by its absolute path, as a cmake build does.
 _GATE = """\
 : "${GATES:?}"
-worktree=$(basename "$(dirname "$(dirname "$(pwd -P)")")")
+here=$(pwd -P)
+worktree=$(basename "$(dirname "$(dirname "$here")")")
 mkdir -p "$GATES/started" "$GATES/go"
 touch "$GATES/started/$worktree"
 waited=0
@@ -1422,6 +1424,7 @@ until [ -e "$GATES/go/$worktree" ]; do
     if [ "$waited" -gt 1200 ]; then exit 9; fi
     sleep 0.05
 done
+mkdir -p "$here/built"
 """
 
 
@@ -1545,10 +1548,26 @@ class TestTheRunsOwnWorktrees:
                 with contextlib.suppress(subprocess.TimeoutExpired):
                     run.wait(timeout=10)
 
-    def test_a_run_stopped_while_it_builds_removes_its_worktree(
-        self, commit_repo: tuple[Path, str, dict[str, str]], tmp_path: Path
+    @pytest.mark.parametrize(
+        ("sig", "to_group", "exit_code"),
+        [(signal.SIGTERM, False, 1), (signal.SIGINT, True, 130)],
+        ids=["sigterm-as-the-backend-sends", "ctrl-c-to-the-runners-group"],
+    )
+    def test_a_run_stopped_while_it_builds_kills_the_build_and_removes_its_worktree(
+        self,
+        commit_repo: tuple[Path, str, dict[str, str]],
+        tmp_path: Path,
+        sig: signal.Signals,
+        to_group: bool,
+        exit_code: int,
     ) -> None:
-        """SIGTERM, as the backend's cancel sends, while the build waits at its gate."""
+        """The run is stopped while the build waits at its gate.
+
+        A terminal sends Ctrl-C to its foreground group, the runner's, which
+        the build has left. Once the run has ended, the gate opens. A build
+        still running would go on, and write into the worktree the run
+        removed.
+        """
         root, sha, env = commit_repo
         gates = tmp_path / "gates"
         run = subprocess.Popen(
@@ -1563,6 +1582,7 @@ class TestTheRunsOwnWorktrees:
             text=True,
             start_new_session=True,
         )
+        emptied = False
         try:
             deadline = time.monotonic() + 60
             while not list((gates / "started").glob("*")):
@@ -1571,15 +1591,27 @@ class TestTheRunsOwnWorktrees:
                 time.sleep(0.05)
             (worktree,) = (root / ".worktrees").iterdir()
 
-            run.send_signal(signal.SIGTERM)
+            if to_group:
+                os.killpg(run.pid, sig)
+            else:
+                run.send_signal(sig)
             out, _ = run.communicate(timeout=30)
 
-            assert run.returncode == 1, out
+            assert run.returncode == exit_code, out
+            assert not worktree.exists()
+            (gates / "go" / worktree.name).touch()
+            deadline = time.monotonic() + 10
+            while not _session_is_empty(run.pid):
+                assert time.monotonic() < deadline, "the build outlived the run"
+                time.sleep(0.05)
+            emptied = True
             assert not worktree.exists()
             assert _worktree_list(root, env) == [str(root)]
         finally:
-            # The build, which the runner leaves to finish, is in the run's session.
-            _kill_session(run.pid)
+            # A build that outlived the run would be in the run's session. Once
+            # that's seen empty, its ID is no longer the run's to signal.
+            if not emptied:
+                _kill_session(run.pid)
             with contextlib.suppress(subprocess.TimeoutExpired):
                 run.wait(timeout=10)
 

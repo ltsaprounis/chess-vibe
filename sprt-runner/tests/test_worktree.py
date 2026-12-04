@@ -1,16 +1,19 @@
 """Tests for git worktree management.
 
 The unit tests stand a fake in for ``asyncio.create_subprocess_exec``, so
-no git or build runs. The ``integration`` tests run the real git in
-repositories under ``tmp_path``, with every ``GIT_*`` variable cleared first.
+no git or build runs, and record the signals the code sends instead of
+sending them. The ``integration`` tests run the real git in repositories
+under ``tmp_path``, with every ``GIT_*`` variable cleared first.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
+import signal
 import subprocess
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
@@ -30,6 +33,11 @@ from sprt_runner.worktree import (
 
 SHA = "a1b2c3d4e5f6a7b8c9d0" * 2
 OTHER_SHA = "0123456789abcdef0123" * 2
+
+# A fake process's pid, past any real one: Linux allows at most 4,194,304,
+# and macOS 99,999. A signal sent to it can't reach a process.
+_FAKE_PID = 4_200_000
+_REAL_KILL = os.kill
 
 
 class TestParseEngineSpec:
@@ -87,6 +95,7 @@ class _Call:
     argv: tuple[str, ...]
     cwd: str | None
     env: dict[str, str] | None
+    options: dict[str, object] = field(default_factory=dict[str, object])
 
 
 @dataclass
@@ -96,12 +105,57 @@ class _Process:
     returncode: int
     stdout: str | bytes = ""
     stderr: str | bytes = ""
+    pid: int = _FAKE_PID
 
     async def communicate(self) -> tuple[bytes, bytes]:
         def _bytes(output: str | bytes) -> bytes:
             return output.encode() if isinstance(output, str) else output
 
         return _bytes(self.stdout), _bytes(self.stderr)
+
+    async def wait(self) -> int:
+        return self.returncode
+
+
+@dataclass
+class _HeldBuild:
+    """A build that runs until the test makes it exit, as SIGKILL would.
+
+    ``returncode`` is None until then. ``communicate()`` sets ``running``,
+    then raises ``error`` if there is one, or else returns once the build
+    has exited, since only then does its output end; ``reading_cancelled``
+    records whether it was cancelled first. ``wait()`` sets ``waiting`` and
+    returns once the build has exited.
+    """
+
+    returncode: int | None = None
+    error: Exception | None = None
+    pid: int = _FAKE_PID
+    running: asyncio.Event = field(default_factory=asyncio.Event)
+    waiting: asyncio.Event = field(default_factory=asyncio.Event)
+    reading_cancelled: bool = False
+    _exited: asyncio.Event = field(default_factory=asyncio.Event)
+
+    def exit(self, code: int = -9) -> None:
+        self.returncode = code
+        self._exited.set()
+
+    async def communicate(self) -> tuple[bytes, bytes]:
+        self.running.set()
+        if self.error is not None:
+            raise self.error
+        try:
+            await self._exited.wait()
+        except asyncio.CancelledError:
+            self.reading_cancelled = True
+            raise
+        return b"", b""
+
+    async def wait(self) -> int:
+        self.waiting.set()
+        await self._exited.wait()
+        assert self.returncode is not None
+        return self.returncode
 
 
 @dataclass
@@ -123,7 +177,7 @@ class _FakeGit:
     loud: _Process | None = None
     add: Callable[[Path], _Process] | None = None
     remove: _Process = field(default_factory=lambda: _Process(0))
-    build: _Process = field(default_factory=lambda: _Process(0))
+    build: _Process | _HeldBuild = field(default_factory=lambda: _Process(0))
     calls: list[_Call] = field(default_factory=list[_Call])
 
     async def __call__(
@@ -131,9 +185,9 @@ class _FakeGit:
         *argv: str,
         cwd: str | None = None,
         env: dict[str, str] | None = None,
-        **_: object,
-    ) -> _Process:
-        self.calls.append(_Call(argv, cwd, env))
+        **options: object,
+    ) -> _Process | _HeldBuild:
+        self.calls.append(_Call(argv, cwd, env, options))
         if argv[0] != "git":
             return self.build
         if "rev-parse" in argv:
@@ -182,6 +236,48 @@ def repo(tmp_path: Path) -> Path:
 def in_tmp_path(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Run each test in ``tmp_path``, where a path that lost its root would land."""
     monkeypatch.chdir(tmp_path)
+
+
+@dataclass
+class _Signals:
+    """The signals the code under test sent, recorded instead of sent.
+
+    Attributes:
+        killed: The arguments of each ``os.killpg`` call, in order.
+        signalled: Signals ``os.kill`` was asked to send to a process other
+            than this one. The fixture fails the test if there are any.
+        errors: Raised by the next ``os.killpg`` calls, one each, in order.
+    """
+
+    killed: list[tuple[int, int]] = field(default_factory=list[tuple[int, int]])
+    signalled: list[tuple[int, int]] = field(default_factory=list[tuple[int, int]])
+    errors: list[OSError] = field(default_factory=list[OSError])
+
+    def killpg(self, pgid: int, sig: int) -> None:
+        self.killed.append((pgid, sig))
+        if self.errors:
+            raise self.errors.pop(0)
+
+    def kill(self, pid: int, sig: int) -> None:
+        if pid == os.getpid():
+            _REAL_KILL(pid, sig)
+        else:
+            self.signalled.append((pid, sig))
+
+
+@pytest.fixture(autouse=True)
+def signals(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Signals]:
+    """Record the signals the code under test sends instead of sending them.
+
+    The fake processes' pids are made up, and a group's signal could reach
+    anything in it, so none goes out. Only a signal ``os.kill`` sends to
+    this process goes through; one aimed at any other fails the test.
+    """
+    recorded = _Signals()
+    monkeypatch.setattr(os, "killpg", recorded.killpg)
+    monkeypatch.setattr(os, "kill", recorded.kill)
+    yield recorded
+    assert recorded.signalled == [], f"signalled other processes: {recorded.signalled}"
 
 
 @pytest.fixture
@@ -752,6 +848,190 @@ class TestResolveEnginePath:
             "Engine 'test-engine' in the working tree failed to build (exit 1): "
             "the runner's log has its output"
         )
+
+
+def _resolving(
+    spec: EngineSpec, repo: Path, worktrees: RunWorktrees
+) -> asyncio.Task[tuple[str, Path]]:
+    """Resolve ``spec`` in a task of its own, which a test can cancel as a stop does."""
+    return asyncio.create_task(resolve_engine_path(spec, repo_root=repo, worktrees=worktrees))
+
+
+async def _until(condition: Callable[[], bool]) -> None:
+    """Let the event loop run until ``condition`` holds; fail after 5 s."""
+    async with asyncio.timeout(5):
+        while not condition():
+            await asyncio.sleep(0)
+
+
+class TestAStoppedBuild:
+    """A stop kills a build in a worktree the run removes, and waits for it, before going on.
+
+    The run removes its worktrees next. A build left running could write
+    into one after that, by an absolute path, and leave a directory that git
+    no longer lists. Any other build is left as before.
+    """
+
+    @staticmethod
+    def _at_the_commit(git: _FakeGit, build: _Process | _HeldBuild) -> None:
+        """Register ``test-engine`` at the commit, with ``build`` standing for its build."""
+
+        def _add(path: Path) -> _Process:
+            _write_registry(path, build="make build")
+            return _Process(0)
+
+        git.add = _add
+        git.build = build
+
+    @staticmethod
+    def _elsewhere(
+        where: str, repo: Path, git: _FakeGit, build: _Process | _HeldBuild
+    ) -> tuple[EngineSpec, RunWorktrees]:
+        """A spec built in the working tree or in a kept worktree, and the run's worktrees."""
+        if where == "working-tree":
+            _write_registry(repo, build="make build")
+            git.build = build
+            return EngineSpec("test-engine", None), RunWorktrees(repo)
+        TestAStoppedBuild._at_the_commit(git, build)
+        return EngineSpec("test-engine", SHA), RunWorktrees(repo, keep=True)
+
+    @pytest.mark.asyncio
+    async def test_a_build_in_a_worktree_the_run_removes_leads_a_group_of_its_own_with_no_input(
+        self, repo: Path, git: _FakeGit
+    ) -> None:
+        """Out of the terminal's foreground group, a build reading the terminal would stop there."""
+        self._at_the_commit(git, _Process(0))
+
+        await resolve_engine_path(
+            EngineSpec("test-engine", SHA), repo_root=repo, worktrees=RunWorktrees(repo)
+        )
+
+        (build,) = [c for c in git.calls if c.argv[0] == "sh"]
+        assert build.options["process_group"] == 0
+        assert build.options["stdin"] == asyncio.subprocess.DEVNULL
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("where", ["working-tree", "kept-worktree"])
+    async def test_any_other_build_stays_in_the_runners_group(
+        self, repo: Path, git: _FakeGit, where: str
+    ) -> None:
+        """As before: a terminal's Ctrl-C reaches it, and it has the runner's input."""
+        spec, worktrees = self._elsewhere(where, repo, git, _Process(0))
+
+        await resolve_engine_path(spec, repo_root=repo, worktrees=worktrees)
+
+        (build,) = [c for c in git.calls if c.argv[0] == "sh"]
+        assert build.options.get("process_group") is None
+        assert build.options.get("stdin") is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("ending", ["stop", "error"])
+    async def test_its_group_is_killed_and_its_output_read_to_the_end_before_the_run_goes_on(
+        self, repo: Path, git: _FakeGit, signals: _Signals, ending: str
+    ) -> None:
+        """SIGKILL for its process group takes whatever the build started that's still in it.
+
+        The run reads on: asyncio stops reading a stream it holds too much
+        of, and would then never see the build exit. Whether the run stops or
+        its wait for the build fails, it goes on only once the build has
+        exited.
+        """
+        error = RuntimeError("the build's output couldn't be read")
+        build = _HeldBuild(error=error if ending == "error" else None)
+        self._at_the_commit(git, build)
+        task = _resolving(EngineSpec("test-engine", SHA), repo, RunWorktrees(repo))
+        await build.running.wait()
+        if ending == "stop":
+            task.cancel()
+
+        await _until(lambda: bool(signals.killed))
+        assert signals.killed == [(build.pid, signal.SIGKILL)]
+        await asyncio.sleep(0.1)
+        assert not task.done()
+        build.exit()
+
+        with pytest.raises(asyncio.CancelledError if ending == "stop" else RuntimeError):
+            await asyncio.wait_for(task, timeout=5)
+        assert not build.reading_cancelled
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "gone",
+        [ProcessLookupError(), PermissionError()],
+        ids=["empty-group", "unreaped-zombie-on-macos"],
+    )
+    async def test_a_group_already_gone_still_stops_the_run(
+        self, repo: Path, git: _FakeGit, signals: _Signals, gone: OSError
+    ) -> None:
+        build = _HeldBuild()
+        self._at_the_commit(git, build)
+        signals.errors.append(gone)
+        task = _resolving(EngineSpec("test-engine", SHA), repo, RunWorktrees(repo))
+        await build.running.wait()
+
+        task.cancel()
+        await _until(lambda: bool(signals.killed))
+        build.exit()
+
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=5)
+        assert signals.killed == [(build.pid, signal.SIGKILL)]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("code", [0, 2])
+    async def test_a_build_whose_shell_has_exited_is_not_signalled(
+        self, repo: Path, git: _FakeGit, signals: _Signals, code: int
+    ) -> None:
+        """Its group may be gone, and its ID another's, so the run stops waiting at once.
+
+        Whatever the shell left holding its output is left, as with any
+        other build, however the shell exited.
+        """
+        build = _HeldBuild(returncode=code)
+        self._at_the_commit(git, build)
+        task = _resolving(EngineSpec("test-engine", SHA), repo, RunWorktrees(repo))
+        await build.running.wait()
+
+        task.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=5)
+        assert signals.killed == []
+        assert build.reading_cancelled
+        assert not build.waiting.is_set()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("where", ["working-tree", "kept-worktree"])
+    async def test_any_other_build_is_not_signalled_or_waited_for(
+        self, repo: Path, git: _FakeGit, signals: _Signals, where: str
+    ) -> None:
+        """As before. SIGKILLed mid-write, it could leave a file the next build takes as built."""
+        build = _HeldBuild()
+        spec, worktrees = self._elsewhere(where, repo, git, build)
+        task = _resolving(spec, repo, worktrees)
+        await build.running.wait()
+
+        task.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=5)
+        assert signals.killed == []
+        assert build.reading_cancelled
+        assert not build.waiting.is_set()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("code", [0, 2])
+    async def test_a_build_that_ends_is_not_killed(
+        self, repo: Path, git: _FakeGit, signals: _Signals, code: int
+    ) -> None:
+        self._at_the_commit(git, _Process(code))
+
+        with contextlib.suppress(WorktreeError):
+            await resolve_engine_path(
+                EngineSpec("test-engine", SHA), repo_root=repo, worktrees=RunWorktrees(repo)
+            )
+
+        assert signals.killed == []
 
 
 class TestRepositoryVariables:

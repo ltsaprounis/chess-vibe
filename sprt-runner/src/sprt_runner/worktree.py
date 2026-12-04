@@ -4,7 +4,8 @@ A run builds each ``ENGINE:COMMIT`` spec in a git worktree of its own. git
 resolves the commit's name to a full SHA first, so no spec's text reaches
 the filesystem. Each worktree is a new directory under ``.worktrees/``,
 which no other run has, and the run removes exactly the ones it made when
-it ends. A spec without a commit builds and runs in the current tree.
+it ends, killing a build still going in one first. A spec without a commit
+builds and runs in the current tree.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ import contextlib
 import logging
 import os
 import re
+import signal
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -231,7 +233,7 @@ async def resolve_spec(spec: EngineSpec, *, repo_root: Path) -> EngineSpec:
 
 
 class RunWorktrees:
-    """The worktrees one run checks commits out in, which it alone removes.
+    """The worktrees one run checks commits out in, which it alone removes, unless it keeps them.
 
     Each is a new directory under ``.worktrees/``, made by
     :func:`tempfile.mkdtemp` and named after its commit, so neither another
@@ -239,9 +241,14 @@ class RunWorktrees:
     each. Within a run, specs at one commit share one.
     """
 
-    def __init__(self, repo_root: Path) -> None:
-        """Start with none, in the git repository at ``repo_root``."""
+    def __init__(self, repo_root: Path, *, keep: bool = False) -> None:
+        """Start with none, in the git repository at ``repo_root``.
+
+        ``keep`` says the run leaves its worktrees when it ends, as
+        ``--keep-worktrees`` asks, rather than removing them.
+        """
         self._repo_root = repo_root.absolute()
+        self.keep = keep
         self._paths: dict[str, Path] = {}
 
     async def checkout(self, sha: str) -> Path:
@@ -322,13 +329,64 @@ class RunWorktrees:
             )
 
 
-async def _build_engine(spec: EngineSpec, engine_dir: Path, build_cmd: str) -> None:
+def _kill_process_group(pgid: int) -> None:
+    """SIGKILL what's left of the process group ``pgid``."""
+    # An empty group raises ProcessLookupError. On macOS, a group whose only
+    # process is an unreaped zombie raises PermissionError.
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(pgid, signal.SIGKILL)
+
+
+async def _kill_build(
+    process: asyncio.subprocess.Process, output: asyncio.Future[tuple[bytes, bytes]]
+) -> None:
+    """Kill a build the run no longer waits for, and wait for it to exit.
+
+    The build leads its process group, so SIGKILL for the group reaches the
+    build and whatever it started that's still in the group. Jobs that Ninja
+    starts in groups of their own, and anything in a session of its own,
+    aren't reached. The group's ID can't be reused while the build is
+    unreaped. Once the build has exited, the group may be gone, and its ID
+    another's, so nothing is signalled and the run waits no longer. A
+    process outside the group that holds the build's output holds the run
+    up until it exits, as it would have held up the build's end.
+
+    Args:
+        process: The build, which leads its process group.
+        output: The build's ``communicate()``, which a stop mustn't cancel.
+            asyncio sees a process exit only once its output has ended, and
+            stops reading a stream it holds too much of unread, so the build
+            would never be seen to exit.
+    """
+    if process.returncode is not None:
+        output.cancel()
+        return
+    _kill_process_group(process.pid)
+    await process.wait()
+
+
+async def _build_engine(
+    spec: EngineSpec, engine_dir: Path, build_cmd: str, *, kill_on_stop: bool
+) -> None:
     """Run the build command for an engine.
+
+    With ``kill_on_stop``, for a build in a worktree the run removes when it
+    ends, the build leads a process group of its own, like a worker. If the
+    run stops waiting for it, it's killed, and the run goes on only once it
+    has exited (see :func:`_kill_build`): a build left running could write
+    into the worktree after the run has removed it.
+
+    Any other build, in the working tree or in a worktree the run keeps,
+    stays in the runner's group, as before. A stop doesn't signal it, and
+    once the runner has exited, it dies at its next line of output.
+    SIGKILLed mid-write, it could leave a file that the next build there
+    takes as built.
 
     Args:
         spec: The engine's specification.
         engine_dir: Directory where the engine is located.
         build_cmd: Shell command to build the engine.
+        kill_on_stop: Whether the build is in a worktree the run removes.
 
     Raises:
         WorktreeError: If the build fails. Its output goes to the log only.
@@ -340,10 +398,20 @@ async def _build_engine(spec: EngineSpec, engine_dir: Path, build_cmd: str) -> N
         build_cmd,
         cwd=str(engine_dir),
         env=_environment(),
+        # Out of the terminal's foreground group, a build that read the
+        # terminal would stop there, and hold the run up until it's stopped.
+        stdin=asyncio.subprocess.DEVNULL if kill_on_stop else None,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        process_group=0 if kill_on_stop else None,
     )
-    stdout, stderr = await process.communicate()
+    output = asyncio.ensure_future(process.communicate())
+    try:
+        stdout, stderr = await (asyncio.shield(output) if kill_on_stop else output)
+    except BaseException:
+        if kill_on_stop:
+            await _kill_build(process, output)
+        raise
 
     if process.returncode != 0:
         logger.error(
@@ -430,6 +498,11 @@ async def resolve_engine_path(
 
     # Build if needed
     if entry.build is not None:
-        await _build_engine(spec, engine_dir, entry.build)
+        await _build_engine(
+            spec,
+            engine_dir,
+            entry.build,
+            kill_on_stop=spec.commit is not None and not worktrees.keep,
+        )
 
     return entry.run, engine_dir

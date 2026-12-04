@@ -40,7 +40,11 @@ Scope and boundaries:
   inside each worker; keep failures isolated per worker. All clock
   accounting uses `time.monotonic_ns()` deadlines — never wall
   clock. Subprocesses are cleaned up on every exit path (including
-  SIGINT/SIGTERM), but an engine's build is left to finish. Each run
+  SIGINT/SIGTERM), but for git calls and builds: a stop kills a build
+  in a worktree the run removes, which leads its own process group,
+  before the worktree goes, unless the build's shell has already
+  exited, and leaves any other build unsignalled.
+  Each run
   checks commits out, by full SHA, in new directories of its own
   under `.worktrees/`, removes exactly those however it ends, and
   never reuses or touches one it didn't make, so two runs at one
