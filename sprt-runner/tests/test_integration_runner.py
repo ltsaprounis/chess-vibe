@@ -728,13 +728,17 @@ class TestWorkerStartMethod:
 
 
 @pytest.fixture
-def registry_repo(tmp_path: Path) -> tuple[Path, str]:
+def registry_repo(tmp_path: Path) -> tuple[Path, str, dict[str, str]]:
     """Create a git repo holding the real ``engines.json`` and random-engine's tracked files.
 
-    Nothing in it is built. Returns the repo root and its only commit.
+    Nothing in it is built. Returns the repo root, its only commit, and the
+    environment to run in. git runs without its own variables, which a git
+    hook sets: they'd override ``-C`` and point it at the hook's repository.
     """
+    env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
     tracked = subprocess.run(
         ["git", "-C", str(_REPO_ROOT), "ls-files", "engines.json", "engines/random-engine"],
+        env=env,
         capture_output=True,
         text=True,
         timeout=30,
@@ -750,12 +754,12 @@ def registry_repo(tmp_path: Path) -> tuple[Path, str]:
         ["add", "-A"],
         ["-c", "commit.gpgsign=false", "commit", "-qm", "x"],
     ):
-        subprocess.run([*git, *args], capture_output=True, timeout=30, check=True)
+        subprocess.run([*git, *args], env=env, capture_output=True, timeout=30, check=True)
     commit = subprocess.run(
-        [*git, "rev-parse", "HEAD"], capture_output=True, text=True, timeout=30, check=True
+        [*git, "rev-parse", "HEAD"], env=env, capture_output=True, text=True, timeout=30, check=True
     ).stdout.strip()
     _add_initial_position_book(tmp_path)
-    return tmp_path, commit
+    return tmp_path, commit, env
 
 
 class TestRepeatableBuilds:
@@ -768,12 +772,12 @@ class TestRepeatableBuilds:
 
     @pytest.mark.parametrize("pinned", [False, True], ids=["working-tree", "same-commit"])
     def test_the_same_engine_on_both_sides_plays_games(
-        self, registry_repo: tuple[Path, str], pinned: bool
+        self, registry_repo: tuple[Path, str, dict[str, str]], pinned: bool
     ) -> None:
         """Both builds succeed and a game is played, without an ``error`` line."""
         if shutil.which("uv") is None:
             pytest.skip("the registry's build command needs uv on PATH")
-        root, commit = registry_repo
+        root, commit, env = registry_repo
         spec = f"random-engine:{commit}" if pinned else "random-engine"
         games_dir = root / "games"
         cmd = [
@@ -783,6 +787,7 @@ class TestRepeatableBuilds:
         proc = subprocess.Popen(
             cmd,
             cwd=root,
+            env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
