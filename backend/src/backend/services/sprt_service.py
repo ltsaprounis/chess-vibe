@@ -2,14 +2,17 @@
 
 Invokes the SPRT runner as a CLI subprocess via
 ``asyncio.create_subprocess_exec``, consumes its JSON-lines stdout,
-and updates the test repository. Never imports SPRT runner internals.
+and updates the test repository. Its stderr log is relayed to the
+backend's log. Never imports SPRT runner internals.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
+import re
 import signal
 import uuid
 from dataclasses import dataclass, field
@@ -23,6 +26,42 @@ from shared.storage.repository import SPRTTestRepository
 from backend.converters import time_control_from_string
 
 logger = logging.getLogger(__name__)
+# The logger the runner's stderr log is relayed to, line by line. It is one
+# of its own so the runner's lines stand apart from the service's records,
+# and a logging config can set its level separately.
+RUNNER_LOGGER_NAME = f"{__name__}.runner"
+_runner_logger = logging.getLogger(RUNNER_LOGGER_NAME)
+
+# The runner logs with "%(asctime)s %(levelname)s %(name)s: %(message)s" and
+# logging's default time format. A record's later lines have no prefix. It
+# logs at INFO and above, so a line in that format at DEBUG is other output,
+# such as a build tool's, and goes on with the record before it.
+_RUNNER_LOG_PREFIX = re.compile(
+    r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3} (INFO|WARNING|ERROR|CRITICAL) "
+)
+# Relayed in place of what the stderr reader drops when a line outruns its
+# limit: the whole line, or the part it has buffered, the rest following as a
+# line of its own.
+_DROPPED_LINE = b"[dropped a line too long to read]"
+
+
+def _runner_log_level(line: str, previous: int) -> int:
+    """Return the level to relay a line of the runner's log at.
+
+    Args:
+        line: A line of the runner's stderr.
+        previous: The level the line before it was relayed at.
+
+    Returns:
+        The level the line's prefix names. A line without one goes on
+        with the record before it, at *previous* but at least WARNING:
+        each of the runner's INFO records is a single line, so what
+        follows one, such as a crash's traceback, is unexpected.
+    """
+    prefix = _RUNNER_LOG_PREFIX.match(line)
+    if prefix is None:
+        return max(previous, logging.WARNING)
+    return logging.getLevelNamesMapping()[prefix.group(1)]
 
 
 @dataclass
@@ -401,19 +440,54 @@ class SPRTService:
                 queue.put_nowait({"type": "test_finished", "status": final_status.value})
 
     async def _drain_stderr(self, running: _RunningTest) -> None:
-        """Read and log stderr from the SPRT runner subprocess to prevent pipe deadlock."""
-        assert running.process.stderr is not None
+        """Relay the runner's stderr log to the backend's log, reading to EOF.
 
-        try:
-            while True:
-                raw = await running.process.stderr.readline()
-                if not raw:
-                    break
-                line = raw.decode().strip()
-                if line:
-                    logger.debug("SPRT runner stderr [%s]: %s", running.test_id, line)
-        except OSError:
-            logger.debug("Error reading stderr for SPRT test %s", running.test_id)
+        The runner logs paths, commands, build output and git's reasons
+        here rather than on its JSON ``error`` lines, which reach the web
+        UI. Each line goes to the :data:`RUNNER_LOGGER_NAME` logger at the
+        level its prefix names, INFO or above. A line without one goes on
+        with the record before it, at that level but at least WARNING: the
+        rest of a failed build's ERROR record stays at ERROR, and a crash's
+        traceback after an INFO line goes at WARNING. The runner doesn't log
+        at DEBUG, so a line in its format at DEBUG is other output and has
+        no prefix here.
+
+        When the backend sets logging up, that logger shows WARNING and
+        above, so the runner's INFO lines are relayed but not shown.
+
+        Reading on to EOF keeps the pipe from filling up and blocking the
+        runner, so neither an undecodable byte, an overlong line nor a
+        failure to log a line ends the drain. Only a failed read does, as
+        the pipe can't be read on after one.
+        """
+        assert running.process.stderr is not None
+        stderr = running.process.stderr
+        level = logging.WARNING
+
+        while True:
+            try:
+                raw = await stderr.readline()
+            except ValueError:
+                # The reader drops a line longer than its limit, and reads on.
+                raw = _DROPPED_LINE
+            except OSError as exc:
+                logger.warning("Lost SPRT test %s's runner log: %s", running.test_id, exc)
+                return
+            if not raw:
+                return
+
+            line = raw.decode(errors="replace").rstrip()
+            if not line:
+                continue
+            level = _runner_log_level(line, level)
+            try:
+                _runner_logger.log(level, "SPRT test %s: %s", running.test_id, line)
+            except Exception:
+                # Logging itself failed, so reporting that may fail too.
+                with contextlib.suppress(Exception):
+                    logger.exception(
+                        "Couldn't log a line of SPRT test %s's runner log", running.test_id
+                    )
 
     def _update_test_from_progress(self, running: _RunningTest) -> None:
         """Persist progress to the test repository."""
