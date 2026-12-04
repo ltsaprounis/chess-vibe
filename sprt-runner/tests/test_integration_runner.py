@@ -840,8 +840,10 @@ def startup_repo_root(tmp_path: Path) -> Path:
     return tmp_path
 
 
-def _run_cli(root: Path, limit_s: float, *args: str) -> tuple[int, list[dict[str, object]]]:
-    """Run the runner CLI in ``root`` and return its exit code and messages.
+def _run_cli(
+    root: Path, limit_s: float, *args: str, env: dict[str, str] | None = None
+) -> tuple[int, list[dict[str, object]]]:
+    """Run the runner CLI in ``root``, in ``env`` if given, and return its exit code and messages.
 
     Fails the test if the runner is still running after ``limit_s``, or if
     it leaves a process behind in its session.
@@ -849,6 +851,7 @@ def _run_cli(root: Path, limit_s: float, *args: str) -> tuple[int, list[dict[str
     proc = subprocess.Popen(
         [sys.executable, "-m", "sprt_runner", "run", *args],
         cwd=root,
+        env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         text=True,
@@ -1399,3 +1402,259 @@ class TestEnginesThatStopReading:
             _kill_session(proc.pid)
             with contextlib.suppress(subprocess.TimeoutExpired):
                 proc.wait(timeout=10)
+
+
+# The build ``gated`` runs: it records which worktree it's in, then waits up
+# to 60 s for the test to let that worktree's builds go on.
+_GATE = """\
+: "${GATES:?}"
+worktree=$(basename "$(dirname "$(dirname "$(pwd -P)")")")
+mkdir -p "$GATES/started" "$GATES/go"
+touch "$GATES/started/$worktree"
+waited=0
+until [ -e "$GATES/go/$worktree" ]; do
+    waited=$((waited + 1))
+    if [ "$waited" -gt 1200 ]; then exit 9; fi
+    sleep 0.05
+done
+"""
+
+
+def _git_in(repo: Path, env: dict[str, str], *args: str) -> str:
+    """Run git in ``repo`` with ``env``, which has no ``GIT_*`` variable, and return its stdout."""
+    return subprocess.run(
+        ["git", "-c", "user.name=test", "-c", "user.email=test@invalid", *args],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    ).stdout
+
+
+def _worktree_list(repo: Path, env: dict[str, str]) -> list[str]:
+    """The paths of ``repo``'s worktrees, as git lists them, the main one first."""
+    lines = _git_in(repo, env, "worktree", "list", "--porcelain").splitlines()
+    return [line.removeprefix("worktree ") for line in lines if line.startswith("worktree ")]
+
+
+@pytest.fixture
+def commit_repo(tmp_path: Path) -> tuple[Path, str, dict[str, str]]:
+    """A git repository whose one commit registers engines for runs at that commit.
+
+    ``instant`` has no build, ``broken``'s build fails, and ``gated``'s waits
+    at a gate (``_GATE``). Each runs the scripted engine, with instant
+    searches. Returns the repository's root, the commit's SHA, and the
+    environment git and the runner run in: with no ``GIT_*`` variable, which
+    would point git at another repository, and no global or system config.
+    """
+    env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+    (tmp_path / "gitconfig").touch()
+    env |= {"GIT_CONFIG_GLOBAL": str(tmp_path / "gitconfig"), "GIT_CONFIG_NOSYSTEM": "1"}
+    root = tmp_path / "repo"
+    (root / "engines" / "scripted").mkdir(parents=True)
+    (root / "engines" / "scripted" / "gate.sh").write_text(_GATE)
+    builds = {"instant": None, "broken": 'echo "building in $(pwd)"; exit 3', "gated": "sh gate.sh"}
+    entries = [
+        {
+            "id": engine_id,
+            "name": engine_id,
+            "dir": "engines/scripted",
+            "build": build,
+            "run": f"{sys.executable} {_SCRIPTED_ENGINE}",
+        }
+        for engine_id, build in builds.items()
+    ]
+    (root / "engines.json").write_text(json.dumps(entries))
+    _git_in(root, env, "init", "-q", "-b", "main")
+    _git_in(root, env, "add", "-A")
+    _git_in(root, env, "-c", "commit.gpgsign=false", "commit", "-qm", "engines")
+    sha = _git_in(root, env, "rev-parse", "HEAD").strip()
+    _add_initial_position_book(root)
+    return root, sha, env
+
+
+class TestTheRunsOwnWorktrees:
+    """Each run at a commit builds it in a worktree of its own, and removes only that."""
+
+    def test_two_runs_at_one_commit_overlap_and_each_removes_only_its_own(
+        self, commit_repo: tuple[Path, str, dict[str, str]], tmp_path: Path
+    ) -> None:
+        """Both runs' builds wait at their gates at once, each in its own worktree.
+
+        Once the first run has ended, the second's worktree is still there.
+        Each run's base and test share its worktree, and both runs finish.
+        """
+        root, sha, env = commit_repo
+        gates = tmp_path / "gates"
+        args = ("--base", f"gated:{sha}", "--test", f"gated:{sha}", "--tc", "depth=1")
+        args += ("--max-games", "2")
+        runs = [
+            subprocess.Popen(
+                [sys.executable, "-m", "sprt_runner", "run", *args],
+                cwd=root,
+                env={**env, "GATES": str(gates)},
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                start_new_session=True,
+            )
+            for _ in range(2)
+        ]
+        try:
+            deadline = time.monotonic() + 60
+            while len(list((gates / "started").glob("*"))) < 2:
+                assert all(run.poll() is None for run in runs), "a run ended before both built"
+                assert time.monotonic() < deadline, "both builds hadn't started within 60 s"
+                time.sleep(0.05)
+            first, second = sorted(p.name for p in (gates / "started").iterdir())
+            worktrees = root / ".worktrees"
+            assert sorted(p.name for p in worktrees.iterdir()) == [first, second]
+            assert first.startswith(f"{sha[:12]}-")
+            assert second.startswith(f"{sha[:12]}-")
+
+            (gates / "go" / first).touch()
+            deadline = time.monotonic() + 60
+            while all(run.poll() is None for run in runs):
+                assert time.monotonic() < deadline, "no run ended within 60 s of its gate opening"
+                time.sleep(0.05)
+            (ended,) = [run for run in runs if run.poll() is not None]
+            (waiting,) = [run for run in runs if run is not ended]
+            out, _ = ended.communicate(timeout=10)
+            assert ended.returncode == 0, out
+            assert _parse_json_lines(out)[-1]["type"] == "complete"
+            assert not (worktrees / first).exists()
+            assert (worktrees / second / "engines.json").is_file()
+            assert _worktree_list(root, env) == [str(root), str(worktrees / second)]
+
+            (gates / "go" / second).touch()
+            out, _ = waiting.communicate(timeout=60)
+            assert waiting.returncode == 0, out
+            assert _parse_json_lines(out)[-1]["type"] == "complete"
+            assert list(worktrees.iterdir()) == []
+            assert _worktree_list(root, env) == [str(root)]
+        finally:
+            for run in runs:
+                _kill_session(run.pid)
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    run.wait(timeout=10)
+
+    def test_a_run_stopped_while_it_builds_removes_its_worktree(
+        self, commit_repo: tuple[Path, str, dict[str, str]], tmp_path: Path
+    ) -> None:
+        """SIGTERM, as the backend's cancel sends, while the build waits at its gate."""
+        root, sha, env = commit_repo
+        gates = tmp_path / "gates"
+        run = subprocess.Popen(
+            [
+                *(sys.executable, "-m", "sprt_runner", "run"),
+                *("--base", f"gated:{sha}", "--test", f"gated:{sha}", "--tc", "depth=1"),
+            ],
+            cwd=root,
+            env={**env, "GATES": str(gates)},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            deadline = time.monotonic() + 60
+            while not list((gates / "started").glob("*")):
+                assert run.poll() is None, "the run ended before its build started"
+                assert time.monotonic() < deadline, "the build hadn't started within 60 s"
+                time.sleep(0.05)
+            (worktree,) = (root / ".worktrees").iterdir()
+
+            run.send_signal(signal.SIGTERM)
+            out, _ = run.communicate(timeout=30)
+
+            assert run.returncode == 1, out
+            assert not worktree.exists()
+            assert _worktree_list(root, env) == [str(root)]
+        finally:
+            # The build, which the runner leaves to finish, is in the run's session.
+            _kill_session(run.pid)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                run.wait(timeout=10)
+
+    def test_keep_worktrees_keeps_the_runs_worktree(
+        self, commit_repo: tuple[Path, str, dict[str, str]]
+    ) -> None:
+        root, sha, env = commit_repo
+
+        code, messages = _run_cli(
+            root,
+            60,
+            *("--base", "instant:main", "--test", f"instant:{sha[:7]}", "--tc", "depth=1"),
+            *("--max-games", "2", "--keep-worktrees"),
+            env=env,
+        )
+
+        assert code == 0, messages
+        (kept,) = (root / ".worktrees").iterdir()
+        assert kept.name.startswith(f"{sha[:12]}-")
+        assert (kept / "engines.json").is_file()
+        assert _worktree_list(root, env) == [str(root), str(kept)]
+
+    def test_a_failed_build_still_removes_the_runs_worktree(
+        self, commit_repo: tuple[Path, str, dict[str, str]]
+    ) -> None:
+        """The error line names the engine and commit, and none of the build's paths or output."""
+        root, sha, env = commit_repo
+
+        code, messages = _run_cli(
+            root,
+            60,
+            *("--base", f"broken:{sha}", "--test", f"instant:{sha}", "--tc", "depth=1"),
+            env=env,
+        )
+
+        assert code == 1
+        reason = f"Engine 'broken' at commit {sha} failed to build (exit 3)"
+        assert messages == [
+            {
+                "type": "error",
+                "message": f"Failed to resolve engines: {reason}: the runner's log has its output",
+            }
+        ]
+        assert list((root / ".worktrees").iterdir()) == []
+        assert _worktree_list(root, env) == [str(root)]
+
+    @pytest.mark.parametrize(
+        "commit",
+        ["{victim}", "../../victim", "main/../../../victim"],
+        ids=["absolute", "climbs-out-of-worktrees", "climbs-out-of-a-worktree"],
+    )
+    def test_a_path_as_the_commit_never_reaches_the_filesystem(
+        self, commit_repo: tuple[Path, str, dict[str, str]], tmp_path: Path, commit: str
+    ) -> None:
+        """git finds no commit by that name, and nothing is checked out, touched or removed.
+
+        ``.worktrees/main`` is where an earlier runner put a ``:main`` spec,
+        so each name, read as a path under ``.worktrees/``, reaches the victim.
+        """
+        root, _, env = commit_repo
+        victim = tmp_path / "victim"
+        victim.mkdir()
+        (victim / "precious.txt").write_text("keep me\n")
+        (root / ".worktrees" / "main").mkdir(parents=True)
+        (root / ".worktrees" / "main" / "notes.txt").write_text("someone's work\n")
+        commit = commit.format(victim=victim)
+
+        code, messages = _run_cli(
+            root,
+            60,
+            *("--base", f"instant:{commit}", "--test", "instant:main", "--tc", "depth=1"),
+            env=env,
+        )
+
+        assert code == 1
+        refusal = f"'{commit}' doesn't name a commit in this repository"
+        assert messages == [{"type": "error", "message": f"Failed to resolve engines: {refusal}"}]
+        assert (victim / "precious.txt").read_text() == "keep me\n"
+        assert [p.relative_to(root).as_posix() for p in sorted(root.glob(".worktrees/**/*"))] == [
+            ".worktrees/main",
+            ".worktrees/main/notes.txt",
+        ]
+        assert (root / ".worktrees" / "main" / "notes.txt").read_text() == "someone's work\n"

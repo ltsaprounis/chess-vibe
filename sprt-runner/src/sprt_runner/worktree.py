@@ -1,25 +1,70 @@
 """Git worktree management for commit-based SPRT testing.
 
-Creates git worktrees for ``ENGINE[:COMMIT]`` specs, reads ``engines.json``
-from the worktree (or current tree), optionally builds the engine, and
-returns the engine binary path and run command.
+A run builds each ``ENGINE:COMMIT`` spec in a git worktree of its own. git
+resolves the commit's name to a full SHA first, so no spec's text reaches
+the filesystem. Each worktree is a new directory under ``.worktrees/``,
+which no other run has, and the run removes exactly the ones it made when
+it ends. A spec without a commit builds and runs in the current tree.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
-import shutil
+import os
+import re
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from shared.engine_registry import EngineRegistryError, load_registry
+from shared.engine_registry import EngineEntry, EngineRegistryError, load_registry
 
 logger = logging.getLogger(__name__)
 
+# Where a run makes its worktrees, under the repository's root.
+WORKTREES_DIR = ".worktrees"
+
+# The variables `git rev-parse --local-env-vars` lists, which point git at a
+# repository, or at parts of one. A git hook runs with some of them set, so a
+# run started from one would act on the hook's repository instead. No git
+# call or build here gets them. git also lists GIT_CONFIG_PARAMETERS and
+# GIT_CONFIG_COUNT, which carry config set with `git -c` and through
+# GIT_CONFIG_KEY_<n> and GIT_CONFIG_VALUE_<n>: git itself keeps those when it
+# moves into another repository, and so does the runner. Older gits list
+# GIT_INTERNAL_SUPER_PREFIX too.
+REPOSITORY_VARIABLES = frozenset(
+    {
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_CONFIG",
+        "GIT_DIR",
+        "GIT_GRAFT_FILE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_INTERNAL_SUPER_PREFIX",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_PREFIX",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_SHALLOW_FILE",
+        "GIT_WORK_TREE",
+    }
+)
+
+# git's warning, in the C locale, that a name could mean more than one thing.
+_AMBIGUOUS = re.compile(r"warning: refname '.*' is ambiguous\.")
+
+# A full object name, SHA-1 or SHA-256, as git prints it.
+_FULL_SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+
 
 class WorktreeError(Exception):
-    """Raised when worktree or engine resolution fails."""
+    """Raised when worktree or engine resolution fails.
+
+    The backend shows the message in the web UI, so it holds no paths, shell
+    commands or git's own words. Those go to the log.
+    """
 
 
 @dataclass(frozen=True)
@@ -28,7 +73,9 @@ class EngineSpec:
 
     Attributes:
         engine_id: Engine identifier from engines.json.
-        commit: Git commit SHA, or None for the current working tree.
+        commit: The commit's name as given, its full SHA once
+            :func:`resolve_spec` has resolved it, or None for the current
+            working tree.
     """
 
     engine_id: str
@@ -61,65 +108,230 @@ def parse_engine_spec(spec: str) -> EngineSpec:
     return EngineSpec(engine_id=engine_id, commit=commit)
 
 
-async def _create_worktree(repo_root: Path, commit: str) -> Path:
-    """Create a git worktree at the given commit.
+def _environment() -> dict[str, str]:
+    """The runner's environment without ``REPOSITORY_VARIABLES``, for git and builds."""
+    return {name: value for name, value in os.environ.items() if name not in REPOSITORY_VARIABLES}
 
-    Args:
-        repo_root: Path to the git repository root.
-        commit: Git commit SHA.
 
-    Returns:
-        Path to the created worktree directory.
+async def _git(repo_root: Path, *args: str, untranslated: bool = False) -> tuple[int, str, str]:
+    """Run git in ``repo_root`` and return its exit code, stdout and stderr.
 
-    Raises:
-        WorktreeError: If the worktree cannot be created.
+    ``untranslated``, git speaks in the C locale, for words of its that are read.
     """
-    worktree_path = repo_root / ".worktrees" / commit
-    if worktree_path.exists():
-        # Git worktrees contain a .git *file* (not directory) that points
-        # back to the main repository.  If the file is missing the
-        # directory is stale (e.g. left behind after `git worktree prune`).
-        git_marker = worktree_path / ".git"
-        if git_marker.exists():
-            logger.info("Worktree already exists: %s", worktree_path)
-            return worktree_path
-
-        logger.warning(
-            "Stale worktree directory detected (no .git file), removing: %s",
-            worktree_path,
-        )
-        shutil.rmtree(worktree_path)
-
-    logger.info("Creating worktree at %s for commit %s", worktree_path, commit)
+    env = _environment()
+    if untranslated:
+        env["LC_ALL"] = "C"
+        env.pop("LANGUAGE", None)
     process = await asyncio.create_subprocess_exec(
         "git",
-        "worktree",
-        "add",
-        str(worktree_path),
-        commit,
+        *args,
         cwd=str(repo_root),
+        env=env,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    _, stderr = await process.communicate()
+    stdout, stderr = await process.communicate()
+    code = process.returncode
+    assert code is not None  # set once communicate() returns
+    return code, stdout.decode(errors="replace"), stderr.decode(errors="replace")
 
-    if process.returncode != 0:
+
+def _lookup_failed(name: str, what: str, code: int, stderr: str) -> WorktreeError:
+    """Log why git couldn't look ``name`` up, and the refusal to show instead."""
+    logger.warning("git %s for '%s' exited %d: %s", what, name, code, stderr.strip())
+    return WorktreeError(f"git couldn't look up '{name}': the runner's log has the reason")
+
+
+async def _rev_parse(repo_root: Path, name: str, query: str) -> str:
+    """The full SHA git gives ``query``, which looks ``name`` up.
+
+    Raises:
+        WorktreeError: If git exits 1, for a name that names no commit, or
+            fails some other way.
+    """
+    code, stdout, stderr = await _git(
+        repo_root, "rev-parse", "--verify", "--quiet", "--end-of-options", query
+    )
+    if code == 0:
+        return stdout.strip()
+    if code == 1:
+        logger.warning("git rev-parse found no commit for '%s': %s", name, stderr.strip())
+        raise WorktreeError(f"'{name}' doesn't name a commit in this repository")
+    raise _lookup_failed(name, "rev-parse", code, stderr)
+
+
+async def resolve_commit(name: str, *, repo_root: Path) -> str:
+    """The full SHA of the commit ``name`` names in the repository at ``repo_root``.
+
+    ``^{commit}`` peels a tag to its commit, and has git match an
+    abbreviated SHA against commits alone. git reads all of a name after
+    ``:/`` as a pattern to search commit messages for, a suffix included,
+    so such a name is looked up as it is, and its result checked to be a
+    commit. ``--end-of-options`` keeps a name that starts with ``-`` from
+    being read as an option.
+
+    A name git calls ambiguous, such as a tag and a branch both called
+    ``v1``, is refused: git would take one of them, and the run's result
+    could be credited to a commit no one meant.
+
+    Args:
+        name: A commit's name, as given in an ``ENGINE:COMMIT`` spec.
+        repo_root: Path to the git repository root.
+
+    Returns:
+        The commit's full SHA.
+
+    Raises:
+        WorktreeError: If ``name`` names no commit, git calls it ambiguous,
+            or git can't look it up. git's own words go to the log only.
+    """
+    query = name if name.startswith(":/") else f"{name}^{{commit}}"
+    sha = await _rev_parse(repo_root, name, query)
+    if name.startswith(":/"):
+        sha = await _rev_parse(repo_root, name, f"{sha}^{{commit}}")
+    # --quiet keeps git from warning that a name is ambiguous, so it's asked
+    # again without: in the C locale, as its words are read, and with the
+    # warning on whatever the user's config says.
+    code, _, stderr = await _git(
+        repo_root,
+        *("-c", "core.warnAmbiguousRefs=true"),
+        *("rev-parse", "--verify", "--end-of-options", query),
+        untranslated=True,
+    )
+    if code != 0:
+        raise _lookup_failed(name, "rev-parse without --quiet", code, stderr)
+    # A ref's name may hold a line separator other than a newline.
+    if any(_AMBIGUOUS.fullmatch(line) for line in stderr.split("\n")):
+        logger.warning("git calls '%s' ambiguous: %s", name, stderr.strip())
         raise WorktreeError(
-            f"Failed to create worktree for commit '{commit}': {stderr.decode().strip()}"
+            f"'{name}' is ambiguous in this repository: name the branch or tag in full, "
+            "as refs/heads/<branch> or refs/tags/<tag>, or give the commit's SHA"
         )
+    logger.info("Resolved '%s' to commit %s", name, sha)
+    return sha
 
-    return worktree_path
+
+async def resolve_spec(spec: EngineSpec, *, repo_root: Path) -> EngineSpec:
+    """``spec``, with its commit, if it has one, resolved to a full SHA.
+
+    Args:
+        spec: Parsed engine specification.
+        repo_root: Path to the git repository root.
+
+    Returns:
+        The spec, its commit a full SHA.
+
+    Raises:
+        WorktreeError: If the commit doesn't resolve (see :func:`resolve_commit`).
+    """
+    if spec.commit is None:
+        return spec
+    sha = await resolve_commit(spec.commit, repo_root=repo_root)
+    return EngineSpec(engine_id=spec.engine_id, commit=sha)
 
 
-async def _build_engine(engine_dir: Path, build_cmd: str) -> None:
+class RunWorktrees:
+    """The worktrees one run checks commits out in, which it alone removes.
+
+    Each is a new directory under ``.worktrees/``, made by
+    :func:`tempfile.mkdtemp` and named after its commit, so neither another
+    run nor anything already there has it. Two runs at one commit get one
+    each. Within a run, specs at one commit share one.
+    """
+
+    def __init__(self, repo_root: Path) -> None:
+        """Start with none, in the git repository at ``repo_root``."""
+        self._repo_root = repo_root.absolute()
+        self._paths: dict[str, Path] = {}
+
+    async def checkout(self, sha: str) -> Path:
+        """The run's worktree at commit ``sha``, made on the first request.
+
+        Args:
+            sha: A full SHA, as :func:`resolve_commit` gives.
+
+        Returns:
+            The worktree's path.
+
+        Raises:
+            ValueError: If ``sha`` isn't a full SHA: no spec's text becomes
+                a path.
+            WorktreeError: If git can't check the commit out. Its directory
+                is removed.
+        """
+        if not _FULL_SHA.fullmatch(sha):
+            raise ValueError(f"Not a full SHA: {sha!r}")
+        if sha in self._paths:
+            return self._paths[sha]
+        parent = self._repo_root / WORKTREES_DIR
+        parent.mkdir(exist_ok=True)
+        path = Path(tempfile.mkdtemp(dir=parent, prefix=f"{sha[:12]}-"))
+        # The run's own from here, so it's removed whatever git does next.
+        self._paths[sha] = path
+        logger.info(
+            "Checking out commit %s in %s. If the run leaves it behind, "
+            "`git worktree remove --force --force %s` removes it",
+            sha,
+            path,
+            path,
+        )
+        code, _, stderr = await _git(self._repo_root, "worktree", "add", "--detach", str(path), sha)
+        if code != 0:
+            logger.error("git worktree add of %s exited %d: %s", sha, code, stderr.strip())
+            await self._remove(path)
+            del self._paths[sha]
+            raise WorktreeError(f"Couldn't check out commit {sha}: the runner's log has the reason")
+        return path
+
+    async def remove(self) -> None:
+        """Remove every worktree the run made, and nothing else."""
+        for path in self._paths.values():
+            await self._remove(path)
+        self._paths.clear()
+
+    async def _remove(self, path: Path) -> None:
+        """Remove ``path``, one of the run's own, however far git got in making it.
+
+        ``rmdir`` removes the directory if git never wrote to it, and git
+        then drops any record it has of it. A second ``--force`` overrides
+        the lock git leaves on a worktree whose ``add`` was cut short, which
+        is safe because no one else has the path. What git can't remove is
+        logged, with the command that removes it, and never raised: the run's
+        cleanup mustn't replace its outcome, or stop before the rest.
+        """
+        with contextlib.suppress(OSError):
+            path.rmdir()
+        try:
+            code, _, stderr = await _git(
+                self._repo_root, "worktree", "remove", "--force", "--force", str(path)
+            )
+        except OSError as e:
+            code, stderr = -1, f"git couldn't be run: {e}"
+        try:
+            left = code != 0 and path.exists()
+        except OSError:  # it can't be looked at, so it may be there still
+            left = True
+        if left:
+            logger.warning(
+                "Couldn't remove worktree %s (git exited %d: %s). No later run uses it, "
+                "and once git can, `git worktree remove --force --force %s` removes it",
+                path,
+                code,
+                stderr.strip(),
+                path,
+            )
+
+
+async def _build_engine(spec: EngineSpec, engine_dir: Path, build_cmd: str) -> None:
     """Run the build command for an engine.
 
     Args:
+        spec: The engine's specification.
         engine_dir: Directory where the engine is located.
         build_cmd: Shell command to build the engine.
 
     Raises:
-        WorktreeError: If the build fails.
+        WorktreeError: If the build fails. Its output goes to the log only.
     """
     logger.info("Building engine in %s: %s", engine_dir, build_cmd)
     process = await asyncio.create_subprocess_exec(
@@ -127,38 +339,73 @@ async def _build_engine(engine_dir: Path, build_cmd: str) -> None:
         "-c",
         build_cmd,
         cwd=str(engine_dir),
+        env=_environment(),
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
     stdout, stderr = await process.communicate()
 
     if process.returncode != 0:
+        logger.error(
+            "Engine build failed in %s (exit %s): %s\nstdout: %s\nstderr: %s",
+            engine_dir,
+            process.returncode,
+            build_cmd,
+            stdout.decode(errors="replace").strip(),
+            stderr.decode(errors="replace").strip(),
+        )
+        where = "in the working tree" if spec.commit is None else f"at commit {spec.commit}"
         raise WorktreeError(
-            f"Engine build failed in '{engine_dir}':\n"
-            f"stdout: {stdout.decode().strip()}\n"
-            f"stderr: {stderr.decode().strip()}"
+            f"Engine '{spec.engine_id}' {where} failed to build (exit {process.returncode}): "
+            "the runner's log has its output"
         )
 
     logger.info("Build succeeded in %s", engine_dir)
+
+
+def _load_entries(spec: EngineSpec, effective_root: Path, repo_root: Path) -> list[EngineEntry]:
+    """The registry ``spec`` is built from: at its commit, or else the repo root's.
+
+    Raises:
+        WorktreeError: If neither can be read. Why goes to the log only.
+    """
+    try:
+        return load_registry(effective_root / "engines.json")
+    except EngineRegistryError as e:
+        if spec.commit is None:
+            logger.error("Cannot read the engine registry: %s", e)
+            raise WorktreeError("Can't read engines.json: the runner's log has the reason") from e
+        logger.info("Cannot read the engine registry (%s), falling back to %s", e, repo_root)
+    try:
+        return load_registry(repo_root / "engines.json")
+    except EngineRegistryError as e:
+        logger.error("Cannot read the engine registry (fallback): %s", e)
+        raise WorktreeError(
+            f"Can't read engines.json at commit {spec.commit} or in the working tree: "
+            "the runner's log has the reason"
+        ) from e
 
 
 async def resolve_engine_path(
     spec: EngineSpec,
     *,
     repo_root: Path,
+    worktrees: RunWorktrees,
 ) -> tuple[str, Path]:
     """Resolve an engine specification to a run command and directory.
 
     For specs without a commit, reads ``engines.json`` from the current
-    repo root. For specs with a commit, creates a git worktree at that
-    commit and reads the registry from there. If ``engines.json`` is
-    absent in the worktree, falls back to reading from the repo root.
+    repo root. For specs with a commit, checks the commit out in one of the
+    run's worktrees and reads the registry there. If ``engines.json`` can't
+    be read in the worktree, falls back to reading from the repo root.
 
     If the engine has a build command, it is executed before returning.
 
     Args:
-        spec: Parsed engine specification.
+        spec: Parsed engine specification, its commit, if any, a full SHA
+            from :func:`resolve_spec`.
         repo_root: Path to the git repository root.
+        worktrees: The run's worktrees.
 
     Returns:
         Tuple of (run_command, engine_directory).
@@ -167,39 +414,12 @@ async def resolve_engine_path(
         WorktreeError: If the engine cannot be found or built.
     """
     if spec.commit is not None:
-        worktree_path = await _create_worktree(repo_root, spec.commit)
-        effective_root = worktree_path
+        effective_root = await worktrees.checkout(spec.commit)
     else:
         effective_root = repo_root
 
-    # Load engine registry — fall back to repo root when absent in worktree
-    registry_path = effective_root / "engines.json"
-    try:
-        entries = load_registry(registry_path)
-    except EngineRegistryError as e:
-        if effective_root != repo_root:
-            logger.info(
-                "engines.json not found in worktree %s, falling back to %s",
-                effective_root,
-                repo_root,
-            )
-            fallback_path = repo_root / "engines.json"
-            try:
-                entries = load_registry(fallback_path)
-            except EngineRegistryError as e2:
-                raise WorktreeError(
-                    f"Cannot read registry at '{fallback_path}' (fallback): {e2}"
-                ) from e2
-        else:
-            raise WorktreeError(f"Cannot read registry at '{registry_path}'") from e
-
-    # Find the engine entry
-    entry = None
-    for e in entries:
-        if e.id == spec.engine_id:
-            entry = e
-            break
-
+    entries = _load_entries(spec, effective_root, repo_root)
+    entry = next((e for e in entries if e.id == spec.engine_id), None)
     if entry is None:
         available = [e.id for e in entries]
         raise WorktreeError(
@@ -210,45 +430,6 @@ async def resolve_engine_path(
 
     # Build if needed
     if entry.build is not None:
-        await _build_engine(engine_dir, entry.build)
+        await _build_engine(spec, engine_dir, entry.build)
 
     return entry.run, engine_dir
-
-
-async def cleanup_worktree(worktree_path: Path, *, repo_root: Path) -> None:
-    """Remove a git worktree (best-effort).
-
-    If the worktree path does not exist, this is a no-op. If removal fails
-    (non-zero exit code or unexpected exception), a warning is logged but
-    the error is not propagated.
-
-    Args:
-        worktree_path: Path to the worktree directory.
-        repo_root: Path to the git repository root.
-    """
-    if not worktree_path.exists():
-        logger.debug("Worktree path does not exist, skipping cleanup: %s", worktree_path)
-        return
-
-    logger.info("Removing worktree at %s", worktree_path)
-    try:
-        process = await asyncio.create_subprocess_exec(
-            "git",
-            "worktree",
-            "remove",
-            "--force",
-            str(worktree_path),
-            cwd=str(repo_root),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        _, stderr = await process.communicate()
-
-        if process.returncode != 0:
-            logger.warning(
-                "Failed to remove worktree at %s: %s",
-                worktree_path,
-                stderr.decode().strip(),
-            )
-    except Exception:
-        logger.warning("Failed to remove worktree at %s", worktree_path, exc_info=True)
