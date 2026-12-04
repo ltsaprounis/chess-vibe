@@ -66,7 +66,7 @@ class TestEnginesRoute:
             assert resp.status_code == 500
 
     def test_registry_error_does_not_leak_filesystem_path(self, client: TestClient) -> None:
-        """A registry failure must not echo the registry's absolute path (#162).
+        """A registry failure must not echo the registry's absolute path.
 
         ``EngineRegistryError`` formats the registry path into its message
         (e.g. ``Cannot read registry file '/abs/path/engines.json'``), so

@@ -154,7 +154,7 @@ class TestSPRTRoutes:
             assert call_kwargs.kwargs["book_path"] == str(book_file)
 
     def test_start_failure_does_not_leak_filesystem_path(self, client: TestClient) -> None:
-        """A runner launch failure must not echo the interpreter path (#162).
+        """A runner launch failure must not echo the interpreter path.
 
         ``create_subprocess_exec`` raises ``OSError`` whose message embeds
         the runner interpreter's absolute path; returning ``str(e)`` as the
@@ -218,7 +218,7 @@ def _assert_422_mentions(response: httpx.Response, *expected_substrings: str) ->
 
 
 class TestSPRTTestCreateRequestValidation:
-    """Validation rules for POST /sprt/tests request bodies (issue #163)."""
+    """Validation rules for POST /sprt/tests request bodies."""
 
     @pytest.fixture
     def data_dir(self, tmp_path: Path) -> Path:
@@ -410,8 +410,8 @@ class TestSPRTTestCreateRequestValidation:
             # raises its own internal "dictionary update sequence element
             # #0 has length 1; 2 is required" ValueError for these before
             # ever reaching its "Unknown time control format" branch. The
-            # 422 message must not leak that internal text (issue #163
-            # review finding 1) — it must describe the supported formats.
+            # 422 message must not leak that internal text — it must
+            # describe the supported formats.
             "60+1",
             "10+0.1",
             "1000",

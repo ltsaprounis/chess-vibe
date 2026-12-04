@@ -520,7 +520,7 @@ class TestUCIClientErrorHandling:
 
 
 # ---------------------------------------------------------------------------
-# quit() leaves no engine running (#209)
+# quit() leaves no engine running
 # ---------------------------------------------------------------------------
 
 
@@ -562,7 +562,7 @@ def _wait_until_killed(
 
 
 class TestUCIClientQuitKillsEngines:
-    """quit() kills and reaps an engine that can't be told to quit (#209)."""
+    """quit() kills and reaps an engine that can't be told to quit."""
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
