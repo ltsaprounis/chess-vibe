@@ -52,9 +52,9 @@ from lab.preflight import (
     require_lab_tip,
     require_lockable,
     require_no_rejected_ahead,
-    require_no_runner_worktrees,
     require_runner,
-    runner_worktree_problem,
+    require_worktrees_folder,
+    worktrees_folder_problem,
 )
 from lab.refusal import Refused
 from lab.runs import RunReport, RunRequest
@@ -139,7 +139,7 @@ def _prepare(lab: Lab, tip: str) -> _Prepared:
     milestones = ledger.milestones()
     opponents = [_Opponent(RANDOM_ENGINE_ID, RANDOM_ENGINE_ID, harness.commit)]
     opponents += [_Opponent(f"milestone {m.milestone}", ENGINE_ID, m.version) for m in milestones]
-    require_no_runner_worktrees(git, lab.repo, [tip, *(o.commit for o in opponents)])
+    require_worktrees_folder(lab.repo)
     require_creatable(git, tip, [(PENDING_REF, "pending")], "before the first match")
     require_lockable(git)
     return _Prepared(
@@ -334,9 +334,9 @@ async def _play(
                 [HARNESS_CHANGED], f"before the match against {opponent.name}, {change}"
             )
             break
-        in_way = runner_worktree_problem(lab.git, lab.repo, [prepared.tip, opponent.commit])
-        if in_way is not None:
-            message = f"before the match against {opponent.name}, {in_way}"
+        no_worktrees = worktrees_folder_problem(lab.repo)
+        if no_worktrees is not None:
+            message = f"before the match against {opponent.name}, {no_worktrees}"
             if pending is None:
                 return Outcome("refused", message, "worktree")
             stopped = _Stopped([WORKTREE], message)

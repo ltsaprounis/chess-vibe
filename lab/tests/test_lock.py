@@ -15,7 +15,10 @@ def test_a_second_command_is_refused_while_the_first_runs(tmp_path: Path) -> Non
         pass
 
     assert caught.value.check == "busy"
-    assert f"pid {os.getpid()}" in caught.value.message
+    assert caught.value.message == (
+        f"another lab command is running in this repository (pid {os.getpid()}): "
+        "wait for it to finish"
+    )
     assert (tmp_path / LOCK_NAME).exists()
 
 

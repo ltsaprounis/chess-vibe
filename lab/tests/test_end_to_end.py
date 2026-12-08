@@ -320,6 +320,26 @@ class TestAnchorAndReport:
         assert "Latest anchor run, 2: lab/main at " in result.stdout
         assert result.stdout.endswith("\n\nWarnings: none\n")
 
+    def test_plays_past_a_worktree_an_older_runner_left_where_it_built(
+        self, lab_repo: LabRepo
+    ) -> None:
+        # Older runners built at .worktrees/<commit>, and git keeps a worktree
+        # deleted by hand until `git worktree prune`. Each run now checks its
+        # commits out in new directories of its own, so it's no one's concern.
+        lab_repo.accept("fast")
+        there = lab_repo.root / ".worktrees" / lab_repo.main
+        git(lab_repo.root, "worktree", "add", "-q", "--detach", str(there), lab_repo.main)
+        shutil.rmtree(there)
+
+        code, printed = _cli(
+            "anchor", "--repo", str(lab_repo.root), "--config", str(lab_repo.config)
+        )
+
+        assert (code, printed["outcome"]) == (0, "milestone"), printed
+        listed = git(lab_repo.root, "worktree", "list", "--porcelain")
+        assert (listed.count("worktree "), listed.count("prunable")) == (2, 1)
+        assert not any((lab_repo.root / ".worktrees").glob("*"))
+
 
 class TestInit:
     def test_starts_lab_main_with_only_the_checkouts_engine(self, tmp_path: Path) -> None:
@@ -463,22 +483,6 @@ class TestRefusals:
 
         assert (code, printed["check"]) == (3, "repo")
         assert "top-level" in printed["message"]
-
-    def test_a_worktree_deleted_by_hand_where_the_runner_builds(self, lab_repo: LabRepo) -> None:
-        # git keeps a worktree it has until `git worktree prune`, even once its folder has
-        # gone, and won't add another there: the runner's random-engine build would fail.
-        there = lab_repo.root / ".worktrees" / lab_repo.main
-        git(lab_repo.root, "worktree", "add", "-q", "--detach", str(there), lab_repo.main)
-        shutil.rmtree(there)
-
-        code, printed = _cli(
-            "anchor", "--repo", str(lab_repo.root), "--config", str(lab_repo.config)
-        )
-
-        assert (code, printed["check"]) == (3, "worktree")
-        assert "git worktree prune" in printed["message"]
-        refs = git(lab_repo.root, "for-each-ref", "--format=%(refname)").split()
-        assert "refs/lab/pending" not in refs
 
     def test_a_missing_config(self, lab_repo: LabRepo) -> None:
         code, printed = _cli("anchor", "--repo", str(lab_repo.root))

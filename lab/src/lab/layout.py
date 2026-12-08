@@ -44,7 +44,7 @@ RECORDED_REF = "refs/lab/recorded"
 # killed or crashes first, the next command records it from there.
 PENDING_REF = "refs/lab/pending"
 
-# Where the runner checks out each ENGINE:COMMIT it builds, as
-# ``.worktrees/<commit>`` under the repository root. It reuses one that's
-# already there, whatever it holds, and removes it at the end of the run.
+# Where the runner checks out each ENGINE:COMMIT it builds: a new directory
+# of the run's own under ``.worktrees`` at the repository root, which it
+# removes when the run ends. It never uses or touches anything else there.
 RUNNER_WORKTREES = ".worktrees"

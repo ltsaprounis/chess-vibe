@@ -1,14 +1,19 @@
 """One lab command at a time in a repository.
 
-The runner builds each ``ENGINE:COMMIT`` in ``.worktrees/<commit>`` under the
-repository root, and the first run to finish removes it, so two runs at once
-in one repository break each other. ``lab attempt`` and ``lab anchor`` each
-hold an exclusive lock on ``lab.lock`` in the repository's git directory,
-shared by all its worktrees, while they run. The lock belongs to the open
-file, so it goes when the process does, however it ends.
+Two at once would share the machine: each runner plays ``concurrency`` games
+at once at the config's time controls, so their engines would think less in
+the time their clocks give them. More time losses than ``max_time_losses``
+reject a candidate or flag an anchor run, and each engine tree gets one of
+each. And once the first has written ``refs/lab/pending``, a second command
+would take it for the record of a command that died, and record it as failed
+while the first still runs. ``lab attempt`` and ``lab anchor`` each hold an
+exclusive lock on ``lab.lock`` in the repository's git directory, shared by
+all its worktrees, while they run. The lock belongs to the open file, so it
+goes when the process does, however it ends.
 
-The lock can't see the runner started some other way, such as from the web
-UI's SPRT page, so don't start runs there while the lab runs.
+The lock can't see a runner started some other way, such as from the web
+UI's SPRT page, which shares the machine the same way, so don't start runs
+there while the lab runs.
 """
 
 from __future__ import annotations
@@ -43,8 +48,8 @@ def exclusive(directory: Path) -> Iterator[None]:
             holder = os.pread(fd, 64, 0).decode(errors="replace").strip() or "unknown"
             raise Refused(
                 "busy",
-                f"another lab command is running in this repository (pid {holder}), and the "
-                "runner allows one run at a time: wait for it to finish",
+                f"another lab command is running in this repository (pid {holder}): wait for "
+                "it to finish",
             ) from None
         os.ftruncate(fd, 0)
         os.pwrite(fd, f"{os.getpid()}\n".encode(), 0)

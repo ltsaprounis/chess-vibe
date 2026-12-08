@@ -5,14 +5,14 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import unicodedata
+import os
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import pytest
 from lab.attempt import AttemptRequest, run_attempt
 from lab.correctness import CorrectnessResult
-from lab.git import GitError, RefUpdate, Worktree
+from lab.git import GitError, RefUpdate
 from lab.ledger import LEDGER_PATH, AttemptEntry, Ledger
 from lab.outcome import Outcome
 from lab.runs import RunReport, RunRequest
@@ -596,134 +596,146 @@ class TestPreconditions:
         assert "next entry is 1" in outcome.message
         assert world.runner.requests == []
 
+    @pytest.mark.parametrize("kind", ["checkout", "directory", "dangling-symlink"])
     @pytest.mark.parametrize("which", ["base", "candidate"])
-    async def test_a_worktree_the_runner_would_reuse(self, tmp_path: Path, which: str) -> None:
-        # The runner checks each ENGINE:COMMIT out at .worktrees/<commit>, but
-        # reuses one that's there, whatever it holds, and then removes it.
-        world = make_world(tmp_path)
+    async def test_plays_past_what_an_older_runner_left_at_a_commits_path(
+        self, tmp_path: Path, which: str, kind: str
+    ) -> None:
+        # Older runners built at .worktrees/<commit>, for each commit the attempt
+        # hands the runner. The runner now checks each commit out in a new
+        # directory of its own under .worktrees/, and touches nothing else
+        # there, so nothing at that path is in its way, or the lab's concern.
+        world = make_world(tmp_path, finished("H1"), finished("H1"))
         commit = world.base if which == "base" else world.candidate
-        mine = world.repo / ".worktrees" / commit
-        mine.mkdir(parents=True)
-        (mine / ".git").write_text("gitdir: elsewhere\n")
-        (mine / "work.py").write_text("uncommitted\n")
-        world.git.worktrees.add(str(mine))
-
-        outcome = await _attempt(world)
-
-        _assert_refused(world, outcome, "worktree", f".worktrees/{commit}", "git worktree remove")
-        assert "git worktree unlock" not in outcome.message
-        assert world.check.calls == []
-        assert (mine / "work.py").read_text() == "uncommitted\n"
-
-    async def test_a_worktree_deleted_by_hand_that_git_still_has(self, tmp_path: Path) -> None:
-        # git won't add a worktree where it still has one registered.
-        world = make_world(tmp_path)
-        world.git.worktrees.add(str(world.repo / ".worktrees" / world.base))
-
-        outcome = await _attempt(world)
-
-        _assert_refused(
-            world, outcome, "worktree", f".worktrees/{world.base}", "`git worktree prune`"
-        )
-        assert "prune --dry-run" in outcome.message
-
-    @pytest.mark.parametrize("deleted", [False, True], ids=["there", "deleted-by-hand"])
-    async def test_a_worktree_git_has_locked(self, tmp_path: Path, deleted: bool) -> None:
-        # As a runner killed during `git worktree add` leaves it: git neither
-        # removes nor prunes a locked worktree.
-        world = make_world(tmp_path)
-        there = world.repo / ".worktrees" / world.base
-        if not deleted:
-            there.mkdir(parents=True)
+        there = world.repo / ".worktrees" / commit
+        there.parent.mkdir()
+        if kind == "checkout":
+            there.mkdir()
             (there / ".git").write_text("gitdir: elsewhere\n")
-        world.git.worktrees.add(str(there))
-        world.git.locked_worktrees[str(there)] = "initializing"
-
-        outcome = await _attempt(world)
-
-        unlock = f"`git worktree unlock .worktrees/{world.base}`"
-        remove = f"`git worktree remove .worktrees/{world.base}`"
-        then = "`git worktree prune`" if deleted else remove
-        _assert_refused(world, outcome, "worktree", "initializing", unlock, then)
-        assert outcome.message.index(unlock) < outcome.message.index(then)
-
-    async def test_a_worktree_whose_git_file_is_gone(self, tmp_path: Path) -> None:
-        # git can't remove it, but can prune it, which leaves the folder.
-        world = make_world(tmp_path)
-        there = world.repo / ".worktrees" / world.base
-        there.mkdir(parents=True)
-        (there / "work.py").write_text("mine\n")
-        world.git.worktrees.add(str(there))
-
-        outcome = await _attempt(world)
-
-        _assert_refused(world, outcome, "worktree", "`git worktree prune`", "move the folder out")
-        assert "git worktree remove" not in outcome.message
-        assert (there / "work.py").read_text() == "mine\n"
-
-    @pytest.mark.parametrize("spelling", ["decomposed", "letter-case"])
-    async def test_a_worktree_git_has_under_another_spelling_of_its_path(
-        self, tmp_path: Path, spelling: str
-    ) -> None:
-        # git records a worktree's path precomposed on macOS, and keeps the
-        # spelling a folder renamed by letter case alone had, where the
-        # filesystem tells neither apart.
-        if spelling == "decomposed":
-            on_disk = unicodedata.normalize("NFD", "Développement")
-            git_spells = unicodedata.normalize("NFC", "Développement")
+            (there / "work.py").write_text("uncommitted\n")
+        elif kind == "directory":
+            there.mkdir()
         else:
-            on_disk, git_spells = "Lab", "lab"
-        world = make_world(tmp_path / on_disk)
-        if not (tmp_path / git_spells / "repo").exists():
-            pytest.skip("this filesystem tells the two spellings apart")
-        there = world.repo / ".worktrees" / world.base
-        there.mkdir(parents=True)
-        (there / ".git").write_text("gitdir: elsewhere\n")
-        world.git.worktrees.add(str(tmp_path / git_spells / "repo" / ".worktrees" / world.base))
+            there.symlink_to(tmp_path / "nowhere")
 
         outcome = await _attempt(world)
 
-        _assert_refused(world, outcome, "worktree", "git worktree remove")
+        assert outcome.kind == "accepted"
+        assert len(world.runner.requests) == 2
+        assert there.exists(follow_symlinks=False)
 
-    @pytest.mark.parametrize("kind", ["dangling-symlink", "file", "symlink-to-a-file"])
-    async def test_a_worktrees_folder_that_is_not_a_directory(
-        self, tmp_path: Path, kind: str
-    ) -> None:
-        # As a link to a disk that isn't mounted: the runner couldn't check anything out.
+    async def test_a_worktrees_folder_that_is_not_a_directory(self, tmp_path: Path) -> None:
+        # The runner can't make its directories in it, and fails the run.
         world = make_world(tmp_path)
-        folder = world.repo / ".worktrees"
-        if kind == "dangling-symlink":
-            folder.symlink_to(tmp_path / "unmounted" / "worktrees")
-        elif kind == "file":
-            folder.write_text("x\n")
-        else:
-            (tmp_path / "a-file").write_text("x\n")
-            folder.symlink_to(tmp_path / "a-file")
+        (world.repo / ".worktrees").write_text("x\n")
 
         outcome = await _attempt(world)
 
         _assert_refused(world, outcome, "worktree", ".worktrees", "isn't a directory")
         assert world.check.calls == []
 
-    async def test_a_worktrees_folder_that_links_to_a_directory(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(
+        "to", ["a-directory", "a-directory-in-the-repository", "nothing", "a-file"]
+    )
+    async def test_a_worktrees_folder_that_is_a_symlink(self, tmp_path: Path, to: str) -> None:
+        # Any symlink: through one to a directory, the runner's worktrees can be
+        # outside the repository, where uv doesn't find the repository's
+        # uv.toml, so the versions would be built on another Python. To
+        # nothing, as to a disk that isn't mounted, or to a file, the runner
+        # fails the run.
         world = make_world(tmp_path, finished(), finished())
-        elsewhere = tmp_path / "elsewhere"
-        elsewhere.mkdir()
-        (world.repo / ".worktrees").symlink_to(elsewhere)
-
-        assert (await _attempt(world)).kind == "accepted"
-
-    async def test_a_git_error_listing_the_worktrees(self, tmp_path: Path) -> None:
-        world = make_world(tmp_path)
-
-        def list_fails() -> list[Worktree]:
-            raise GitError("git worktree list --porcelain -z failed (128): fatal: bad config")
-
-        world.git.registered_worktrees = list_fails  # type: ignore[method-assign]
+        target = world.repo / "wt" if to == "a-directory-in-the-repository" else tmp_path / "x"
+        if to.startswith("a-directory"):
+            target.mkdir()
+        elif to == "a-file":
+            target.write_text("x\n")
+        (world.repo / ".worktrees").symlink_to(target)
 
         outcome = await _attempt(world)
 
-        _assert_refused(world, outcome, "worktree", "fatal: bad config")
+        _assert_refused(world, outcome, "worktree", f"a symlink, to {target}", "`uv.toml`")
+        assert "can be outside the repository" in outcome.message
+        assert world.check.calls == []
+
+    async def test_a_worktrees_folder_the_runner_cannot_write_in(self, tmp_path: Path) -> None:
+        # As an empty mount point while its disk isn't mounted: the runner can
+        # make no directory in it, and fails the run.
+        if os.geteuid() == 0:
+            pytest.skip("root can write in any directory")
+        world = make_world(tmp_path)
+        folder = world.repo / ".worktrees"
+        folder.mkdir()
+        folder.chmod(0o555)
+        try:
+            outcome = await _attempt(world)
+        finally:
+            folder.chmod(0o755)
+
+        _assert_refused(world, outcome, "worktree", ".worktrees", "can't write in")
+        assert world.check.calls == []
+
+    async def test_no_worktrees_folder_where_the_runner_cannot_make_one(
+        self, tmp_path: Path
+    ) -> None:
+        # The runner makes .worktrees in the repository's root, and fails the
+        # run if it can't.
+        if os.geteuid() == 0:
+            pytest.skip("root can write in any directory")
+        world = make_world(tmp_path)
+        world.repo.chmod(0o555)
+        try:
+            outcome = await _attempt(world)
+        finally:
+            world.repo.chmod(0o755)
+
+        _assert_refused(world, outcome, "worktree", "isn't there", "can't write in")
+        assert world.check.calls == []
+
+    @pytest.mark.parametrize("config", ["uv.toml", "pyproject.toml"])
+    async def test_uv_settings_in_the_worktrees_folder(self, tmp_path: Path, config: str) -> None:
+        # uv takes its settings from the nearest folder up that has any: for
+        # the runner's worktrees, .worktrees comes before the repository's
+        # uv.toml, so the versions would be built on another Python.
+        world = make_world(tmp_path)
+        folder = world.repo / ".worktrees"
+        folder.mkdir()
+        setting = 'python-preference = "managed"\n'
+        (folder / config).write_text(setting if config == "uv.toml" else f"[tool.uv]\n{setting}")
+
+        outcome = await _attempt(world)
+
+        _assert_refused(world, outcome, "worktree", f"holds {config}", "`uv.toml`")
+        assert world.check.calls == []
+
+    @pytest.mark.parametrize(
+        "text", ['[project]\nname = "notes"\n', "[project\n"], ids=["no-uv-table", "unparsable"]
+    )
+    async def test_a_pyproject_uv_passes_over_in_the_worktrees_folder(
+        self, tmp_path: Path, text: str
+    ) -> None:
+        # uv looks further up past one without a [tool.uv] table, or that it can't parse.
+        world = make_world(tmp_path, finished(), finished())
+        folder = world.repo / ".worktrees"
+        folder.mkdir()
+        (folder / "pyproject.toml").write_text(text)
+
+        assert (await _attempt(world)).kind == "accepted"
+
+    async def test_a_worktrees_folder_the_lab_cannot_look_at(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # As a symlink removed while the lab reads it: the lab can't vouch for it.
+        world = make_world(tmp_path)
+        (world.repo / ".worktrees").symlink_to(tmp_path / "unmounted" / "worktrees")
+
+        def gone(self: Path) -> Path:
+            raise FileNotFoundError(2, "No such file or directory", str(self))
+
+        monkeypatch.setattr(Path, "readlink", gone)
+
+        outcome = await _attempt(world)
+
+        _assert_refused(world, outcome, "worktree", "couldn't check .worktrees", "No such file")
 
     async def test_a_lock_left_on_the_pending_ref(self, tmp_path: Path) -> None:
         # There's no ref to move aside: git names the lock file a killed git left.
@@ -743,54 +755,6 @@ class TestPreconditions:
         outcome = await _attempt(world)
 
         _assert_refused(world, outcome, "pending", "git symbolic-ref --delete refs/lab/pending")
-
-    @pytest.mark.parametrize("kind", ["directory", "dangling-symlink", "symlink-to-a-worktree"])
-    async def test_something_else_where_the_runner_builds(self, tmp_path: Path, kind: str) -> None:
-        # Not a worktree git has there, so the runner would play it, delete it, or
-        # fail to make its own there.
-        world = make_world(tmp_path)
-        there = world.repo / ".worktrees" / world.candidate
-        there.parent.mkdir(parents=True)
-        if kind == "directory":
-            there.mkdir()
-            (there / "notes.txt").write_text("mine\n")
-        elif kind == "dangling-symlink":
-            there.symlink_to(tmp_path / "nowhere")
-        else:
-            # The runner follows it, and `git worktree remove` would remove the
-            # worktree it points at.
-            elsewhere = tmp_path / "elsewhere"
-            elsewhere.mkdir()
-            (elsewhere / ".git").write_text("gitdir: somewhere\n")
-            world.git.worktrees.add(str(elsewhere))
-            there.symlink_to(elsewhere)
-
-        outcome = await _attempt(world)
-
-        _assert_refused(world, outcome, "worktree", f".worktrees/{world.candidate}", "isn't a")
-        assert "git worktree remove" not in outcome.message
-        if kind != "directory":
-            assert "Delete the link itself, not what it points at" in outcome.message
-        assert there.exists(follow_symlinks=False)
-
-    async def test_a_symlink_where_git_has_a_worktree(self, tmp_path: Path) -> None:
-        # Put where the runner's worktree was: `git worktree remove` would
-        # follow it and remove the worktree it points at.
-        world = make_world(tmp_path)
-        elsewhere = tmp_path / "elsewhere"
-        elsewhere.mkdir()
-        (elsewhere / ".git").write_text("gitdir: somewhere\n")
-        there = world.repo / ".worktrees" / world.candidate
-        there.parent.mkdir(parents=True)
-        there.symlink_to(elsewhere)
-        world.git.worktrees.add(str(there))
-
-        outcome = await _attempt(world)
-
-        _assert_refused(world, outcome, "worktree", "a symlink where git has a worktree")
-        assert "delete the link itself, not what it points at" in outcome.message
-        assert "git worktree remove" not in outcome.message
-        assert (elsewhere / ".git").exists()
 
     async def test_no_runner(self, tmp_path: Path) -> None:
         world = make_world(tmp_path)
@@ -1472,83 +1436,44 @@ class TestFailed:
 
         assert (await _attempt(world)).kind == "accepted"
 
-    async def test_a_worktree_that_turns_up_during_the_checks(self, tmp_path: Path) -> None:
+    async def test_a_worktrees_folder_that_stops_being_one_during_the_checks(
+        self, tmp_path: Path
+    ) -> None:
+        # As its disk is unmounted during step 4: the runner would fail after
+        # refs/lab/pending, which uses up the attempt, so it's refused instead.
         world = make_world(tmp_path, finished("H1"), finished("H1"))
 
-        def make_one(stop: asyncio.Event) -> None:
-            there = world.repo / ".worktrees" / world.base
-            there.mkdir(parents=True)
-            world.git.worktrees.add(str(there))
+        def unmount(stop: asyncio.Event) -> None:
+            (world.repo / ".worktrees").symlink_to(tmp_path / "unmounted" / "worktrees")
 
-        world.check.on_check = make_one
+        world.check.on_check = unmount
 
         outcome = await _attempt(world)
 
         assert (outcome.kind, outcome.check, outcome.entry) == ("refused", "worktree", None)
+        assert "a symlink, to" in outcome.message
         assert world.runner.requests == []
         assert _lab_refs(world.git) == {RECORDED: world.base}
 
-    async def test_a_worktree_that_turns_up_between_the_sprts(self, tmp_path: Path) -> None:
+    async def test_a_worktrees_folder_that_stops_being_one_between_the_sprts(
+        self, tmp_path: Path
+    ) -> None:
         world = make_world(tmp_path, finished("H1"), finished("H1"))
 
-        def make_one(request: RunRequest, stop: asyncio.Event) -> None:
-            there = world.repo / ".worktrees" / world.candidate
-            there.mkdir(parents=True)
-            world.git.worktrees.add(str(there))
+        def unmount(request: RunRequest, stop: asyncio.Event) -> None:
+            (world.repo / ".worktrees").symlink_to(tmp_path / "unmounted" / "worktrees")
 
-        world.runner.on_run = make_one
+        world.runner.on_run = unmount
 
         outcome = await _attempt(world)
 
         assert outcome.kind == "failed"
         entry = _only_entry(world.git)
         assert entry.reasons == ["worktree"]
+        assert "a symlink, to" in entry.message
         assert [s.name for s in entry.stages] == ["fast"]
         assert len(world.runner.requests) == 1
-
-    async def test_a_git_error_checking_the_runners_worktrees_between_the_sprts(
-        self, tmp_path: Path
-    ) -> None:
-        # As a config line git can't parse: the lab can't vouch for the path,
-        # and the SPRT that played is recorded, not lost in a crash.
-        world = make_world(tmp_path, finished("H1"), finished("H1"))
-
-        def list_fails() -> list[Worktree]:
-            raise GitError("git worktree list --porcelain -z failed (128): fatal: bad config")
-
-        def break_git(request: RunRequest, stop: asyncio.Event) -> None:
-            world.git.registered_worktrees = list_fails  # type: ignore[method-assign]
-
-        world.runner.on_run = break_git
-
-        outcome = await _attempt(world)
-
-        assert outcome.kind == "failed"
-        entry = _only_entry(world.git)
-        assert entry.reasons == ["worktree"]
-        assert "fatal: bad config" in entry.message
-        assert [s.name for s in entry.stages] == ["fast"]
         assert "refs/lab/pending" not in world.git.refs
-
-    async def test_a_git_error_checking_the_runners_worktrees_during_the_checks(
-        self, tmp_path: Path
-    ) -> None:
-        world = make_world(tmp_path, finished("H1"), finished("H1"))
-
-        def list_fails() -> list[Worktree]:
-            raise GitError("git worktree list --porcelain -z failed (128): fatal: bad config")
-
-        def break_git(stop: asyncio.Event) -> None:
-            world.git.registered_worktrees = list_fails  # type: ignore[method-assign]
-
-        world.check.on_check = break_git
-
-        outcome = await _attempt(world)
-
-        assert (outcome.kind, outcome.check, outcome.entry) == ("refused", "worktree", None)
-        assert "fatal: bad config" in outcome.message
-        assert world.runner.requests == []
-        assert _lab_refs(world.git) == {RECORDED: world.base}
 
     async def test_a_harness_change_is_recorded_whatever_the_worktree_check_would_say(
         self, tmp_path: Path
@@ -1556,12 +1481,9 @@ class TestFailed:
         # The run has stopped already, so nothing else needs checking.
         world = make_world(tmp_path, finished("H1"), finished("H1"))
 
-        def list_fails() -> list[Worktree]:
-            raise GitError("git worktree list --porcelain -z failed (128): fatal: bad config")
-
         def change_harness(request: RunRequest, stop: asyncio.Event) -> None:
             world.git.dirty_paths = ["shared/lib.py"]
-            world.git.registered_worktrees = list_fails  # type: ignore[method-assign]
+            (world.repo / ".worktrees").symlink_to(tmp_path / "unmounted" / "worktrees")
 
         world.runner.on_run = change_harness
 

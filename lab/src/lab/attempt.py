@@ -18,9 +18,9 @@ fails:
 Before step 1 come the preconditions every command shares (lab/main exists,
 isn't checked out, holds only the engine and its ledger, and its tip is a
 commit the lab made; the base is its tip; the candidate is one commit on the
-base; and the runner has no worktree of its own to reuse for either). A
-failure up to step 4 refuses the attempt: nothing about the candidate's
-strength was measured, so nothing is recorded.
+base; and the runner can make its worktrees). A failure up to step 4 refuses
+the attempt: nothing about the candidate's strength was measured, so nothing
+is recorded.
 
 Once the candidate reaches the SPRT, the attempt is recorded whatever happens
 next, so the same engine code can't be tested again in the hope of a pass.
@@ -68,11 +68,11 @@ from lab.preflight import (
     require_lab_tip,
     require_lockable,
     require_no_rejected_ahead,
-    require_no_runner_worktrees,
     require_runner,
+    require_worktrees_folder,
     requires_python,
     resolve_commit,
-    runner_worktree_problem,
+    worktrees_folder_problem,
 )
 from lab.refusal import Check, Refused
 from lab.runs import RunReport, RunRequest
@@ -179,7 +179,7 @@ def _prepare(lab: Lab, request: AttemptRequest, tip: str) -> _Prepared:
     )
     require_lockable(git)
     require_runner(lab.repo)
-    require_no_runner_worktrees(git, lab.repo, [base, candidate])
+    require_worktrees_folder(lab.repo)
 
     # Step 1: scope.
     changed = git.changed_paths(base, candidate)
@@ -302,15 +302,16 @@ class _Unplayed:
 def _stopped_before(lab: Lab, prepared: _Prepared, name: str) -> tuple[list[str], str] | None:
     """Why the attempt can't play the ``name`` SPRT, as its reasons and message, or None.
 
-    The harness must be as it was, and nothing in the runner's way. Each is
-    checked only while nothing has stopped the attempt yet.
+    The harness must be as it was, and the runner able to make its
+    worktrees. Each is checked only while nothing has stopped the attempt
+    yet.
     """
     change = harness_change(lab.git, lab.repo, lab.config.book, prepared.harness)
     if change is not None:
         return [HARNESS_CHANGED], f"before the {name} SPRT, {change}"
-    in_way = runner_worktree_problem(lab.git, lab.repo, [prepared.base, prepared.candidate])
-    if in_way is not None:
-        return [WORKTREE], f"before the {name} SPRT, {in_way}"
+    no_worktrees = worktrees_folder_problem(lab.repo)
+    if no_worktrees is not None:
+        return [WORKTREE], f"before the {name} SPRT, {no_worktrees}"
     return None
 
 

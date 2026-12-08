@@ -20,7 +20,7 @@ import shutil
 import subprocess
 import tempfile
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
@@ -91,22 +91,6 @@ def clean_environment(drop: Iterable[str] = ()) -> dict[str, str]:
     """
     dropped = {*REPOSITORY_VARIABLES, *drop}
     return {k: v for k, v in os.environ.items() if k not in dropped}
-
-
-@dataclass(frozen=True)
-class Worktree:
-    """One of the repository's worktrees, as ``git worktree list --porcelain`` describes it.
-
-    Attributes:
-        path: Where git has it, spelled as git recorded it.
-        locked: Why it's locked ("" if no reason was given), or None if it isn't.
-        prunable: Whether ``git worktree prune`` would forget it, as when its
-            folder or its ``.git`` file is gone. git never says so of a locked one.
-    """
-
-    path: str
-    locked: str | None
-    prunable: bool
 
 
 @dataclass(frozen=True)
@@ -210,10 +194,6 @@ class Repo(Protocol):
         """Every branch checked out in a worktree."""
         ...
 
-    def registered_worktrees(self) -> list[Worktree]:
-        """Every worktree git has, whether or not it's still there."""
-        ...
-
     def commit_file(self, parent: str, path: str, content: str, message: str) -> str:
         """A new commit changing one file."""
         ...
@@ -264,23 +244,6 @@ def _porcelain_lines(output: str, nul: bool) -> list[str]:
     a newline in a path splits it.
     """
     return output.split("\0" if nul else "\n")
-
-
-def parse_worktrees(output: str, *, nul: bool = True) -> list[Worktree]:
-    """Read every worktree from ``git worktree list --porcelain``: its path, lock and prunability.
-
-    Each worktree starts with a ``worktree <path>`` line, followed by lines
-    such as ``locked [<reason>]`` and ``prunable <reason>``.
-    """
-    found: list[Worktree] = []
-    for line in _porcelain_lines(output, nul):
-        if line.startswith("worktree "):
-            found.append(Worktree(line.removeprefix("worktree "), None, False))
-        elif found and (line == "locked" or line.startswith("locked ")):
-            found[-1] = replace(found[-1], locked=line.removeprefix("locked").removeprefix(" "))
-        elif found and line.startswith("prunable"):
-            found[-1] = replace(found[-1], prunable=True)
-    return found
 
 
 def parse_worktree_branches(output: str, *, nul: bool = True) -> set[str]:
@@ -609,15 +572,6 @@ class Git:
                 f"git {' '.join(args)} failed ({result.returncode}): {result.stderr.strip()}"
             )
         return result.stdout, True
-
-    def registered_worktrees(self) -> list[Worktree]:
-        """Every one of the repository's worktrees git has, with its lock and prunability.
-
-        A worktree deleted by hand stays on the list, as prunable, until
-        ``git worktree prune``, and git won't add another at its path.
-        """
-        output, nul = self._worktree_list()
-        return parse_worktrees(output, nul=nul)
 
     def checked_out_branches(self) -> set[str]:
         """Every branch checked out in any of the repository's worktrees, as full ref names."""

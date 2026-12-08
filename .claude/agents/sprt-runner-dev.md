@@ -31,12 +31,12 @@ Scope and boundaries:
   `lab/src/lab/runs.py`, which runs every SPRT and match of
   `lab attempt` and `lab anchor` — never change either unless the
   task explicitly asks; report the needed contract change instead.
-  So is the path each `ENGINE:COMMIT` is built in,
-  `.worktrees/<commit>` at the repository root: the lab refuses to
-  start a run while something is at it for a commit it hands you,
-  as you'd reuse whatever has a `.git` entry there, through a
-  symlink too, delete a directory without one, and fail on
-  anything else.
+  So is where you check commits out: new directories of your own
+  under `.worktrees/` at the repository root, with nothing else
+  there touched. The lab refuses to start a run while `.worktrees`
+  is a symlink, isn't a directory, can't be written in, or holds uv
+  settings, and its README has people keep their own worktrees
+  there.
   stdout is protocol; logs and noise go to stderr.
 - Engines are opaque UCI subprocesses driven via
   `shared.uci_client`; never import engine code. Game artifacts

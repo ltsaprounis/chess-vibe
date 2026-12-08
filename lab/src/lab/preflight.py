@@ -8,14 +8,15 @@ without guessing.
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Collection, Iterable, Sequence
+import os
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
 import tomllib
 
-from lab.git import GitError, NotAFileError, RefUpdate, Repo, Worktree
+from lab.git import GitError, NotAFileError, RefUpdate, Repo
 from lab.layout import (
     ENGINE_DIR,
     HARNESS_DIRS,
@@ -320,150 +321,96 @@ def require_runner(repo: Path) -> None:
         )
 
 
-def _same_place(registered: Path, path: Path) -> bool:
-    """Whether git's path for one of its worktrees names ``path``, however git spells it.
+def _uv_settings_in(folder: Path) -> str | None:
+    """The file in ``folder`` uv would take its settings from, or None.
 
-    On macOS, git precomposes a path it's given, so a worktree added by its
-    full path is spelled in NFC while its folder keeps its own spelling, and
-    git keeps the spelling a folder renamed by letter case alone had. The
-    filesystem tells neither apart, so the folders are compared as it sees
-    them, and the name, a commit's SHA, by its text.
+    uv looks for them in each folder up from where it runs: a ``uv.toml``, or
+    a ``pyproject.toml`` with a ``[tool.uv]`` table. It looks past one
+    without that table, or that it can't parse.
     """
-    if registered.name != path.name:
-        return False
+    if (folder / UV_CONFIG).exists(follow_symlinks=False):
+        return UV_CONFIG
     try:
-        return registered.parent.samefile(path.parent)
-    except OSError:
-        pass
-    # The folder it was in is gone, or isn't where git has it: compare the one around it.
-    try:
-        return registered.parent.name == path.parent.name and (
-            registered.parent.parent.samefile(path.parent.parent)
-        )
-    except OSError:
-        return False
+        project = tomllib.loads((folder / _PYPROJECT).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return None
+    tool = project.get("tool")
+    if isinstance(tool, dict) and "uv" in tool:
+        return f"{_PYPROJECT}, with a [tool.uv] table"
+    return None
 
 
-# What `git worktree prune` does besides, said after advice to run it.
-_PRUNE_TOO = (
-    ", which also forgets any other worktree whose folder is gone (`git worktree prune "
-    "--dry-run --verbose` lists them first)"
-)
-
-
-def _in_the_way(folder: Path, commit: str, registered: Sequence[Worktree]) -> str | None:
-    """What's at ``folder/<commit>``, where the runner checks ``commit`` out, or None."""
-    path = folder / commit
-    shown = f"{RUNNER_WORKTREES}/{commit}"
-    entry = next((w for w in registered if _same_place(Path(w.path), path)), None)
-    there = path.exists(follow_symlinks=False)
-    if entry is None:
-        if not there:
-            return None
-        # A symlink counts as itself: what it points at may be someone's worktree.
-        advice = (
-            "Delete the link itself, not what it points at"
-            if path.is_symlink()
-            else f"Move it out of {RUNNER_WORKTREES}/ if it's yours, or delete it"
-        )
-        return (
-            f"{shown}, which isn't a worktree git has: the runner would play it as "
-            f"{commit[:12]} if it has a `.git` entry, through a symlink too, delete it if it's "
-            f"a directory without one, and fail on anything else. {advice}"
-        )
-    # git neither removes nor prunes a locked worktree, as a runner killed
-    # during `git worktree add` leaves its own.
-    held = "" if entry.locked is None else ". git has it locked"
-    held += f" ({entry.locked})" if entry.locked else ""
-    unlock = "" if entry.locked is None else f"unlock it (`git worktree unlock {shown}`), then "
-    if path.is_symlink():
-        return (
-            f"{shown}, a symlink where git has a worktree{held}: delete the link itself, not "
-            f"what it points at, then {unlock}run `git worktree prune`{_PRUNE_TOO}"
-        )
-    if not there:
-        return (
-            f"{shown}, which was deleted but git still has as a worktree, so the runner "
-            f"couldn't make its own there{held}: {unlock}run `git worktree prune`{_PRUNE_TOO}"
-        )
-    if entry.prunable or not (path / ".git").exists(follow_symlinks=False):
-        # git can't remove it without its .git file, but prunes it.
-        return (
-            f"{shown}, which git has as a worktree, but whose `.git` file is gone{held}: "
-            f"{unlock}run `git worktree prune`{_PRUNE_TOO}, then move the folder out of "
-            f"{RUNNER_WORKTREES}/ if it's yours, or delete it"
-        )
-    return (
-        f"{shown}, a worktree the runner would play whatever it holds in, instead of checking "
-        f"{commit[:12]} out, and then remove{held}: once no runner is running, {unlock}remove "
-        f"it with `git worktree remove {shown}`, which git refuses while it holds changes or "
-        "untracked files, but not ignored ones, so move any work of yours out first"
-    )
-
-
-def _not_a_folder(folder: Path) -> str:
-    """Why ``.worktrees``, which is there, isn't a directory."""
-    if not folder.is_symlink():
-        return "it isn't a directory"
-    target = folder.readlink()
-    if not folder.exists():
-        return f"it isn't a directory: it's a symlink to {target}, which isn't there"
-    return f"it isn't a directory: it's a symlink to {target}, which isn't one either"
-
-
-def runner_worktree_problem(git: Repo, repo: Path, commits: Iterable[str]) -> str | None:
-    """What's in the way where the runner would check the commits out, or None if nothing is.
-
-    The runner builds each ``ENGINE:COMMIT`` in ``.worktrees/<commit>``:
-
-    - a worktree already there it plays, whatever it holds, a commit checked
-      out there or uncommitted work included, as that commit, and then
-      removes. A runner killed before it cleaned up leaves its own behind,
-      and one still running, as a runner whose lab was killed alone is until
-      its next line of output, holds them, so the lab doesn't remove them;
-    - one deleted by hand that git still has, it can't make again, and one
-      git has locked, as a runner killed during its checkout leaves it,
-      neither git nor the runner removes;
-    - anything else there: what has a ``.git`` entry, through a symlink
-      too, it plays as a worktree, whether or not git has it; a directory
-      without one, it deletes; and anything else, it fails on;
-    - a ``.worktrees`` that isn't a directory, such as a symlink to a disk
-      that isn't mounted, it can't check anything out in.
-
-    A symlink there counts as itself, not as what it points at, so it's
-    never taken for a worktree git has, whose advice would remove that one.
-    A git error, or the filesystem's, counts as something in the way: the
-    lab can't vouch for the path.
-    """
+def _worktrees_folder_flaw(repo: Path) -> str | None:
+    """Why ``.worktrees``, as it is, won't do for the runner's worktrees, or None if it will."""
     folder = repo / RUNNER_WORKTREES
-    try:
-        if folder.exists(follow_symlinks=False) and not folder.is_dir():
-            return (
-                f"the runner builds each commit in {RUNNER_WORKTREES}/<commit> at the "
-                f"repository root, but {_not_a_folder(folder)}, so the runner couldn't check "
-                "anything out there: make it a directory, or mount the disk its symlink points at"
-            )
-        registered = git.registered_worktrees()
-        problems = [
-            problem
-            for commit in dict.fromkeys(commits)
-            if (problem := _in_the_way(folder, commit, registered)) is not None
-        ]
-    except (GitError, OSError) as e:
+    if folder.is_symlink():
         return (
-            f"the lab couldn't check {RUNNER_WORKTREES}/, where the runner builds each commit: {e}"
+            f"it's a symlink, to {folder.readlink()}, and through one a worktree can be outside "
+            "the repository, where uv doesn't find the repository's `uv.toml`, and be built on "
+            "another Python: make it a directory in the repository"
         )
-    if not problems:
+    if not folder.exists():
+        if os.access(repo, os.W_OK | os.X_OK):
+            return None
+        return (
+            "it isn't there, and you can't write in the repository's root, so the runner "
+            "couldn't make it: give yourself write access to the root"
+        )
+    if not folder.is_dir():
+        return "it isn't a directory, so the runner couldn't make any: move it out of the way"
+    if not os.access(folder, os.W_OK | os.X_OK):
+        return (
+            "it's a directory you can't write in, as an empty mount point is while its disk "
+            "isn't mounted, so the runner couldn't make any: mount the disk, or give yourself "
+            "write access"
+        )
+    settings = _uv_settings_in(folder)
+    if settings is not None:
+        return (
+            f"it holds {settings}, which uv would read for the runner's worktrees instead of "
+            f"the repository's `uv.toml`, so they could be built on another Python: move it out "
+            f"of {RUNNER_WORKTREES}/"
+        )
+    return None
+
+
+def worktrees_folder_problem(repo: Path) -> str | None:
+    """Why the runner can't make its worktrees under ``.worktrees`` as the lab needs, or None.
+
+    The runner checks each commit out in a new directory of its own under
+    ``.worktrees`` at the repository root and removes it when the run ends:
+    it never uses or touches anything else there. It makes ``.worktrees``
+    too, if it isn't there, which takes write access to the repository's
+    root. Otherwise it has to be a directory in the repository that the
+    runner can write in, with no uv settings of its own:
+
+    - something that isn't a directory, or one the runner can't write in,
+      fails the run;
+    - through a symlink, even to a directory, a worktree can be outside the
+      repository, where uv doesn't find the repository's ``uv.toml``, so
+      the versions would be built on another Python than the lab's;
+    - uv settings in ``.worktrees``, uv reads for the runner's worktrees
+      before the repository's ``uv.toml``, with the same effect.
+
+    A filesystem error counts as a problem: the lab can't vouch for the folder.
+    """
+    try:
+        flaw = _worktrees_folder_flaw(repo)
+    except OSError as e:
+        return (
+            f"the lab couldn't check {RUNNER_WORKTREES}, where the runner makes its worktrees: {e}"
+        )
+    if flaw is None:
         return None
     return (
-        f"the runner builds each commit in {RUNNER_WORKTREES}/<commit>, and something is in "
-        f"its way: {'; '.join(problems)}"
+        f"the runner makes its worktrees under {RUNNER_WORKTREES}/ at the repository root, but "
+        f"{flaw}"
     )
 
 
-def require_no_runner_worktrees(git: Repo, repo: Path, commits: Iterable[str]) -> None:
-    """Nothing may be in the runner's way where it checks the commits out (see above)."""
-    problem = runner_worktree_problem(git, repo, commits)
+def require_worktrees_folder(repo: Path) -> None:
+    """The runner must be able to make its worktrees under ``.worktrees`` (see above)."""
+    problem = worktrees_folder_problem(repo)
     if problem is not None:
         raise Refused("worktree", problem)
 

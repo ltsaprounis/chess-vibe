@@ -11,7 +11,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import unicodedata
 from pathlib import Path
 
 import lab.git as lab_git
@@ -21,7 +20,6 @@ from lab.preflight import (
     harness_state,
     require_creatable,
     require_lockable,
-    runner_worktree_problem,
 )
 from lab.refusal import Refused
 
@@ -403,37 +401,17 @@ class TestWorktrees:
 
         assert Git(repo).checked_out_branches() == {"refs/heads/main", "refs/heads/lab/main"}
 
-    def test_worktree_paths_whose_names_hold_a_carriage_return(
+    def test_checked_out_branches_whatever_a_worktree_path_holds(
         self, repo: Path, tmp_path: Path
     ) -> None:
-        # git ends each line of its porcelain output with a newline, but a path
-        # can hold other characters that Python's splitlines counts as line ends.
-        odd = tmp_path / "odd\rname"
-        git(repo, "worktree", "add", "-q", "--detach", str(odd), "HEAD")
-        shutil.rmtree(odd)
+        # git ends each line of its porcelain output with a NUL, but a path can
+        # hold characters Python's splitlines counts as line ends, and what
+        # follows one would pass for a line of its own.
+        git(repo, "branch", "side")
+        odd = tmp_path / "odd\rbranch refs" / "heads" / "lab" / "main"
+        git(repo, "worktree", "add", "-q", str(odd), "side")
 
-        assert odd.resolve() in {Path(w.path).resolve() for w in Git(repo).registered_worktrees()}
-
-    def test_registered_worktrees_say_which_are_locked_or_prunable(
-        self, repo: Path, tmp_path: Path
-    ) -> None:
-        # As `git worktree add` killed mid-checkout leaves its worktree locked.
-        held, gone, bare = tmp_path / "held", tmp_path / "gone", tmp_path / "bare"
-        for path in (held, gone, bare):
-            git(repo, "worktree", "add", "-q", "--detach", str(path), "HEAD")
-        git(repo, "worktree", "lock", "--reason", "initializing", str(held))
-        shutil.rmtree(gone)
-        (bare / ".git").unlink()
-
-        found = {Path(w.path).resolve(): w for w in Git(repo).registered_worktrees()}
-
-        assert (found[held.resolve()].locked, found[held.resolve()].prunable) == (
-            "initializing",
-            False,
-        )
-        assert (found[gone.resolve()].locked, found[gone.resolve()].prunable) == (None, True)
-        assert (found[bare.resolve()].locked, found[bare.resolve()].prunable) == (None, True)
-        assert (found[repo.resolve()].locked, found[repo.resolve()].prunable) == (None, False)
+        assert Git(repo).checked_out_branches() == {"refs/heads/main", "refs/heads/side"}
 
     def test_a_git_older_than_the_option_for_nul_ends(
         self, repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -442,9 +420,8 @@ class TestWorktrees:
         # 22.04's, refuses the option as a usage error, and lists by line.
         real = shutil.which("git")
         assert real is not None
-        wt = tmp_path / "wt"
-        git(repo, "worktree", "add", "-q", "--detach", str(wt), "HEAD")
-        git(repo, "worktree", "lock", str(wt))
+        git(repo, "branch", "lab/main")
+        git(repo, "worktree", "add", "-q", str(tmp_path / "wt"), "lab/main")
         bin_dir = tmp_path / "bin"
         bin_dir.mkdir()
         stand_in = bin_dir / "git"
@@ -459,11 +436,8 @@ class TestWorktrees:
         )
         stand_in.chmod(0o755)
         monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
-        lab = Git(repo)
 
-        assert lab.checked_out_branches() == {"refs/heads/main"}
-        found = {Path(w.path).resolve(): w.locked for w in lab.registered_worktrees()}
-        assert found == {repo.resolve(): None, wt.resolve(): ""}
+        assert Git(repo).checked_out_branches() == {"refs/heads/main", "refs/heads/lab/main"}
 
     def test_add_and_remove_a_detached_worktree(self, repo: Path, tmp_path: Path) -> None:
         base = git(repo, "rev-parse", "HEAD").strip()
@@ -795,16 +769,6 @@ class TestRefTransactions:
 
         assert git(repo, "rev-parse", "refs/heads/lab/main").strip() == moved
 
-    def test_worktree_paths_include_ones_deleted_by_hand(self, repo: Path, tmp_path: Path) -> None:
-        kept, gone = tmp_path / "kept", tmp_path / "gone"
-        git(repo, "worktree", "add", "-q", "--detach", str(kept), "HEAD")
-        git(repo, "worktree", "add", "-q", "--detach", str(gone), "HEAD")
-        shutil.rmtree(gone)
-
-        paths = {Path(w.path).resolve() for w in Git(repo).registered_worktrees()}
-
-        assert {kept.resolve(), gone.resolve(), repo.resolve()} <= paths
-
     def test_update_refs_waits_out_a_packed_refs_lock_through_a_delete(self, repo: Path) -> None:
         # Every delete takes packed-refs.lock, which `git pack-refs` holds while
         # it packs: git's own wait for it is a second.
@@ -1007,85 +971,3 @@ class TestReftable:
 
         assert refused.value.check == "pending"
         assert "tables.list.lock" in refused.value.message
-
-
-def _advised(message: str) -> list[list[str]]:
-    """The git commands a refusal advises, in order, leaving out a dry run that only lists."""
-    commands = [shlex.split(found) for found in re.findall(r"`(git [^`]+)`", message)]
-    return [command for command in commands if "--dry-run" not in command]
-
-
-class TestRunnerWorktreeCheck:
-    """What the lab finds where the runner checks each commit out, with real git."""
-
-    @pytest.mark.parametrize("deleted", [False, True], ids=["there", "deleted-by-hand"])
-    def test_following_the_advice_for_a_locked_worktree_clears_it(
-        self, repo: Path, deleted: bool
-    ) -> None:
-        # As a runner killed during `git worktree add` leaves it: locked as initializing.
-        head = git(repo, "rev-parse", "HEAD").strip()
-        shown = f".worktrees/{head}"
-        git(repo, "worktree", "add", "-q", "--detach", shown, head)
-        git(repo, "worktree", "lock", "--reason", "initializing", shown)
-        if deleted:
-            shutil.rmtree(repo / shown)
-        lab = Git(repo)
-
-        problem = runner_worktree_problem(lab, repo, [head])
-
-        assert problem is not None
-        assert "initializing" in problem
-        for command in _advised(problem):
-            git(repo, *command[1:])
-        assert runner_worktree_problem(lab, repo, [head]) is None
-
-    def test_following_the_advice_for_a_worktree_whose_git_file_is_gone(self, repo: Path) -> None:
-        # git can't remove it, but prunes it, and the folder is left to move out.
-        head = git(repo, "rev-parse", "HEAD").strip()
-        shown = f".worktrees/{head}"
-        git(repo, "worktree", "add", "-q", "--detach", shown, head)
-        (repo / shown / ".git").unlink()
-        lab = Git(repo)
-
-        problem = runner_worktree_problem(lab, repo, [head])
-
-        assert problem is not None
-        for command in _advised(problem):
-            git(repo, *command[1:])
-        left = runner_worktree_problem(lab, repo, [head])
-        assert left is not None
-        assert "isn't a worktree git has" in left
-        assert head not in "".join(w.path for w in lab.registered_worktrees())
-
-    @pytest.mark.parametrize("spelling", ["decomposed", "letter-case"])
-    def test_a_repository_folder_git_spells_another_way(
-        self, tmp_path: Path, spelling: str
-    ) -> None:
-        # On macOS, git precomposes a path it's given, so it records a
-        # worktree added by its full path in NFC, while the folder keeps its
-        # own spelling; and git keeps the spelling a folder renamed by letter
-        # case alone had. The filesystem tells neither apart.
-        if spelling == "decomposed":
-            folder = tmp_path / unicodedata.normalize("NFD", "Développement")
-            alias = tmp_path / unicodedata.normalize("NFC", "Développement")
-        else:
-            folder, alias = tmp_path / "Lab", tmp_path / "lab"
-        repo = init_repo(folder / "repo")
-        if not alias.exists():
-            pytest.skip("this filesystem tells the two spellings apart")
-        head = commit_files(repo, {"engines/lab-engine/engine.py": "v1\n"}, "base")
-        shown = f".worktrees/{head}"
-        git(repo, "worktree", "add", "-q", "--detach", str(repo / shown), head)
-        if spelling == "letter-case":
-            folder.rename(alias)
-            repo = alias / "repo"
-        lab = Git(repo)
-
-        there = runner_worktree_problem(lab, repo, [head])
-        shutil.rmtree(repo / shown)
-        deleted = runner_worktree_problem(lab, repo, [head])
-
-        assert there is not None
-        assert f"`git worktree remove {shown}`" in there
-        assert deleted is not None
-        assert "`git worktree prune`" in deleted

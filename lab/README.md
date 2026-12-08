@@ -26,26 +26,38 @@ never falls back to the directory it runs from. `attempt` and `anchor` read
 their settings from `lab/lab.toml` in that repository, or from `--config`.
 
 Only one `attempt` or `anchor` runs at a time in a repository (a lock in its
-git directory refuses a second). The runner builds every `ENGINE:COMMIT` in
-`.worktrees/<commit>` and the first run to finish removes it, so don't start
-SPRT tests from the web UI while the lab runs either. It also reuses whatever
-has a `.git` entry at `.worktrees/<commit>`, through a symlink too, whatever
-it holds, deletes a directory there without one, and fails on anything else,
-so before every SPRT and match `attempt` and `anchor` look at the path of each
-commit they'd hand it. Something there refuses the command (`worktree`) before
-its first run, and fails it, recorded, after that. So does a `.worktrees` that
-isn't a directory, such as a symlink to a disk that isn't mounted, and a git
-error while looking. A runner killed before it cleaned up leaves its worktrees
-there: once no runner is running, remove each with `git worktree remove
-<path>`, which git refuses while it holds changes or untracked files, though
-not ignored ones. One killed while it checked a commit out leaves that
-worktree locked, which git neither removes nor prunes: unlock it first (`git
-worktree unlock <path>`). A worktree deleted by hand, or whose `.git` file is
-gone, stays registered, and in the way, until `git worktree prune`, which also
-forgets any other worktree whose folder is gone. Anything else at the path,
-such as a directory or a symlink, has to be moved out of `.worktrees/`. And
-don't change or commit anything under `sprt-runner/`, `shared/` or `lab/`, or
-`engines.json` or `uv.toml`, in that checkout while a command runs: the
+git directory refuses a second). Don't start SPRT tests from the web UI while
+the lab runs either: they'd share the machine with the lab's games, which play
+`concurrency` at once at the config's time controls. The lab's engines would
+then think less in the time their clocks give them, and more time losses than
+`max_time_losses` reject a candidate or flag an anchor run, and each engine
+tree gets one of each.
+
+The runner checks each `ENGINE:COMMIT` out in a new directory of its own under
+`.worktrees/`, and removes it when the run ends. It never uses or touches
+anything else there, so nothing left there, by hand or by an older runner, is
+in its way. `.worktrees` itself, if it's there, has to be a directory in the
+repository that you can write in, with no uv settings of its own. The runner
+fails the run on one that isn't a directory or that you can't write in, and if
+it's missing and you can't write in the repository's root to make it. Through
+a symlink, even to a directory, its worktrees can be outside the repository,
+where uv doesn't find the repository's `uv.toml`, and uv settings in
+`.worktrees` (a `uv.toml`, or a `pyproject.toml` with a `[tool.uv]` table) come
+before it: either way, the versions would be built on another Python. So before
+every SPRT and match `attempt` and `anchor` check it: any other `.worktrees`
+refuses the command (`worktree`) before its first run, and fails it, recorded,
+after that.
+
+A runner killed before it removed its worktrees leaves them there. Each is
+named after the first 12 hex digits of its commit and 8 random characters,
+such as `.worktrees/1a2b3c4d5e6f-k2j4h5g6`. `git worktree list` shows them,
+and once no runner is running, `git worktree remove --force --force <path>`
+removes each, a locked one too, and throws away anything in it. One left
+empty, by a runner killed before git checked anything out there, isn't a
+worktree git has: remove it with `rmdir`.
+
+And don't change or commit anything under `sprt-runner/`, `shared/` or `lab/`,
+or `engines.json` or `uv.toml`, in that checkout while a command runs: the
 harness is checked again before every SPRT and match. A change found before
 the first one fails the command and records nothing. After that, it fails the
 run, which is recorded.
@@ -144,9 +156,7 @@ updating a checkout. Build candidates on a detached HEAD instead, for example
 in a worktree, which then holds only the engine and the ledger:
 `git worktree add --detach .worktrees/candidate lab/main`. Inside the
 repository's ignored `.worktrees/`, uv finds the repository's `uv.toml`, so
-the engine's tests run there on the same Python as the lab's checks. Don't
-name it after a commit's SHA: the runner would reuse, then remove, a
-`.worktrees/<commit>` it builds, so the lab refuses to start while there's one.
+the engine's tests run there on the same Python as the lab's checks.
 
 Engine code crosses between the two branches only on purpose:
 
@@ -331,13 +341,14 @@ build on the lab's last record, isn't one the lab writes, or is a symbolic
 ref; or a ref or a killed git's lock file is in its way, or it can't be
 written or recorded), `ref-lock` (git can't lock the refs the lab records
 with, as when a killed git command left a lock file), `runner` (its venv isn't
-built), `worktree` (something is at the `.worktrees/<commit>` of a commit the
-runner would build, `.worktrees` isn't a directory, or git couldn't list its
-worktrees), `scope`, `retry` (the engine tree has had its attempt, or its
-anchor run), `harness`, `book`, `correctness` and `environment` (step 4
-couldn't run). A `failed` outcome with `check` set to `record` means the
-result couldn't be written; its `entry` holds what would have been recorded,
-and `refs/lab/pending` records it as failed for the next command.
+built), `worktree` (`.worktrees` is a symlink, isn't a directory, is one you
+can't write in or that holds uv settings, or is missing from a root you can't
+write in; or the lab couldn't look at it), `scope`, `retry` (the engine tree
+has had its attempt, or its anchor run), `harness`, `book`,
+`correctness` and `environment` (step 4 couldn't run). A `failed` outcome with
+`check` set to `record` means the result couldn't be written; its `entry`
+holds what would have been recorded, and `refs/lab/pending` records it as
+failed for the next command.
 
 SIGTERM, SIGINT and SIGHUP stop `attempt` and `anchor` cleanly: the runner is
 stopped, and an attempt that had reached the SPRT, or an anchor run that had

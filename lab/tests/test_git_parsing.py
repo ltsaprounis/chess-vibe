@@ -11,11 +11,9 @@ import pytest
 from lab.git import (
     Git,
     GitError,
-    Worktree,
     parse_ls_tree,
     parse_status,
     parse_worktree_branches,
-    parse_worktrees,
 )
 
 
@@ -98,28 +96,6 @@ class TestParseWorktreeBranches:
             "refs/heads/main",
             "refs/heads/lab/main",
         }
-
-
-class TestParseWorktrees:
-    def test_paths_whatever_they_hold(self) -> None:
-        assert [w.path for w in parse_worktrees(_WORKTREES)] == [
-            "/repo",
-            "/wt",
-            "/odd\rname\nhere",
-            "/held",
-        ]
-
-    def test_locks_and_their_reasons(self) -> None:
-        assert [w.locked for w in parse_worktrees(_WORKTREES)] == [None, None, "", "initializing"]
-
-    def test_the_ones_git_would_prune(self) -> None:
-        assert [w.prunable for w in parse_worktrees(_WORKTREES)] == [False, True, False, False]
-
-    def test_lines_without_nuls(self) -> None:
-        assert parse_worktrees(_WORKTREES_BY_LINE, nul=False) == [
-            Worktree("/repo", None, False),
-            Worktree("/wt", "", False),
-        ]
 
 
 class TestParseLsTree:
