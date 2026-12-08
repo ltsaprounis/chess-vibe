@@ -85,7 +85,7 @@ def load_pgn_openings(path: Path) -> list[str]:
     Each game in the PGN file is replayed and the final position's FEN
     is used as an opening. This allows PGN opening books where each
     game contains a partial game (the opening line). A game with no moves
-    and no ``FEN`` header is skipped, since it describes no opening (#12).
+    and no ``FEN`` header is skipped, since it describes no opening.
 
     Args:
         path: Path to the PGN file.
@@ -141,7 +141,7 @@ def load_openings(path: Path) -> list[str]:
         ValueError: If the file extension is not supported, or the book has
             no positions, as when it's empty or none of its lines parse. A run
             given such a book would otherwise play every game from the initial
-            position (#12).
+            position.
     """
     suffix = path.suffix.lower()
     if suffix == ".epd":

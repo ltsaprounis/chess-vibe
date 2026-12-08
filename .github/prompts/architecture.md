@@ -87,7 +87,7 @@ chess-vibe/
 │           └── pgn_export.py     # PGN export utility
 ├── engines/
 │   ├── random-engine/            # Minimal UCI engine (random legal moves)
-│   ├── lab-engine/               # Python engine the autoresearch loop improves (#190)
+│   ├── lab-engine/               # Python engine the autoresearch loop improves
 │   ├── my-engine/                # HUMAN-ONLY — never touch
 │   └── external/                 # Git submodules (e.g., Stockfish)
 ├── sprt-runner/                  # Custom SPRT testing framework (CLI)

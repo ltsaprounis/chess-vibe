@@ -87,7 +87,7 @@ logger = logging.getLogger(__name__)
 # How long (seconds) one ``result_queue.get()`` in the SPRT loop waits before
 # the coordinator checks for dead workers and waits again. It bounds how long
 # a dead worker goes unnoticed, and how long the process lingers after
-# SIGTERM or SIGINT, since ``asyncio.run`` waits for that blocked get (#198).
+# SIGTERM or SIGINT, since ``asyncio.run`` waits for that blocked get.
 # Results are read as soon as they arrive, whatever this is set to.
 _QUEUE_TIMEOUT_SECONDS: float = 0.5
 
@@ -104,7 +104,7 @@ DEFAULT_HANDSHAKE_TIMEOUT_MS: int = 30_000
 
 # The book the CLI plays from without ``--book``. It's resolved from the
 # working directory, which is the repo root, as ``engines.json`` is.
-# ``books/README.md`` says where it comes from (#12).
+# ``books/README.md`` says where it comes from.
 DEFAULT_BOOK: str = "books/2moves_v1.epd"
 
 
@@ -603,8 +603,8 @@ async def _play_single_game(task: WorkerTask) -> WorkerResult:
     except Exception as e:
         return _failed_game(task, _describe(e))
     finally:
-        # quit() kills an engine it can't tell to quit, rather than raise
-        # (#209). Should anything else make it raise, the game's result must
+        # quit() kills an engine it can't tell to quit, rather than raise.
+        # Should anything else make it raise, the game's result must
         # still be returned, and the other engine quit.
         for engine, label in ((white_engine, task.white_label), (black_engine, task.black_label)):
             try:
@@ -656,7 +656,7 @@ def worker_entry(
     # Lead a process group of its own, which the engines this worker starts
     # join. The coordinator kills the group when it terminates the worker or
     # finds it dead, so an engine that has stopped reading its input can't
-    # outlive the worker (#209). An engine's own child processes, as behind a
+    # outlive the worker. An engine's own child processes, as behind a
     # wrapper such as ``uv run``, can still outlive a game that ends
     # normally, since quit() kills only the process it started. Out of the
     # terminal's foreground group, the worker no longer gets Ctrl-C or a
@@ -685,7 +685,7 @@ def _cleanup_workers(
     Dropping them releases their ``Process`` objects, and with them the file
     descriptors each one keeps open. ``join()`` is called only once a worker
     has exited, so it returns at once. Joining live workers with a timeout
-    after every result cost about a second per worker per result (#187).
+    after every result cost about a second per worker per result.
 
     Args:
         workers: Worker processes whose games have finished.
@@ -821,7 +821,7 @@ async def run_sprt(config: RunConfig) -> None:
     # SIGTERM cancels the task, which triggers the same graceful shutdown path
     # as SIGINT (KeyboardInterrupt → CancelledError). So does SIGHUP. A
     # terminal that hangs up sends it to the runner's process group, which no
-    # longer holds the workers (#209), so without a handler the runner would
+    # longer holds the workers, so without a handler the runner would
     # die without its cleanup and leave every worker to play out its game. A
     # run started out ignoring SIGHUP, as under nohup, goes on ignoring it.
     loop = asyncio.get_running_loop()
@@ -894,7 +894,7 @@ async def _run_sprt_inner(
         _abort("Failed to resolve engines: an unexpected error, which the runner's log describes")
 
     # Load the opening book, in this run's order. Played in file order, every
-    # run would start on the same openings (#12).
+    # run would start on the same openings.
     seed = config.seed if config.seed is not None else secrets.randbelow(2**32)
     opening_pairs: list[OpeningPair] = []
     if config.book_path is not None:
@@ -930,7 +930,7 @@ async def _run_sprt_inner(
     # A game holds a slot from launch until its result is read. Its process
     # then moves to ``finished`` until it has exited and can be reaped. It may
     # still be shutting down when its result arrives, so freeing slots only on
-    # process exit, or waiting for the exit, stalls the run (#187).
+    # process exit, or waiting for the exit, stalls the run.
     running: dict[str, multiprocessing.Process] = {}
     finished: list[multiprocessing.Process] = []
     # Results read while checking for dead workers, handled before waiting again.
@@ -1077,7 +1077,7 @@ async def _run_sprt_inner(
             # start, is left out of the score, since it wasn't played. Scoring
             # it as a loss for the side that failed would hand the other side
             # wins whenever an engine is broken or the machine is overloaded.
-            # It's counted in ``errors`` instead, so it can't go unseen (#197).
+            # It's counted in ``errors`` instead, so it can't go unseen.
             if worker_result.error is not None:
                 errors += 1
                 consecutive_failures += 1
@@ -1357,7 +1357,7 @@ def _start_forkserver_ignoring_sighup() -> None:
     Both stay in the runner's process group, which a terminal that hangs up
     sends SIGHUP to, and neither handles it. With the forkserver gone, every
     worker would look dead to the coordinator, so a hangup the runner handles
-    (#209) could be reported as worker deaths, or end the run as a fatal
+    could be reported as worker deaths, or end the run as a fatal
     error, rather than as an interrupted run. A signal ignored at exec stays
     ignored, so the two keep ignoring it. The runner's own disposition is put
     back afterwards.

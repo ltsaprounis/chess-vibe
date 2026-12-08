@@ -191,7 +191,7 @@ class TestSPRTServiceMonitorTerminalStatus:
     async def test_clean_exit_without_complete_marks_failed(self, sprt_repo: MagicMock) -> None:
         """An exit of 0 without ``complete`` is still a failure.
 
-        The runner exits 1 after a fatal ``error`` (#188), but the status comes
+        The runner exits 1 after a fatal ``error``, but the status comes
         from the stream, not from the exit code.
         """
         running = self._running(

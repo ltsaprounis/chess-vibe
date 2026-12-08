@@ -367,7 +367,7 @@ class TestSyzygyAdjudication:
 
 
 class TestValidateSyzygyPath:
-    """Tests for validate_syzygy_path — fail-fast startup validation (issue #173).
+    """Tests for validate_syzygy_path — fail-fast startup validation.
 
     An explicitly-supplied ``--syzygy-path`` that is unusable must fail at
     startup rather than silently disabling tablebase adjudication for an

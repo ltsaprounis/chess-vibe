@@ -62,7 +62,7 @@ def _add_initial_position_book(root: Path) -> None:
     """Give a temporary repo root the book the CLI plays without ``--book``: the initial position.
 
     Runs from these roots then play every game from the initial position, as
-    they did before the CLI had a default book (#12). Some of their tests
+    they did before the CLI had a default book. Some of their tests
     rely on every game being the same, which the real book, shuffled for
     each run, would vary from run to run.
     """
@@ -535,7 +535,7 @@ def _session_is_empty(sid: int) -> bool:
     """Return True once no process is left in the session ``sid``.
 
     Each test starts the runner in a session of its own. Each worker leads a
-    process group of its own, which its engines join (#209), so the runner's
+    process group of its own, which its engines join, so the runner's
     group can empty while they run on, but they stay in its session.
     """
     return not _session_members(sid)
@@ -551,7 +551,7 @@ def _kill_session(sid: int) -> None:
 
 
 class TestSignalExit:
-    """The runner exits within seconds of SIGTERM or SIGINT, even mid-game (#198)."""
+    """The runner exits within seconds of SIGTERM or SIGINT, even mid-game."""
 
     @pytest.mark.parametrize("start_method", ["spawn", "fork", "forkserver"])
     @pytest.mark.parametrize(
@@ -763,7 +763,7 @@ def registry_repo(tmp_path: Path) -> tuple[Path, str, dict[str, str]]:
 
 
 class TestRepeatableBuilds:
-    """The real registry entry builds random-engine twice in one directory (#188).
+    """The real registry entry builds random-engine twice in one directory.
 
     Base and test are resolved one after the other. With the same engine on
     both sides they share a directory, so the second build runs over the venv
@@ -879,7 +879,7 @@ def _run_cli(
 
 
 class TestGamesThatCannotStart:
-    """A run whose engine can't start stops with exit 1, naming the engine (#197).
+    """A run whose engine can't start stops with exit 1, naming the engine.
 
     Every game fails, so at two workers the run stops after its first two
     games: each is reported, and then the fatal ``error`` comes last.
@@ -928,11 +928,11 @@ class TestGamesThatCannotStart:
 
 
 class TestSlowStartWithinTheDefaultLimit:
-    """#197's slowest engine, 11 s to answer ``uci``, now gets its game."""
+    """An engine that takes 11 s to answer ``uci`` now gets its game."""
 
     @pytest.mark.asyncio
     async def test_an_engine_slower_than_10_s_starts(self) -> None:
-        """Before #197 the handshake used the client's 10 s default, so this game failed."""
+        """When the handshake used the client's 10 s default, this game failed."""
         slow = shlex.join([sys.executable, str(_SCRIPTED_ENGINE), "--startup-delay-ms", "11000"])
         fast = shlex.join([sys.executable, str(_SCRIPTED_ENGINE)])
         task = WorkerTask(
@@ -957,7 +957,7 @@ class TestSlowStartWithinTheDefaultLimit:
 
 
 class TestGameLimitsThroughTheCLI:
-    """``--max-games`` and ``--no-early-stop`` through the real CLI (#189).
+    """``--max-games`` and ``--no-early-stop`` through the real CLI.
 
     Both sides run the same deterministic scripted engine, so every game is
     the same draw, and at bounds of [0, 200] the fifth draw accepts H0.
@@ -1040,7 +1040,7 @@ def default_book_root(tmp_path: Path) -> Path:
 
 
 class TestDefaultBookThroughTheCLI:
-    """Without ``--book``, the CLI plays the book at the default path in its seed's order (#12).
+    """Without ``--book``, the CLI plays the book at the default path in its seed's order.
 
     The run's first line records the seed.
     """
@@ -1149,7 +1149,7 @@ class TestDefaultBookThroughTheCLI:
 
 @pytest.fixture
 def hang_first_repo_root(tmp_path: Path) -> Path:
-    """Create a temporary repo root whose test engines hang in their first game (#209).
+    """Create a temporary repo root whose test engines hang in their first game.
 
     ``base-engine`` plays every game. Of the ``hangs`` engines, the first to
     start hangs at its first ``go``, reading nothing more, and the rest play
@@ -1200,7 +1200,7 @@ def _process_exists(pid: int) -> bool:
 
 
 class TestEnginesThatStopReading:
-    """No engine outlives its run, not even one that never reads its input again (#209).
+    """No engine outlives its run, not even one that never reads its input again.
 
     The first test engine hangs at its first ``go`` while the other worker
     plays on, until the run ends. A worker the coordinator terminates can't

@@ -247,7 +247,7 @@ class TestRunConfig:
         assert config.alpha == 0.05
         assert config.beta == 0.05
         # A run built in code plays from the initial position unless it's given
-        # a book: only the CLI defaults to one (#12).
+        # a book: only the CLI defaults to one.
         assert config.book_path is None
         assert config.seed is None
 
@@ -263,7 +263,7 @@ class TestRunConfig:
         assert config.concurrency == 4
 
     def test_runs_have_no_game_limit_by_default(self) -> None:
-        """Without a limit, a run plays until SPRT decides, as before #189."""
+        """Without a limit, a run plays until SPRT decides, as every run used to."""
         config = RunConfig(
             base="random-engine",
             test="test-engine",
@@ -279,7 +279,7 @@ class TestJSONLineFormatters:
     """Tests for JSON-lines output formatting."""
 
     def test_start_message(self) -> None:
-        """A run's first line, recording the seed for the order of its openings (#12)."""
+        """A run's first line, recording the seed for the order of its openings."""
         assert json.loads(format_start_message(seed=7)) == {"type": "start", "seed": 7}
 
     def test_game_result_message(self) -> None:
@@ -314,7 +314,7 @@ class TestJSONLineFormatters:
         assert parsed["llr"] == 1.5
 
     def test_complete_message(self) -> None:
-        """``complete`` carries the tallies and an Elo estimate from them (#189).
+        """``complete`` carries the tallies and an Elo estimate from them.
 
         30 wins, 10 losses and 60 draws are worth +70.4 Elo, between +28.7 and +114.3.
         """
@@ -574,7 +574,7 @@ class TestWorkerEntry:
     def test_worker_leads_its_own_process_group_before_playing(
         self, monkeypatch: pytest.MonkeyPatch, process_groups: _ProcessGroups
     ) -> None:
-        """The engines a worker starts join its group, for the coordinator to kill (#209).
+        """The engines a worker starts join its group, for the coordinator to kill.
 
         The worker leads the group before its game starts an engine. Out of the
         terminal's foreground group, it ignores SIGTTOU, which a terminal set to
@@ -699,8 +699,9 @@ class _Startup:
         unlaunchable: The engine's command can't be launched at all.
         hangs: The engine never answers ``uci``, whatever the limit.
         error: An exception ``uci`` raises instead of answering.
-        quit_raises: ``quit`` raises, as nothing in the real client is known
-            to since #209, so that the guard around it is what's tested.
+        quit_raises: ``quit`` raises, so that the guard around it is what's
+            tested. The real client no longer does: it kills an engine it
+            can't tell to quit instead.
         quit_hangs: ``quit`` never returns.
     """
 
@@ -811,7 +812,7 @@ async def _start_game(
 
 
 class TestEngineStartup:
-    """A game whose engine can't start fails with an error naming that engine (#197).
+    """A game whose engine can't start fails with an error naming that engine.
 
     Each engine has the task's ``handshake_timeout_ms`` to answer ``uci``, and
     then the same again to answer ``isready``.
@@ -896,7 +897,7 @@ class TestEngineStartup:
     async def test_an_engine_within_a_raised_limit_starts(
         self, monkeypatch: pytest.MonkeyPatch, slow: _Startup, limit_ms: int
     ) -> None:
-        """#197's engine took 11 s to answer ``uci``. With a 20 s limit, its game is played.
+        """An engine that takes 11 s to answer ``uci`` gets its game with a 20 s limit.
 
         A limit can also be raised past the 30 s default.
         """
@@ -994,7 +995,7 @@ class TestEngineStartup:
         """Should ``quit()`` raise, the game's result still comes back.
 
         The real client kills an engine it can't tell to quit rather than
-        raise (#209), so this guards against anything else. The other engine
+        raise, so this guards against anything else. The other engine
         is still told to quit, and a warning with the traceback names the
         engine.
         """
@@ -1060,7 +1061,7 @@ class TestCleanupWorkers:
     A worker that has delivered its result may still be shutting down, and
     one still playing can take minutes. Joining either with a timeout made
     the coordinator wait about a second per running worker after every
-    result (#187), so only workers that have already exited are joined.
+    result, so only workers that have already exited are joined.
     """
 
     def test_running_worker_is_kept_without_joining(self) -> None:
@@ -1927,7 +1928,7 @@ class TestDeadWorkerErrorReporting:
 
 
 class TestWorkerGroupsAreKilled:
-    """Each worker's engines are in its process group, which the coordinator kills (#209).
+    """Each worker's engines are in its process group, which the coordinator kills.
 
     An engine that never reads its input again would otherwise outlive its
     worker. The fakes' pids stand for their groups, and the autouse
@@ -2057,7 +2058,7 @@ class TestWorkerGroupsAreKilled:
 
 
 class TestHangup:
-    """SIGHUP cancels a run as SIGTERM does, unless the run started out ignoring it (#209).
+    """SIGHUP cancels a run as SIGTERM does, unless the run started out ignoring it.
 
     A terminal that hangs up sends SIGHUP to its foreground process group,
     which no longer holds the workers. Without a handler, the runner would die
@@ -2193,7 +2194,7 @@ class TestHangup:
 
 
 class TestFailedGames:
-    """A game with an error result isn't scored, but is counted in ``errors`` (#197).
+    """A game with an error result isn't scored, but is counted in ``errors``.
 
     The scripted workers' failed games carry the error ``engine failed to
     start``. ``concurrency`` failed games in a row, with no scored game
@@ -2639,7 +2640,7 @@ class TestQueueExceptionHandling:
 
 
 class TestSetupFailuresAreFatal:
-    """A run that can't resolve its engines or load its book is a fatal stop (#188)."""
+    """A run that can't resolve its engines or load its book is a fatal stop."""
 
     @pytest.mark.asyncio
     async def test_engine_build_failure_is_fatal(
@@ -2697,7 +2698,7 @@ class TestSetupFailuresAreFatal:
         The real loader runs, so all of its errors are covered: a missing
         file (``FileNotFoundError``), an unsupported suffix, and a book with
         no positions (``ValueError``). The run used to fall back to the
-        initial position for that last one (#12). The workers would deliver
+        initial position for that last one. The workers would deliver
         games, so a run that carried on without its book would print results
         too.
         """
@@ -2750,7 +2751,7 @@ class TestSetupFailuresAreFatal:
 
 
 # ---------------------------------------------------------------------------
-# Coordinator slots: results free slots, and nothing waits on a worker (#187)
+# Coordinator slots: results free slots, and nothing waits on a worker
 # ---------------------------------------------------------------------------
 
 _REAL_QUEUE = multiprocessing.Queue
@@ -2803,7 +2804,7 @@ async def _run_to_fatal_stop(
     """Run ``run_sprt``, which must stop on a fatal error, and return its messages.
 
     The run must raise ``RunAbortedError`` within ``limit_s``, and its last
-    line must be the ``error`` carrying the exception's message (#188).
+    line must be the ``error`` carrying the exception's message.
     """
     with pytest.raises(RunAbortedError) as exc_info:
         await _run_within(config, limit_s, monkeypatch)
@@ -3193,7 +3194,7 @@ class TestDrainResults:
 
 
 class TestCoordinatorSlots:
-    """A delivered result frees its slot at once, and no result waits on a worker (#187)."""
+    """A delivered result frees its slot at once, and no result waits on a worker."""
 
     @pytest.mark.asyncio
     async def test_delivered_workers_free_their_slots_before_exiting(
@@ -3322,7 +3323,7 @@ _NO_TERMINATIONS = {reason.value: 0 for reason in TerminationReason}
 
 
 class TestGameLimits:
-    """``max_games`` ends a run at N scored games, and ``early_stop=False`` plays all N (#189).
+    """``max_games`` ends a run at N scored games, and ``early_stop=False`` plays all N.
 
     N counts scored games. A failed game or a dead worker frees its slot, and
     another game takes its place. A decision before N still ends the run
@@ -3504,7 +3505,7 @@ class TestGameLimits:
         capsys: pytest.CaptureFixture[str],
         early_stop: bool,
     ) -> None:
-        """Failed games are replaced, so #197's limit ends a run whose engine can't start."""
+        """Failed games are replaced, so failures in a row end a run whose engine can't start."""
         _ScriptedFakeProcess.reset([], default="error")
         _patch_engines(monkeypatch, _ScriptedFakeProcess)
         config = self._config(concurrency=3, max_games=5, early_stop=early_stop)
@@ -3524,7 +3525,7 @@ class TestGameLimits:
         capsys: pytest.CaptureFixture[str],
         early_stop: bool,
     ) -> None:
-        """Dead workers are replaced too, so #205's limit is what ends a run whose workers die."""
+        """Dead workers are replaced too, so deaths in a row end a run whose workers die."""
         _ScriptedFakeProcess.reset([], default="die")
         _patch_engines(monkeypatch, _ScriptedFakeProcess)
         monkeypatch.setattr(_QUEUE_TIMEOUT_SECONDS, 0.05)
@@ -3916,7 +3917,7 @@ _BOOK_FENS = [
 
 
 class TestOpeningOrder:
-    """A run plays its book in an order a seed fixes, and its first line records the seed (#12).
+    """A run plays its book in an order a seed fixes, and its first line records the seed.
 
     In file order, every run would start on the same openings. A position's
     two games, one with each colour, stay together. Each run plays exactly
@@ -4013,9 +4014,9 @@ class TestOpeningOrder:
     ) -> None:
         """Each run picks its own seed, and plays the order its recorded seed gives.
 
-        Each seed is drawn from 2**32 values, so the hundreds of runs in #190's
-        loop rarely share an order. Five runs with five different seeds also rule
-        out a seed that doesn't change.
+        Each seed is drawn from 2**32 values, so the hundreds of runs in the
+        autoresearch loop rarely share an order. Five runs with five different
+        seeds also rule out a seed that doesn't change.
         """
         real_randbelow = secrets.randbelow
         draws: list[int] = []
@@ -4205,7 +4206,7 @@ class TestMainSyzygyPathWiring:
     """main()-level tests proving --syzygy-path reaches AdjudicationConfig.
 
     A parser-level test alone only proves argparse works — the actual bug
-    in issue #173 was the missing kwarg in main()'s AdjudicationConfig(...)
+    was the missing kwarg in main()'s AdjudicationConfig(...)
     call, which parser tests cannot see. These tests patch run_sprt itself
     and inspect the RunConfig it is handed instead of executing the game
     loop.
@@ -4264,7 +4265,7 @@ class TestMainSyzygyPathWiring:
 
 
 class TestSyzygyPathValidationCLI:
-    """main()-level fail-fast validation of --syzygy-path (issue #173, part B).
+    """main()-level fail-fast validation of --syzygy-path.
 
     An explicitly-supplied path that is unusable must fail before any game
     runs, on the same channel (JSON error line on stdout) and with the same
@@ -4397,7 +4398,7 @@ class TestMainTimeLimitWiring:
 
 
 class TestGameLimitFlagsCLI:
-    """Parser-level tests for --max-games and --no-early-stop (#189)."""
+    """Parser-level tests for --max-games and --no-early-stop."""
 
     def test_defaults(self) -> None:
         args = build_parser().parse_args(_RUN_ARGV)
@@ -4411,7 +4412,7 @@ class TestGameLimitFlagsCLI:
 
 
 class TestMainGameLimits:
-    """main() hands the game limits to RunConfig, and refuses ones that can't work (#189).
+    """main() hands the game limits to RunConfig, and refuses ones that can't work.
 
     A run that never stops early needs a limit, or it would never stop.
     """
@@ -4484,7 +4485,7 @@ class TestMainGameLimits:
 
 
 class TestMainBookAndSeed:
-    """main() plays the default book without ``--book``, and hands ``--seed`` to RunConfig (#12).
+    """main() plays the default book without ``--book``, and hands ``--seed`` to RunConfig.
 
     Without a book, every game would start from the initial position, so a
     deterministic engine would replay the same game.
@@ -4564,7 +4565,7 @@ class TestMainStartMethod:
     only chooses when nothing else has, and only where forkserver exists.
     When it chooses, it starts the forkserver itself, with SIGHUP ignored, so
     that the forkserver and its resource tracker outlive a terminal's hangup
-    and the runner can clean up after it (#209).
+    and the runner can clean up after it.
     """
 
     @staticmethod
@@ -4682,7 +4683,7 @@ class TestMainStartMethod:
 
 
 class TestMainExitCodes:
-    """main() exits 1 after a fatal stop and keeps its other exit codes (#188).
+    """main() exits 1 after a fatal stop and keeps its other exit codes.
 
     A caller that checks the exit code must not take a run that stopped on a
     fatal error for a finished test. A fatal stop has already printed its
@@ -5333,7 +5334,7 @@ class TestTerminateAllWorkers:
     def test_kills_each_workers_group_once_the_worker_has_exited(
         self, process_groups: _ProcessGroups
     ) -> None:
-        """A worker's engines are in its group and can outlive it, so the group is killed (#209).
+        """A worker's engines are in its group and can outlive it, so the group is killed.
 
         It's killed after the worker has exited, when the worker can no longer
         start an engine.
