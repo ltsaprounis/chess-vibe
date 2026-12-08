@@ -39,8 +39,19 @@ Scope and boundaries:
 - Concurrency is multiprocessing for games + asyncio for UCI I/O
   inside each worker; keep failures isolated per worker. All clock
   accounting uses `time.monotonic_ns()` deadlines — never wall
-  clock. Subprocesses and worktrees are always cleaned up on every
-  exit path (including SIGINT/SIGTERM).
+  clock. Subprocesses are cleaned up on every exit path (including
+  SIGINT/SIGTERM), but for git calls and builds: a stop sends a build
+  in a worktree the run removes SIGTERM, then SIGKILL, in a process
+  group a process of the run's holds, before the worktree goes, and
+  leaves any other build unsignalled.
+  Each run
+  checks commits out, by full SHA, in new directories of its own
+  under `.worktrees/`, removes exactly those however it ends, and
+  never reuses or touches one it didn't make, so two runs at one
+  commit work. A run killed hard (SIGKILL) can leave its own behind,
+  which no later run uses. Engine-resolution error lines hold no
+  paths, shell commands or git's words beyond the commit names given;
+  details go to the log.
 - New dependencies need an exact `==` pin in
   `sprt-runner/pyproject.toml` (lockfiles are gitignored).
 
