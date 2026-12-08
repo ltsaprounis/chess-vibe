@@ -19,7 +19,9 @@ started ignoring stays ignored, as SIGHUP does under nohup and SIGINT does
 for a script's background job. If the lab dies instead, the next command
 records it (see :mod:`lab.pending`), once any runner the lab left running has
 stopped: each runner holds the lab's lock until it exits (see
-:mod:`lab.lock`). ``lab init`` finishes writing lab/main first.
+:mod:`lab.lock`). ``lab init`` holds those signals from its dry runs until
+lab/main is written: one before the write stops it, and one during the write
+lets the write finish first.
 """
 
 from __future__ import annotations

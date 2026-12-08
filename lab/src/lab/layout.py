@@ -34,7 +34,9 @@ REJECTED_PREFIX = "refs/lab/rejected/"
 # The newest commit the lab recorded on lab/main, moved in the same transaction
 # as lab/main every time. lab/main must be exactly there: a lab/main moved by
 # hand, back past a record or forward onto a commit the lab didn't make, is
-# refused until it's put back.
+# refused until it's put back. The one exception is lab/main moved by hand onto
+# the record refs/lab/pending holds, which the next command finishes recording.
+# This ref moved back alone is refused too, until it's moved forward again.
 RECORDED_REF = "refs/lab/recorded"
 
 # Where an attempt or anchor run keeps, from its first run until it records
@@ -42,7 +44,7 @@ RECORDED_REF = "refs/lab/recorded"
 # killed or crashes first, the next command records it from there.
 PENDING_REF = "refs/lab/pending"
 
-# Where the runner checks out each ENGINE:COMMIT it builds, as
-# ``.worktrees/<commit>`` under the repository root. It reuses one that's
-# already there, whatever it holds, and removes it at the end of the run.
+# Where the runner checks out each ENGINE:COMMIT it builds: a new directory
+# of the run's own under ``.worktrees`` at the repository root, which it
+# removes when the run ends. It never uses or touches anything else there.
 RUNNER_WORKTREES = ".worktrees"

@@ -16,8 +16,9 @@ nothing has played.
 
 A ref still there means the command never got that far, or is still
 running. The next ``lab attempt`` or ``lab anchor`` records it before
-anything else, by moving lab/main to that commit, and ``lab report`` warns
-while it's there.
+anything else, by moving lab/main to that commit, or finishes recording it
+if lab/main was moved onto it by hand, and ``lab report`` warns while it's
+there.
 """
 
 from __future__ import annotations
@@ -26,16 +27,21 @@ import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from lab.git import GitError, RefUpdate, Repo
+from lab.git import GitError, NotAFileError, RefUpdate, Repo
 from lab.layout import LAB_MAIN, LAB_MAIN_BRANCH, PENDING_REF, RECORDED_REF
 from lab.ledger import LEDGER_PATH, AttemptEntry, Entry, Ledger, LedgerError
 from lab.preflight import (
+    LOCK_ADVICE,
+    REFLOG_COMMAND,
     lab_tip_problem,
-    recorded_problem,
+    moved_problem,
+    records_since,
     require_engine_only,
     require_identity,
     require_lab_main,
     require_not_checked_out,
+    require_plain_lab_refs,
+    require_recorded,
 )
 from lab.refusal import Refused
 from lab.verdict import UNRECORDED
@@ -110,24 +116,32 @@ def look_at_pending(git: Repo, recorded: str) -> Pending | None:
 
     The lab writes it on its last record, refs/lab/recorded, and nothing moves
     that ref while it's there, so a record that doesn't build on it isn't the
-    lab's current one.
+    lab's current one. A symbolic ref, which the lab never writes, counts
+    even if it points at nothing, which git otherwise ignores.
+
+    Raises:
+        GitError: If git fails while it reads the record.
     """
-    commit = git.ref(PENDING_REF)
-    if commit is None:
-        return None
     if git.is_symbolic(PENDING_REF):
         problem = (
             "it's a symbolic ref, which the lab never writes: delete it with "
             f"`git symbolic-ref --delete {PENDING_REF}`"
         )
-        return Pending(commit, None, False, problem, symbolic=True)
+        return Pending(git.ref(PENDING_REF) or "", None, False, problem, symbolic=True)
+    commit = git.ref(PENDING_REF)
+    if commit is None:
+        return None
     if commit == recorded:
         return Pending(commit, None, True, None)
+    if git.commit(commit) is None:
+        return Pending(commit, None, False, "it names no commit in this repository")
+    # A git command that fails isn't a record that's wrong: that's left to raise,
+    # so a record that counts is never advised aside.
     try:
         ledger = Ledger.parse(git.read_file(commit, LEDGER_PATH) or "")
         parents = git.parents(commit)
         shape = lab_tip_problem(git, commit, ledger)
-    except (GitError, LedgerError) as e:
+    except (NotAFileError, LedgerError) as e:
         return Pending(commit, None, False, f"it can't be read: {e}")
     entry = ledger.entries[-1] if ledger.entries else None
     if parents != [recorded]:
@@ -148,19 +162,13 @@ def _what(pending: Pending) -> str:
 def _not_the_labs(pending: Pending) -> Refused:
     """A refusal for a refs/lab/pending the lab didn't write, or that no longer fits."""
     assert pending.problem is not None
-    advice = (
-        ""
-        if pending.symbolic
-        else (
-            ": something other than the lab wrote it, or it's left from an earlier "
-            "lab/main. Look at it, then move it aside, with any refs/lab/rejected/<id> "
-            "written with it"
-        )
-    )
+    if pending.symbolic:
+        return Refused("pending", f"{PENDING_REF} can't be recorded: {pending.problem}")
     return Refused(
         "pending",
-        f"{PENDING_REF} ({pending.commit[:12]}) holds {_what(pending)}, but {pending.problem}"
-        f"{advice}",
+        f"{PENDING_REF} ({pending.commit[:12]}) holds {_what(pending)}, but {pending.problem}: "
+        "something other than the lab wrote it, or it's left from an earlier lab/main. Look at "
+        "it, then move it aside, with any refs/lab/rejected/<id> written with it",
     )
 
 
@@ -172,9 +180,50 @@ def _update(git: Repo, pending: Pending, updates: list[RefUpdate], message: str)
         raise Refused(
             "pending",
             f"{PENDING_REF} ({pending.commit[:12]}) holds {_what(pending)}, but it couldn't be "
-            f"recorded: {e}; the record itself is fine, so if git names a lock file, remove "
-            "it once no git command is running, and run the command again",
+            f"recorded: {e}; the record itself is fine: {LOCK_ADVICE}, and run the command again",
         ) from e
+
+
+def _moved(git: Repo, tip: str, recorded: str, pending: Pending | None) -> Refused:
+    """The refusal for a lab/main that isn't at the lab's last record, refs/lab/recorded."""
+    try:
+        problem, ahead = moved_problem(git, tip, recorded)
+    except GitError as e:
+        # Without an answer, either command could drop records: give neither.
+        return Refused(
+            "tip",
+            f"{LAB_MAIN_BRANCH} is at {tip[:12]}, but {RECORDED_REF}, the lab's last record, is at "
+            f"{recorded[:12]}, and git failed as the lab looked at how they differ: {e}. "
+            "Nothing was changed: run the command again",
+        )
+    if ahead:
+        # Moving lab/main back would drop those records, played runs included.
+        waiting = look_at_pending(git, tip)
+        then = (
+            f" Then the next command records what {PENDING_REF} holds."
+            if waiting is not None and waiting.problem is None and not waiting.done
+            else ""
+        )
+        return Refused(
+            "tip",
+            f"{problem}. Once `{REFLOG_COMMAND}` shows the lab moved {LAB_MAIN_BRANCH} to them, "
+            f"move the ref forward (`git update-ref {RECORDED_REF} {tip} {recorded}`). If it shows "
+            f"they weren't the lab's, move {LAB_MAIN_BRANCH} back to the ref instead, keeping "
+            f"them on a branch of their own first if you want them.{then}",
+        )
+    if pending is None or pending.problem is not None:
+        then = ""
+    elif pending.done:
+        then = f" Then the next command clears {PENDING_REF}, which points at that record already."
+    else:
+        then = f" Then the next command records what {PENDING_REF} holds."
+    return Refused(
+        "tip",
+        f"{problem}. Keep what's there on a branch of its own first if you want it "
+        f"(`git branch <name> {tip}`), then move it back (`git update-ref "
+        f"refs/heads/{LAB_MAIN_BRANCH} {recorded} {tip}`): a commit made on it since isn't the "
+        f"lab's, and an engine change in one can come in as a candidate for `lab attempt`.{then}",
+    )
 
 
 def recover_pending(git: Repo) -> tuple[str, Entry | None]:
@@ -182,36 +231,42 @@ def recover_pending(git: Repo) -> tuple[str, Entry | None]:
 
     lab/main must be at the lab's last record, refs/lab/recorded, unless it
     was moved by hand onto the pending record itself, which this finishes.
+    That comes before what lab/main holds: moving it back undoes a move by
+    hand and keeps the ledger.
 
     Returns:
         lab/main's tip, and the entry recorded from refs/lab/pending, or None.
 
     Raises:
-        Refused: If git has no identity, lab/main is missing, checked out,
-            holds more than the engine and its ledger or isn't at the lab's
-            last record, or refs/lab/pending can't be recorded.
+        Refused: If git has no identity, lab/main is missing, symbolic or
+            checked out, isn't at the lab's last record or holds more than
+            the engine and its ledger, refs/lab/recorded is missing or
+            symbolic, or refs/lab/pending can't be recorded.
     """
     require_identity(git)
     tip = require_lab_main(git)
+    require_plain_lab_refs(git)
     require_not_checked_out(git)
-    require_engine_only(git, tip)
-    recorded = git.ref(RECORDED_REF)
-    moved = recorded_problem(git, tip)
-    if recorded is None:
-        assert moved is not None
-        raise Refused(
-            "tip",
-            f"{moved}. Start lab/main with `lab init`, or put {RECORDED_REF} back at the "
-            "lab's last record",
-        )
+    recorded = require_recorded(git)
     pending = look_at_pending(git, recorded)
-    if pending is not None and pending.problem is not None:
+    onto = (
+        pending is not None
+        and pending.problem is None
+        and not pending.done
+        and tip == pending.commit
+    )
+    if tip != recorded and not onto:
+        raise _moved(git, tip, recorded, pending)
+    require_engine_only(git, tip)
+    if pending is None:
+        return tip, None
+    if pending.problem is not None:
         raise _not_the_labs(pending)
-    if pending is not None and pending.done:
-        if tip == recorded:
-            _update(git, pending, [RefUpdate(PENDING_REF, None, pending.commit)], "lab: clear it")
-            return tip, None
-    elif pending is not None and tip == pending.commit:
+    if pending.done:
+        _update(git, pending, [RefUpdate(PENDING_REF, None, pending.commit)], "lab: clear it")
+        return tip, None
+    assert pending.entry is not None
+    if onto:
         # lab/main was moved onto the record by hand: finish recording it.
         _update(
             git,
@@ -222,25 +277,7 @@ def recover_pending(git: Repo) -> tuple[str, Entry | None]:
             ],
             "lab: finish recording it",
         )
-        return tip, None
-    if moved is not None:
-        if pending is None:
-            waiting = ""
-        elif pending.done:
-            waiting = (
-                f" Then the next command clears {PENDING_REF}, which points at that record already."
-            )
-        else:
-            waiting = f" Then the next command records what {PENDING_REF} holds."
-        raise Refused(
-            "tip",
-            f"{moved}. Move it back (`git update-ref refs/heads/{LAB_MAIN_BRANCH} {recorded} "
-            f"{tip}`): a commit made on it since isn't the lab's, and an engine change in one "
-            f"can come in as a candidate for `lab attempt`.{waiting}",
-        )
-    if pending is None:
-        return tip, None
-    assert pending.entry is not None
+        return tip, pending.entry
     _update(
         git,
         pending,
@@ -270,6 +307,15 @@ def recorded_first(entry: Entry | None) -> str:
     )
 
 
+def last_record(git: Repo, tip: str, recorded: str) -> str:
+    """The lab's last record, for judging refs/lab/pending by.
+
+    That's refs/lab/recorded, unless the ref was moved back alone, behind
+    records of the lab's own on lab/main: then it's lab/main's tip.
+    """
+    return tip if tip != recorded and records_since(git, recorded, tip) else recorded
+
+
 def moved_onto_pending(git: Repo, tip: str) -> bool:
     """Whether lab/main was moved by hand onto a record the next command finishes recording.
 
@@ -292,10 +338,23 @@ def pending_warning(git: Repo, tip: str) -> str | None:
     """A sentence for ``lab report`` while refs/lab/pending holds something, or None."""
     recorded = git.ref(RECORDED_REF)
     if recorded is None:
-        return None
-    pending = look_at_pending(git, recorded)
+        if git.ref(PENDING_REF) is None and not git.is_symbolic(PENDING_REF):
+            return None
+        return (
+            f"{PENDING_REF} holds the record of a lab command as failed, which lab attempt and "
+            f"lab anchor can record only once {RECORDED_REF} is back."
+        )
+    # lab/main moved onto the pending record is ahead of the ref too, but by
+    # the one record the next command finishes.
+    last = recorded if moved_onto_pending(git, tip) else last_record(git, tip, recorded)
+    pending = look_at_pending(git, last)
     if pending is None:
         return None
+    if pending.symbolic:
+        return (
+            f"{PENDING_REF} is a symbolic ref, which the lab never writes: lab attempt and lab "
+            f"anchor refuse it until it's deleted (`git symbolic-ref --delete {PENDING_REF}`)."
+        )
     if pending.done and tip == pending.commit:
         return (
             f"{PENDING_REF} points at {LAB_MAIN_BRANCH}'s tip, which already records it: the "
@@ -318,8 +377,15 @@ def pending_warning(git: Repo, tip: str) -> str | None:
             f"{LAB_MAIN_BRANCH} was moved onto {PENDING_REF}'s record of {what} by hand: the "
             "next lab attempt or lab anchor finishes recording it."
         )
+    # A move by hand is refused first, and has to be undone.
+    if tip == recorded:
+        when = ""
+    elif last == tip:
+        when = f"once {RECORDED_REF} is moved forward, "
+    else:
+        when = f"once {LAB_MAIN_BRANCH} is back at the lab's last record, "
     return (
         f"{PENDING_REF} holds the record of {what} as failed: either it's still running, or "
-        f"it stopped before it recorded how it ended, and the next lab attempt or lab anchor "
-        f"puts it on {LAB_MAIN_BRANCH}."
+        f"it stopped before it recorded how it ended, and {when}the next lab attempt or lab "
+        f"anchor puts it on {LAB_MAIN_BRANCH}."
     )

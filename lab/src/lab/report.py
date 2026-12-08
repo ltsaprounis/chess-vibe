@@ -7,10 +7,12 @@ Machine hours are wall-clock hours from each command's start to its record,
 since the lab runs one command at a time and each keeps the machine busy.
 
 It ends with warnings about what could make those results mislead: lab/main
-holding more than the engine and its ledger, or a tip the lab didn't make; a
-record a command left in ``refs/lab/pending``, not yet on lab/main; an engine
-in the checkout that has never been on lab/main; and the harness, the book or
-the config changing between two entries.
+or ``refs/lab/recorded`` as a symbolic ref; lab/main holding more than the
+engine and its ledger, a tip the lab didn't make, or one that isn't the
+lab's last record; a ``refs/lab/rejected/<id>`` the ledger hasn't reached; a
+record a command left in ``refs/lab/pending``, not yet on lab/main; an
+engine in the checkout that has never been on lab/main; and the harness, the
+book or the config changing between two entries.
 
 The layout is fixed, so the researcher agent can read it as reliably as a
 person.
@@ -24,16 +26,18 @@ from itertools import pairwise
 
 from lab.elo import describe_elo
 from lab.git import Repo
-from lab.layout import ENGINE_DIR, HARNESS_PATHS, LAB_MAIN_BRANCH
+from lab.layout import ENGINE_DIR, HARNESS_PATHS, LAB_MAIN_BRANCH, RECORDED_REF, REJECTED_PREFIX
 from lab.ledger import LEDGER_PATH, AnchorEntry, AttemptEntry, Ledger, StageRecord
-from lab.pending import moved_onto_pending, pending_warning
+from lab.pending import last_record, look_at_pending, moved_onto_pending, pending_warning
 from lab.preflight import (
     lab_main_extras,
     lab_tip_problem,
     list_paths,
     read_ledger,
     recorded_problem,
+    rejected_ahead_problem,
     require_lab_main,
+    symbolic_lab_ref,
 )
 
 VERDICTS = ("accepted", "rejected", "failed")
@@ -240,6 +244,31 @@ def _judging_changes(git: Repo, ledger: Ledger) -> list[str]:
     return found
 
 
+def _rejected_ahead(git: Repo, tip: str, ledger: Ledger) -> str | None:
+    """A warning for rejected refs the ledger hasn't reached, but a waiting attempt's own.
+
+    An attempt writes its ``refs/lab/rejected/<id>`` with refs/lab/pending,
+    so while it runs, or waits to be recorded, its ref is ahead of the ledger.
+    """
+    recorded = git.ref(RECORDED_REF)
+    last = None if recorded is None else last_record(git, tip, recorded)
+    waiting = None if last is None else look_at_pending(git, last)
+    allowed = (
+        [f"{REJECTED_PREFIX}{waiting.entry.id}"]
+        if waiting is not None
+        and waiting.problem is None
+        and isinstance(waiting.entry, AttemptEntry)
+        else []
+    )
+    problem = rejected_ahead_problem(git, ledger, allowed)
+    if problem is None:
+        return None
+    return (
+        f"{problem}: most likely {LAB_MAIN_BRANCH} and {RECORDED_REF} were both moved back past "
+        "that attempt's record. lab attempt and lab anchor refuse it."
+    )
+
+
 def warnings(git: Repo, tip: str, ledger: Ledger) -> list[str]:
     """What could make the results on lab/main mislead, one sentence each.
 
@@ -252,12 +281,18 @@ def warnings(git: Repo, tip: str, ledger: Ledger) -> list[str]:
         The warnings, or none.
     """
     found: list[str] = []
+    symbolic = symbolic_lab_ref(git)
+    if symbolic is not None:
+        found.append(f"{symbolic}. lab attempt and lab anchor refuse it.")
     extras = lab_main_extras(git, tip)
     if extras:
         found.append(
             f"{LAB_MAIN_BRANCH} holds files besides {ENGINE_DIR}/ and {LEDGER_PATH}: "
             f"{list_paths(extras)}. lab attempt and lab anchor refuse it."
         )
+    ahead = _rejected_ahead(git, tip, ledger)
+    if ahead is not None:
+        found.append(ahead)
     moved = recorded_problem(git, tip)
     # Moved by hand onto refs/lab/pending's record, which the next command
     # finishes recording, as the pending warning below says.

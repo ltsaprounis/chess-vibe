@@ -31,12 +31,12 @@ Scope and boundaries:
   `lab/src/lab/runs.py`, which runs every SPRT and match of
   `lab attempt` and `lab anchor` — never change either unless the
   task explicitly asks; report the needed contract change instead.
-  So is the path each `ENGINE:COMMIT` is built in,
-  `.worktrees/<commit>` at the repository root: the lab refuses to
-  start a run while something is at it for a commit it hands you,
-  as you'd reuse whatever has a `.git` entry there, through a
-  symlink too, delete a directory without one, and fail on
-  anything else.
+  So is where you check commits out: new directories of your own
+  under `.worktrees/` at the repository root, with nothing else
+  there touched. The lab refuses to start a run while `.worktrees`
+  is a symlink, isn't a directory, can't be written in, or holds uv
+  settings, and its README has people keep their own worktrees
+  there.
   stdout is protocol; logs and noise go to stderr.
 - The lab hands every runner it starts the open file of its lock, as
   an inherited descriptor, so the lock is held until the runner
@@ -44,12 +44,13 @@ Scope and boundaries:
   stdout and stderr open, and don't pass them on to a process that
   can outlive the runner: a process that kept one would hold the
   lab's lock after the runner had gone. Today none of the processes
-  the runner starts keeps one. Builds, git and engines start through
-  asyncio's subprocesses, whose `close_fds=True` default leaves them
-  out. The forkserver and the resource tracker start with only their
-  own descriptors, and workers fork from the forkserver. The fork
-  start method, Linux's default before Python 3.14, would copy the
-  lock into every worker.
+  the runner starts keeps one. Builds, git, engines and the process
+  that holds a build's process group start through asyncio's
+  subprocesses, whose `close_fds=True` default leaves them out. The
+  forkserver and the resource tracker start with only their own
+  descriptors, and workers fork from the forkserver. The fork start
+  method, Linux's default before Python 3.14, would copy the lock
+  into every worker.
 - Engines are opaque UCI subprocesses driven via
   `shared.uci_client`; never import engine code. Game artifacts
   (PGN + eval JSON) are written only into the `--output-dir` the
@@ -59,8 +60,19 @@ Scope and boundaries:
 - Concurrency is multiprocessing for games + asyncio for UCI I/O
   inside each worker; keep failures isolated per worker. All clock
   accounting uses `time.monotonic_ns()` deadlines — never wall
-  clock. Subprocesses and worktrees are always cleaned up on every
-  exit path (including SIGINT/SIGTERM).
+  clock. Subprocesses are cleaned up on every exit path (including
+  SIGINT/SIGTERM), but for git calls and builds: a stop sends a build
+  in a worktree the run removes SIGTERM, then SIGKILL, in a process
+  group a process of the run's holds, before the worktree goes, and
+  leaves any other build unsignalled.
+  Each run
+  checks commits out, by full SHA, in new directories of its own
+  under `.worktrees/`, removes exactly those however it ends, and
+  never reuses or touches one it didn't make, so two runs at one
+  commit work. A run killed hard (SIGKILL) can leave its own behind,
+  which no later run uses. Engine-resolution error lines hold no
+  paths, shell commands or git's words beyond the commit names given;
+  details go to the log.
 - New dependencies need an exact `==` pin in
   `sprt-runner/pyproject.toml` (lockfiles are gitignored).
 

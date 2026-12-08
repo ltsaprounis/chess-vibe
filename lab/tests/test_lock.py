@@ -21,8 +21,10 @@ def test_a_second_command_is_refused_while_the_first_runs(tmp_path: Path) -> Non
         pass
 
     assert caught.value.check == "busy"
-    assert f"pid {os.getpid()}" in caught.value.message
-    assert "runner it started" not in caught.value.message
+    assert caught.value.message == (
+        f"another lab command is running in this repository (pid {os.getpid()}): "
+        "wait for it to finish"
+    )
     assert (tmp_path / LOCK_NAME).exists()
 
 
@@ -69,11 +71,13 @@ def test_a_second_command_is_told_about_the_runner(tmp_path: Path) -> None:
         with pytest.raises(Refused) as caught, exclusive(tmp_path):
             pass
 
-    message = caught.value.message
     assert caught.value.check == "busy"
-    assert f"pid {os.getpid()}" in message
-    assert f"runner it started (pid {FAKE_PID})" in message
-    assert "killed" in message
+    assert caught.value.message == (
+        f"another lab command is running in this repository (pid {os.getpid()}), with the "
+        f"runner it started (pid {FAKE_PID}): wait for it to finish. If that command was "
+        "killed, its runner holds the lock until it stops by itself, at its next line of "
+        "output, usually within a game"
+    )
 
 
 def test_hands_out_the_locked_file(tmp_path: Path) -> None:

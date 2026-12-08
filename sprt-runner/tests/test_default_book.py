@@ -1,4 +1,4 @@
-"""Tests for the vendored default opening book, which the CLI plays from without ``--book`` (#12).
+"""Tests for the vendored default opening book, which the CLI plays from without ``--book``.
 
 These read the real file, so they fail if it's edited, truncated or lost.
 """
@@ -23,7 +23,7 @@ _BOOK = Path(__file__).resolve().parents[2] / DEFAULT_BOOK
 _UPSTREAM_SRI = "3KqrVhD252BCXrqwqVmFeYnLRp+ckuubLFo+9OFLic3iTuzrfV563rNMUB+vovpz"
 
 # Enough positions for the longest planned run to repeat none: the 90th
-# percentile of [0,5] runs on a patch worth nothing is 32,955 games (#189),
+# percentile of [0,5] runs on a patch worth nothing is 32,955 games in simulation,
 # and each position gives two.
 _MIN_POSITIONS = 16_500
 

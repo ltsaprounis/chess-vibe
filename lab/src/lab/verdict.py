@@ -36,8 +36,8 @@ INTERRUPTED = "interrupted"
 HARNESS_CHANGED = "harness_changed"
 UNEXPECTED_RESULT = "unexpected_result"
 
-# Why a run stopped: something turned up in the runner's way where it checks
-# the next commit out (see :func:`lab.preflight.runner_worktree_problem`).
+# Why a run stopped: .worktrees wouldn't have done for the runner's worktrees
+# for the next one (see :func:`lab.preflight.worktrees_folder_problem`).
 WORKTREE = "worktree"
 
 # Why a command that had started its runs counts as failed when the lab

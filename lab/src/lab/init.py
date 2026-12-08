@@ -46,23 +46,46 @@ logger = logging.getLogger(__name__)
 _HELD_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 
+class _Held:
+    """The signals ``lab init`` held, and whether it had started to write lab/main."""
+
+    def __init__(self) -> None:
+        self.received: list[signal.Signals] = []
+        self.writing = False
+
+    def on_signal(self, signum: int, frame: FrameType | None) -> None:
+        sig = signal.Signals(signum)
+        self.received.append(sig)
+        if self.writing:
+            logger.warning(
+                "Received %s while writing %s, which finishes first", sig.name, LAB_MAIN_BRANCH
+            )
+        else:
+            logger.warning(
+                "Received %s: lab init stops before it writes %s", sig.name, LAB_MAIN_BRANCH
+            )
+
+
 @contextlib.contextmanager
-def _holding_signals() -> Iterator[None]:
-    """Log SIGINT, SIGTERM and SIGHUP rather than stop, until lab/main is written.
+def _holding_signals() -> Iterator[_Held]:
+    """Note SIGINT, SIGTERM and SIGHUP rather than stop, from the dry runs to lab/main's write.
 
     Left to Python, a Ctrl-C raises KeyboardInterrupt, on which
-    ``subprocess.run`` kills git half-way through its ref transaction, and
-    the lock file git leaves refuses the next ``lab init``. The write takes
-    a moment, and init ends as soon as it's done.
+    ``subprocess.run`` kills git half-way through its ref transaction, or
+    between a dry run's prepare and its abort, and the lock file git leaves
+    refuses the next ``lab init``. A signal during the dry runs stops init
+    before it writes anything; one during the write, which takes a moment,
+    lets it finish first. A signal init was started ignoring stays ignored,
+    as SIGHUP is under nohup.
     """
-
-    def on_signal(signum: int, frame: FrameType | None) -> None:
-        name = signal.Signals(signum).name
-        logger.warning("Received %s while writing %s, which finishes first", name, LAB_MAIN_BRANCH)
-
-    previous = {sig: signal.signal(sig, on_signal) for sig in _HELD_SIGNALS}
+    held = _Held()
+    previous = {
+        sig: signal.signal(sig, held.on_signal)
+        for sig in _HELD_SIGNALS
+        if signal.getsignal(sig) != signal.SIG_IGN
+    }
     try:
-        yield
+        yield held
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
@@ -76,14 +99,16 @@ def run_init(git: Repo, source: str) -> Outcome:
         source: The commit whose ``engines/lab-engine/`` lab/main starts from.
 
     Returns:
-        A ``created`` outcome.
+        A ``created`` outcome, or ``failed`` if a signal stopped it before it
+        wrote anything.
 
     Raises:
         Refused: If git has no identity to commit with, lab/main already
-            exists or is checked out, rejected refs or a pending record are
-            left from an earlier lab/main, ``source`` names no commit, that
-            commit has no ``engines/lab-engine/`` or one with uv settings of
-            its own, or a ref is in the way of the ones the lab writes.
+            exists or is checked out, the lab's last record, rejected refs or
+            a pending record are left from an earlier lab/main, ``source``
+            names no commit, that commit has no ``engines/lab-engine/`` or one
+            with uv settings of its own, or a ref is in the way of the ones
+            the lab writes.
     """
     require_identity(git)
     existing = git.ref(LAB_MAIN)
@@ -95,6 +120,19 @@ def run_init(git: Repo, source: str) -> Outcome:
     # Checked out unborn, as `git switch --orphan` leaves it, the new branch
     # would show that worktree the engine as deleted.
     require_not_checked_out(git)
+    recorded = git.ref(RECORDED_REF)
+    if recorded is not None:
+        # Checked first: a lab/main deleted or renamed by hand is put back,
+        # which keeps its ledger, where a new one would let every engine tree
+        # it holds be tried again.
+        raise Refused(
+            "lab-main",
+            f"{RECORDED_REF} points at the lab's last record, {recorded[:12]}, so a "
+            f"{LAB_MAIN_BRANCH} with a ledger was there: if it was deleted or renamed, put it "
+            f"back (`git branch {LAB_MAIN_BRANCH} {recorded}`), which keeps that ledger. Only "
+            f"to start the ledger over, move {RECORDED_REF}, {PENDING_REF} and "
+            f"{REJECTED_PREFIX}* aside first, for example under refs/lab/old/",
+        )
     leftovers = git.refs_under(REJECTED_PREFIX)
     if leftovers:
         raise Refused(
@@ -102,12 +140,6 @@ def run_init(git: Repo, source: str) -> Outcome:
             "rejected refs left from an earlier lab/main would clash with a new ledger's "
             f"ids, which count from 1 again: {list_paths(leftovers)}. Move them aside "
             "first, for example under refs/lab/old/",
-        )
-    if git.ref(RECORDED_REF) is not None:
-        raise Refused(
-            "lab-main",
-            f"{RECORDED_REF} is left from an earlier {LAB_MAIN_BRANCH}, where it pointed at "
-            "the lab's last record: move it aside first, for example under refs/lab/old/",
         )
     if git.ref(PENDING_REF) is not None:
         raise Refused(
@@ -137,16 +169,23 @@ def run_init(git: Repo, source: str) -> Outcome:
             f"{list_paths(settings)}. The lab builds every version with the checkout's "
             "uv.toml, which these would replace, so keep them in the repository's uv.toml",
         )
-    # Refs in the way of the ones the commands on lab/main write, such as a
-    # ref called refs/lab/rejected, which leaves no room for refs/lab/rejected/1.
-    require_creatable(
-        git,
-        commit,
-        [(PENDING_REF, "pending"), (f"{REJECTED_PREFIX}1", "rejected-ref")],
-        "for the commands on lab/main",
-    )
-    try:
-        with _holding_signals():
+    with _holding_signals() as held:
+        # Refs in the way of the ones the commands on lab/main write, such as a
+        # ref called refs/lab/rejected, which leaves no room for refs/lab/rejected/1.
+        require_creatable(
+            git,
+            commit,
+            [(PENDING_REF, "pending"), (f"{REJECTED_PREFIX}1", "rejected-ref")],
+            "for the commands on lab/main",
+        )
+        if held.received:
+            return Outcome(
+                "failed",
+                f"stopped by {held.received[0].name} before it wrote {LAB_MAIN_BRANCH}: nothing "
+                "was written",
+            )
+        held.writing = True
+        try:
             root = git.commit_subtree(
                 commit,
                 ENGINE_DIR,
@@ -156,12 +195,12 @@ def run_init(git: Repo, source: str) -> Outcome:
                 [RefUpdate(LAB_MAIN, root, None), RefUpdate(RECORDED_REF, root, None)],
                 f"lab init: start {LAB_MAIN_BRANCH} from {commit[:12]}",
             )
-    except GitError as e:
-        # The commit couldn't be written, as on a full disk; another command
-        # created the branch after the check above; or git refuses the name,
-        # as it does beside a branch called "lab". A root commit written
-        # stays unreachable, for git's garbage collection.
-        raise Refused("lab-main", f"{LAB_MAIN_BRANCH} couldn't be created: {e}") from e
+        except GitError as e:
+            # The commit couldn't be written, as on a full disk; another
+            # command created the branch after the check above; or git refuses
+            # the name, as it does beside a branch called "lab". A root commit
+            # written stays unreachable, for git's garbage collection.
+            raise Refused("lab-main", f"{LAB_MAIN_BRANCH} couldn't be created: {e}") from e
     return Outcome(
         "created",
         f"{LAB_MAIN_BRANCH} started at {root[:12]}, holding {ENGINE_DIR}/ from "

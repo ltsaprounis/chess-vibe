@@ -73,6 +73,19 @@ class TestBuildSettings:
         assert "uv.toml" in refused.message
         assert LAB_MAIN not in git.refs
 
+    def test_an_engine_with_attributes_that_change_files_as_they_are_checked_out(self) -> None:
+        git, _, head = _repo()
+        git.head_commit = git.add_commit(
+            {f"{ENGINE_DIR}/.gitattributes": "pyproject.toml working-tree-encoding=UTF-16\n"},
+            [head],
+        )
+
+        refused = _refused(git)
+
+        assert refused.check == "source"
+        assert f"{ENGINE_DIR}/.gitattributes" in refused.message
+        assert LAB_MAIN not in git.refs
+
     def test_an_engine_whose_project_file_cannot_be_read(self) -> None:
         git, _, head = _repo()
         git.head_commit = git.add_commit({f"{ENGINE_DIR}/pyproject.toml": "[project\n"}, [head])
@@ -173,17 +186,63 @@ class TestRefusals:
         assert LAB_MAIN not in git.refs
 
     def test_the_ref_to_an_earlier_lab_mains_last_record(self) -> None:
+        # As after `git branch -D lab/main`: putting it back keeps the ledger,
+        # which starting over would empty, so every engine tree could be tried again.
         git, first, _ = _repo()
         git.refs["refs/lab/recorded"] = first
+        git.refs["refs/lab/rejected/1"] = first
         commits = len(git.commits)
 
         refused = _refused(git)
 
         assert refused.check == "lab-main"
-        assert "refs/lab/recorded is left from an earlier lab/main" in refused.message
-        assert "move it aside" in refused.message
+        assert f"`git branch lab/main {first}`" in refused.message
+        assert "refs/lab/recorded, refs/lab/pending and refs/lab/rejected/*" in refused.message
         assert LAB_MAIN not in git.refs
         assert len(git.commits) == commits
+
+    def test_a_lock_left_on_a_ref_the_lab_writes(self) -> None:
+        # There's no ref to move aside: git names the lock file a killed git left.
+        git, _, _ = _repo()
+        git.locked.add("refs/lab/pending")
+
+        refused = _refused(git)
+
+        assert refused.check == "pending"
+        assert "refs/lab/pending.lock" in refused.message
+        assert "remove the lock file git names" in refused.message
+        assert LAB_MAIN not in git.refs
+
+    @pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
+    def test_a_signal_during_the_dry_runs_stops_before_the_write(
+        self, monkeypatch: pytest.MonkeyPatch, sig: signal.Signals
+    ) -> None:
+        # Raised in the lab, a Ctrl-C would make subprocess.run kill git between
+        # a dry run's prepare and its abort, leaving a lock file.
+        git, _, _ = _repo()
+        check_updates = git.check_updates
+        handlers: list[object] = []
+
+        def signalled(updates: Sequence[RefUpdate]) -> None:
+            handler = signal.getsignal(sig)
+            handlers.append(handler)
+            # Signal pytest itself only while the lab's own handler holds the signal.
+            if getattr(handler, "__module__", None) == "lab.init":
+                os.kill(os.getpid(), sig)
+            check_updates(updates)
+
+        monkeypatch.setattr(git, "check_updates", signalled)
+        before = signal.getsignal(sig)
+
+        outcome = run_init(git, "HEAD")
+
+        assert handlers
+        assert {getattr(h, "__module__", None) for h in handlers} == {"lab.init"}
+        assert (outcome.kind, outcome.exit_code) == ("failed", 5)
+        assert "nothing was written" in outcome.message
+        assert LAB_MAIN not in git.refs
+        assert RECORDED not in git.refs
+        assert signal.getsignal(sig) == before
 
     def test_a_record_left_from_an_earlier_lab_main(self) -> None:
         git, first, _ = _repo()
@@ -294,6 +353,31 @@ class TestRefusals:
         assert LAB_MAIN in git.refs
         assert f"Received {sig.name}" in caplog.text
         assert signal.getsignal(sig) == before
+
+    def test_a_signal_ignored_at_the_start_stays_ignored(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # As SIGHUP is under nohup: init doesn't stop for a signal it was told to ignore.
+        git, _, _ = _repo()
+        check_updates = git.check_updates
+        handlers: list[object] = []
+
+        def looked(updates: Sequence[RefUpdate]) -> None:
+            handlers.append(signal.getsignal(signal.SIGHUP))
+            check_updates(updates)
+
+        monkeypatch.setattr(git, "check_updates", looked)
+        before = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        try:
+            outcome = run_init(git, "HEAD")
+            after = signal.getsignal(signal.SIGHUP)
+        finally:
+            signal.signal(signal.SIGHUP, before)
+
+        assert handlers
+        assert all(handler == signal.SIG_IGN for handler in handlers)
+        assert after == signal.SIG_IGN
+        assert outcome.kind == "created"
 
     def test_a_commit_that_cannot_be_written(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # A full disk, or a TMPDIR that's gone, which Git reports as a GitError.
