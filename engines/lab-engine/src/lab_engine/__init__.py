@@ -1,4 +1,4 @@
-"""LabEngine: the baseline engine that the autoresearch loop improves (#190).
+"""LabEngine: the baseline engine that the autoresearch loop improves.
 
 A deliberately plain UCI engine, written in Python and compiled with numba:
 a 10x12 mailbox board, legal move generation, iterative-deepening alpha-beta

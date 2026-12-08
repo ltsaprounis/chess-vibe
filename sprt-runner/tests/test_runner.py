@@ -247,7 +247,7 @@ class TestRunConfig:
         assert config.alpha == 0.05
         assert config.beta == 0.05
         # A run built in code plays from the initial position unless it's given
-        # a book: only the CLI defaults to one (#12).
+        # a book: only the CLI defaults to one.
         assert config.book_path is None
         assert config.seed is None
 
@@ -263,7 +263,7 @@ class TestRunConfig:
         assert config.concurrency == 4
 
     def test_runs_have_no_game_limit_by_default(self) -> None:
-        """Without a limit, a run plays until SPRT decides, as before #189."""
+        """Without a limit, a run plays until SPRT decides, as every run used to."""
         config = RunConfig(
             base="random-engine",
             test="test-engine",
@@ -279,7 +279,7 @@ class TestJSONLineFormatters:
     """Tests for JSON-lines output formatting."""
 
     def test_start_message(self) -> None:
-        """A run's first line, recording the seed for the order of its openings (#12)."""
+        """A run's first line, recording the seed for the order of its openings."""
         assert json.loads(format_start_message(seed=7)) == {"type": "start", "seed": 7}
 
     def test_game_result_message(self) -> None:
@@ -314,7 +314,7 @@ class TestJSONLineFormatters:
         assert parsed["llr"] == 1.5
 
     def test_complete_message(self) -> None:
-        """``complete`` carries the tallies and an Elo estimate from them (#189).
+        """``complete`` carries the tallies and an Elo estimate from them.
 
         30 wins, 10 losses and 60 draws are worth +70.4 Elo, between +28.7 and +114.3.
         """
@@ -574,7 +574,7 @@ class TestWorkerEntry:
     def test_worker_leads_its_own_process_group_before_playing(
         self, monkeypatch: pytest.MonkeyPatch, process_groups: _ProcessGroups
     ) -> None:
-        """The engines a worker starts join its group, for the coordinator to kill (#209).
+        """The engines a worker starts join its group, for the coordinator to kill.
 
         The worker leads the group before its game starts an engine. Out of the
         terminal's foreground group, it ignores SIGTTOU, which a terminal set to
@@ -699,8 +699,9 @@ class _Startup:
         unlaunchable: The engine's command can't be launched at all.
         hangs: The engine never answers ``uci``, whatever the limit.
         error: An exception ``uci`` raises instead of answering.
-        quit_raises: ``quit`` raises, as nothing in the real client is known
-            to since #209, so that the guard around it is what's tested.
+        quit_raises: ``quit`` raises, so that the guard around it is what's
+            tested. The real client no longer does: it kills an engine it
+            can't tell to quit instead.
         quit_hangs: ``quit`` never returns.
     """
 
@@ -811,7 +812,7 @@ async def _start_game(
 
 
 class TestEngineStartup:
-    """A game whose engine can't start fails with an error naming that engine (#197).
+    """A game whose engine can't start fails with an error naming that engine.
 
     Each engine has the task's ``handshake_timeout_ms`` to answer ``uci``, and
     then the same again to answer ``isready``.
@@ -896,7 +897,7 @@ class TestEngineStartup:
     async def test_an_engine_within_a_raised_limit_starts(
         self, monkeypatch: pytest.MonkeyPatch, slow: _Startup, limit_ms: int
     ) -> None:
-        """#197's engine took 11 s to answer ``uci``. With a 20 s limit, its game is played.
+        """An engine that takes 11 s to answer ``uci`` gets its game with a 20 s limit.
 
         A limit can also be raised past the 30 s default.
         """
@@ -994,7 +995,7 @@ class TestEngineStartup:
         """Should ``quit()`` raise, the game's result still comes back.
 
         The real client kills an engine it can't tell to quit rather than
-        raise (#209), so this guards against anything else. The other engine
+        raise, so this guards against anything else. The other engine
         is still told to quit, and a warning with the traceback names the
         engine.
         """
@@ -1060,7 +1061,7 @@ class TestCleanupWorkers:
     A worker that has delivered its result may still be shutting down, and
     one still playing can take minutes. Joining either with a timeout made
     the coordinator wait about a second per running worker after every
-    result (#187), so only workers that have already exited are joined.
+    result, so only workers that have already exited are joined.
     """
 
     def test_running_worker_is_kept_without_joining(self) -> None:
@@ -1176,7 +1177,9 @@ class TestColorAlternationNoBook:
         """Without an opening book, swap_colors should alternate each game."""
         _FakeProcess.captured_tasks = []
 
-        async def _mock_resolve(spec: object, *, repo_root: Path) -> tuple[str, Path]:
+        async def _mock_resolve(
+            spec: object, *, repo_root: Path, worktrees: object
+        ) -> tuple[str, Path]:
             return "engine_cmd", Path("/fake/dir")
 
         monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _mock_resolve)
@@ -1208,7 +1211,9 @@ class TestColorAlternationNoBook:
         """Without an opening book, start_fen should always be None."""
         _FakeProcess.captured_tasks = []
 
-        async def _mock_resolve(spec: object, *, repo_root: Path) -> tuple[str, Path]:
+        async def _mock_resolve(
+            spec: object, *, repo_root: Path, worktrees: object
+        ) -> tuple[str, Path]:
             return "engine_cmd", Path("/fake/dir")
 
         monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _mock_resolve)
@@ -1250,7 +1255,9 @@ class TestColorAssignmentWithBook:
         def _mock_make_pairs(_fens: list[str]) -> list[OpeningPair]:
             return pairs
 
-        async def _mock_resolve(spec: object, *, repo_root: Path) -> tuple[str, Path]:
+        async def _mock_resolve(
+            spec: object, *, repo_root: Path, worktrees: object
+        ) -> tuple[str, Path]:
             return "engine_cmd", Path("/fake/dir")
 
         monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _mock_resolve)
@@ -1347,7 +1354,9 @@ class TestGamePersistence:
         """Games should be persisted as .eval.json + .pgn when output_dir is set."""
         _FakeProcessWithMoves.captured_tasks = []
 
-        async def _mock_resolve(spec: object, *, repo_root: Path) -> tuple[str, Path]:
+        async def _mock_resolve(
+            spec: object, *, repo_root: Path, worktrees: object
+        ) -> tuple[str, Path]:
             return "engine_cmd", Path("/fake/dir")
 
         monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _mock_resolve)
@@ -1382,7 +1391,9 @@ class TestGamePersistence:
         """Games should NOT be persisted when output_dir is not set."""
         _FakeProcessWithMoves.captured_tasks = []
 
-        async def _mock_resolve(spec: object, *, repo_root: Path) -> tuple[str, Path]:
+        async def _mock_resolve(
+            spec: object, *, repo_root: Path, worktrees: object
+        ) -> tuple[str, Path]:
             return "engine_cmd", Path("/fake/dir")
 
         monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _mock_resolve)
@@ -1410,7 +1421,9 @@ class TestGamePersistence:
         """Clock values reach the .eval.json unchanged, each under its own colour."""
         _FakeProcessWithMoves.captured_tasks = []
 
-        async def _mock_resolve(spec: object, *, repo_root: Path) -> tuple[str, Path]:
+        async def _mock_resolve(
+            spec: object, *, repo_root: Path, worktrees: object
+        ) -> tuple[str, Path]:
             return "engine_cmd", Path("/fake/dir")
 
         monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _mock_resolve)
@@ -1531,7 +1544,9 @@ class TestRunSprtNonBlocking:
         """
         _SlowFakeProcess.captured_tasks = []
 
-        async def _mock_resolve(spec: object, *, repo_root: Path) -> tuple[str, Path]:
+        async def _mock_resolve(
+            spec: object, *, repo_root: Path, worktrees: object
+        ) -> tuple[str, Path]:
             return "engine_cmd", Path("/fake/dir")
 
         monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _mock_resolve)
@@ -1646,7 +1661,9 @@ class TestDeadWorkerErrorReporting:
         _DeadFakeProcess.captured_tasks = []
         _DeadFakeProcess.next_pid = _FAKE_PID_BASE + 9000
 
-        async def _mock_resolve(spec: object, *, repo_root: Path) -> tuple[str, Path]:
+        async def _mock_resolve(
+            spec: object, *, repo_root: Path, worktrees: object
+        ) -> tuple[str, Path]:
             return "engine_cmd", Path("/fake/dir")
 
         monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _mock_resolve)
@@ -1911,7 +1928,7 @@ class TestDeadWorkerErrorReporting:
 
 
 class TestWorkerGroupsAreKilled:
-    """Each worker's engines are in its process group, which the coordinator kills (#209).
+    """Each worker's engines are in its process group, which the coordinator kills.
 
     An engine that never reads its input again would otherwise outlive its
     worker. The fakes' pids stand for their groups, and the autouse
@@ -2041,7 +2058,7 @@ class TestWorkerGroupsAreKilled:
 
 
 class TestHangup:
-    """SIGHUP cancels a run as SIGTERM does, unless the run started out ignoring it (#209).
+    """SIGHUP cancels a run as SIGTERM does, unless the run started out ignoring it.
 
     A terminal that hangs up sends SIGHUP to its foreground process group,
     which no longer holds the workers. Without a handler, the runner would die
@@ -2177,7 +2194,7 @@ class TestHangup:
 
 
 class TestFailedGames:
-    """A game with an error result isn't scored, but is counted in ``errors`` (#197).
+    """A game with an error result isn't scored, but is counted in ``errors``.
 
     The scripted workers' failed games carry the error ``engine failed to
     start``. ``concurrency`` failed games in a row, with no scored game
@@ -2508,7 +2525,9 @@ class TestQueueExceptionHandling:
         _DeadFakeProcess.captured_tasks = []
         _DeadFakeProcess.next_pid = _FAKE_PID_BASE + 9000
 
-        async def _mock_resolve(spec: object, *, repo_root: Path) -> tuple[str, Path]:
+        async def _mock_resolve(
+            spec: object, *, repo_root: Path, worktrees: object
+        ) -> tuple[str, Path]:
             return "engine_cmd", Path("/fake/dir")
 
         monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _mock_resolve)
@@ -2544,7 +2563,9 @@ class TestQueueExceptionHandling:
         _QueueErrorFakeProcess.next_pid = _FAKE_PID_BASE + 11000
         _QueueErrorFakeProcess.exception_to_raise = EOFError
 
-        async def _mock_resolve(spec: object, *, repo_root: Path) -> tuple[str, Path]:
+        async def _mock_resolve(
+            spec: object, *, repo_root: Path, worktrees: object
+        ) -> tuple[str, Path]:
             return "engine_cmd", Path("/fake/dir")
 
         monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _mock_resolve)
@@ -2578,7 +2599,9 @@ class TestQueueExceptionHandling:
         _QueueErrorFakeProcess.next_pid = _FAKE_PID_BASE + 11000
         _QueueErrorFakeProcess.exception_to_raise = OSError
 
-        async def _mock_resolve(spec: object, *, repo_root: Path) -> tuple[str, Path]:
+        async def _mock_resolve(
+            spec: object, *, repo_root: Path, worktrees: object
+        ) -> tuple[str, Path]:
             return "engine_cmd", Path("/fake/dir")
 
         monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _mock_resolve)
@@ -2617,7 +2640,7 @@ class TestQueueExceptionHandling:
 
 
 class TestSetupFailuresAreFatal:
-    """A run that can't resolve its engines or load its book is a fatal stop (#188)."""
+    """A run that can't resolve its engines or load its book is a fatal stop."""
 
     @pytest.mark.asyncio
     async def test_engine_build_failure_is_fatal(
@@ -2626,9 +2649,15 @@ class TestSetupFailuresAreFatal:
         capsys: pytest.CaptureFixture[str],
     ) -> None:
         """A failed build is reported as the run's only line."""
+        failure = (
+            "Engine 'x' in the working tree failed to build (exit 1): "
+            "the runner's log has its output"
+        )
 
-        async def _failing_resolve(spec: object, *, repo_root: Path) -> tuple[str, Path]:
-            raise WorktreeError("Engine build failed in 'engines/x':\nboom")
+        async def _failing_resolve(
+            spec: object, *, repo_root: Path, worktrees: object
+        ) -> tuple[str, Path]:
+            raise WorktreeError(failure)
 
         _patch_engines(monkeypatch, _FakeProcess)
         monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _failing_resolve)
@@ -2638,7 +2667,7 @@ class TestSetupFailuresAreFatal:
         assert messages == [
             {
                 "type": "error",
-                "message": "Failed to resolve engines: Engine build failed in 'engines/x':\nboom",
+                "message": f"Failed to resolve engines: {failure}",
             }
         ]
 
@@ -2669,7 +2698,7 @@ class TestSetupFailuresAreFatal:
         The real loader runs, so all of its errors are covered: a missing
         file (``FileNotFoundError``), an unsupported suffix, and a book with
         no positions (``ValueError``). The run used to fall back to the
-        initial position for that last one (#12). The workers would deliver
+        initial position for that last one. The workers would deliver
         games, so a run that carried on without its book would print results
         too.
         """
@@ -2722,7 +2751,7 @@ class TestSetupFailuresAreFatal:
 
 
 # ---------------------------------------------------------------------------
-# Coordinator slots: results free slots, and nothing waits on a worker (#187)
+# Coordinator slots: results free slots, and nothing waits on a worker
 # ---------------------------------------------------------------------------
 
 _REAL_QUEUE = multiprocessing.Queue
@@ -2775,7 +2804,7 @@ async def _run_to_fatal_stop(
     """Run ``run_sprt``, which must stop on a fatal error, and return its messages.
 
     The run must raise ``RunAbortedError`` within ``limit_s``, and its last
-    line must be the ``error`` carrying the exception's message (#188).
+    line must be the ``error`` carrying the exception's message.
     """
     with pytest.raises(RunAbortedError) as exc_info:
         await _run_within(config, limit_s, monkeypatch)
@@ -2787,7 +2816,9 @@ async def _run_to_fatal_stop(
 def _patch_engines(monkeypatch: pytest.MonkeyPatch, process_class: type) -> None:
     """Resolve both engines to a fake command and use ``process_class`` for workers."""
 
-    async def _mock_resolve(spec: object, *, repo_root: Path) -> tuple[str, Path]:
+    async def _mock_resolve(
+        spec: object, *, repo_root: Path, worktrees: object
+    ) -> tuple[str, Path]:
         return "engine_cmd", Path("/fake/dir")
 
     monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _mock_resolve)
@@ -2806,6 +2837,33 @@ def _quick_config(concurrency: int) -> RunConfig:
         book_path=None,
         concurrency=concurrency,
     )
+
+
+class _RecordingWorktrees:
+    """Stands in for ``RunWorktrees``, counting how often the run removes its worktrees."""
+
+    def __init__(self, repo_root: Path, *, keep: bool) -> None:
+        self.repo_root = repo_root
+        self.keep = keep
+        self.removals = 0
+
+    async def remove(self) -> None:
+        # As git does for the real one: a cancelled run's cleanup must get past it.
+        await asyncio.sleep(0)
+        self.removals += 1
+
+
+@pytest.fixture
+def run_worktrees(monkeypatch: pytest.MonkeyPatch) -> list[_RecordingWorktrees]:
+    """Stand ``_RecordingWorktrees`` in for the runner's ``RunWorktrees``; list each one made."""
+    made: list[_RecordingWorktrees] = []
+
+    def _make(repo_root: Path, *, keep: bool = False) -> _RecordingWorktrees:
+        made.append(_RecordingWorktrees(repo_root, keep=keep))
+        return made[-1]
+
+    monkeypatch.setattr("sprt_runner.runner.RunWorktrees", _make)
+    return made
 
 
 def _white_win(task: WorkerTask) -> WorkerResult:
@@ -3136,7 +3194,7 @@ class TestDrainResults:
 
 
 class TestCoordinatorSlots:
-    """A delivered result frees its slot at once, and no result waits on a worker (#187)."""
+    """A delivered result frees its slot at once, and no result waits on a worker."""
 
     @pytest.mark.asyncio
     async def test_delivered_workers_free_their_slots_before_exiting(
@@ -3265,7 +3323,7 @@ _NO_TERMINATIONS = {reason.value: 0 for reason in TerminationReason}
 
 
 class TestGameLimits:
-    """``max_games`` ends a run at N scored games, and ``early_stop=False`` plays all N (#189).
+    """``max_games`` ends a run at N scored games, and ``early_stop=False`` plays all N.
 
     N counts scored games. A failed game or a dead worker frees its slot, and
     another game takes its place. A decision before N still ends the run
@@ -3447,7 +3505,7 @@ class TestGameLimits:
         capsys: pytest.CaptureFixture[str],
         early_stop: bool,
     ) -> None:
-        """Failed games are replaced, so #197's limit ends a run whose engine can't start."""
+        """Failed games are replaced, so failures in a row end a run whose engine can't start."""
         _ScriptedFakeProcess.reset([], default="error")
         _patch_engines(monkeypatch, _ScriptedFakeProcess)
         config = self._config(concurrency=3, max_games=5, early_stop=early_stop)
@@ -3467,7 +3525,7 @@ class TestGameLimits:
         capsys: pytest.CaptureFixture[str],
         early_stop: bool,
     ) -> None:
-        """Dead workers are replaced too, so #205's limit is what ends a run whose workers die."""
+        """Dead workers are replaced too, so deaths in a row end a run whose workers die."""
         _ScriptedFakeProcess.reset([], default="die")
         _patch_engines(monkeypatch, _ScriptedFakeProcess)
         monkeypatch.setattr(_QUEUE_TIMEOUT_SECONDS, 0.05)
@@ -3634,6 +3692,7 @@ class TestGameLimits:
     async def test_a_refused_run_leaves_nothing_behind(
         self,
         monkeypatch: pytest.MonkeyPatch,
+        run_worktrees: list[_RecordingWorktrees],
         early_stop: bool,
         seed: int | None,
         refusal: str,
@@ -3641,23 +3700,18 @@ class TestGameLimits:
         """The refusal comes before anything else ``run_sprt`` does.
 
         So no SIGTERM or SIGHUP handler is left on the caller's loop, no
-        engine is resolved or built, and no worktree is removed for the commit
+        engine is resolved or built, and no worktrees are made for the commit
         specs.
         """
         resolved: list[object] = []
-        removed: list[Path] = []
 
-        async def _resolve(spec: object, *, repo_root: Path) -> tuple[str, Path]:
+        async def _resolve(spec: object, *, repo_root: Path, worktrees: object) -> tuple[str, Path]:
             resolved.append(spec)
             return "engine_cmd", Path("/fake/dir")
-
-        async def _cleanup(worktree_path: Path, *, repo_root: Path) -> None:
-            removed.append(worktree_path)
 
         _ScriptedFakeProcess.reset([])
         monkeypatch.setattr("sprt_runner.runner.multiprocessing.Process", _ScriptedFakeProcess)
         monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _resolve)
-        monkeypatch.setattr("sprt_runner.runner.cleanup_worktree", _cleanup)
         config = _quick_config(concurrency=1)
         config.base, config.test = "lab:abc1234", "lab:def5678"
         config.early_stop = early_stop
@@ -3669,7 +3723,7 @@ class TestGameLimits:
         loop = asyncio.get_running_loop()
         assert loop.remove_signal_handler(signal.SIGTERM) is False
         assert loop.remove_signal_handler(signal.SIGHUP) is False
-        assert (resolved, removed, _ScriptedFakeProcess.instances) == ([], [], [])
+        assert (resolved, run_worktrees, _ScriptedFakeProcess.instances) == ([], [], [])
 
     @pytest.mark.asyncio
     async def test_without_early_stop_the_run_plays_on_past_a_decision(
@@ -3863,7 +3917,7 @@ _BOOK_FENS = [
 
 
 class TestOpeningOrder:
-    """A run plays its book in an order a seed fixes, and its first line records the seed (#12).
+    """A run plays its book in an order a seed fixes, and its first line records the seed.
 
     In file order, every run would start on the same openings. A position's
     two games, one with each colour, stay together. Each run plays exactly
@@ -3960,9 +4014,9 @@ class TestOpeningOrder:
     ) -> None:
         """Each run picks its own seed, and plays the order its recorded seed gives.
 
-        Each seed is drawn from 2**32 values, so the hundreds of runs in #190's
-        loop rarely share an order. Five runs with five different seeds also rule
-        out a seed that doesn't change.
+        Each seed is drawn from 2**32 values, so the hundreds of runs in the
+        autoresearch loop rarely share an order. Five runs with five different
+        seeds also rule out a seed that doesn't change.
         """
         real_randbelow = secrets.randbelow
         draws: list[int] = []
@@ -4152,7 +4206,7 @@ class TestMainSyzygyPathWiring:
     """main()-level tests proving --syzygy-path reaches AdjudicationConfig.
 
     A parser-level test alone only proves argparse works — the actual bug
-    in issue #173 was the missing kwarg in main()'s AdjudicationConfig(...)
+    was the missing kwarg in main()'s AdjudicationConfig(...)
     call, which parser tests cannot see. These tests patch run_sprt itself
     and inspect the RunConfig it is handed instead of executing the game
     loop.
@@ -4211,7 +4265,7 @@ class TestMainSyzygyPathWiring:
 
 
 class TestSyzygyPathValidationCLI:
-    """main()-level fail-fast validation of --syzygy-path (issue #173, part B).
+    """main()-level fail-fast validation of --syzygy-path.
 
     An explicitly-supplied path that is unusable must fail before any game
     runs, on the same channel (JSON error line on stdout) and with the same
@@ -4344,7 +4398,7 @@ class TestMainTimeLimitWiring:
 
 
 class TestGameLimitFlagsCLI:
-    """Parser-level tests for --max-games and --no-early-stop (#189)."""
+    """Parser-level tests for --max-games and --no-early-stop."""
 
     def test_defaults(self) -> None:
         args = build_parser().parse_args(_RUN_ARGV)
@@ -4358,7 +4412,7 @@ class TestGameLimitFlagsCLI:
 
 
 class TestMainGameLimits:
-    """main() hands the game limits to RunConfig, and refuses ones that can't work (#189).
+    """main() hands the game limits to RunConfig, and refuses ones that can't work.
 
     A run that never stops early needs a limit, or it would never stop.
     """
@@ -4431,7 +4485,7 @@ class TestMainGameLimits:
 
 
 class TestMainBookAndSeed:
-    """main() plays the default book without ``--book``, and hands ``--seed`` to RunConfig (#12).
+    """main() plays the default book without ``--book``, and hands ``--seed`` to RunConfig.
 
     Without a book, every game would start from the initial position, so a
     deterministic engine would replay the same game.
@@ -4511,7 +4565,7 @@ class TestMainStartMethod:
     only chooses when nothing else has, and only where forkserver exists.
     When it chooses, it starts the forkserver itself, with SIGHUP ignored, so
     that the forkserver and its resource tracker outlive a terminal's hangup
-    and the runner can clean up after it (#209).
+    and the runner can clean up after it.
     """
 
     @staticmethod
@@ -4629,7 +4683,7 @@ class TestMainStartMethod:
 
 
 class TestMainExitCodes:
-    """main() exits 1 after a fatal stop and keeps its other exit codes (#188).
+    """main() exits 1 after a fatal stop and keeps its other exit codes.
 
     A caller that checks the exit code must not take a run that stopped on a
     fatal error for a finished test. A fatal stop has already printed its
@@ -4698,7 +4752,7 @@ class TestMainExitCodes:
         missing, so it stops before launching anything.
         """
 
-        async def _resolve(spec: object, *, repo_root: Path) -> tuple[str, Path]:
+        async def _resolve(spec: object, *, repo_root: Path, worktrees: object) -> tuple[str, Path]:
             if failure == "build":
                 raise WorktreeError("Engine build failed")
             return "engine_cmd", Path("/fake/dir")
@@ -4796,7 +4850,9 @@ class TestRunSprtTimeLimitWiring:
         """Run the SPRT loop against fake workers and return their game configs."""
         _FakeProcess.captured_tasks = []
 
-        async def _mock_resolve(spec: object, *, repo_root: Path) -> tuple[str, Path]:
+        async def _mock_resolve(
+            spec: object, *, repo_root: Path, worktrees: object
+        ) -> tuple[str, Path]:
             return "engine_cmd", Path("/fake/dir")
 
         monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _mock_resolve)
@@ -4857,120 +4913,184 @@ class TestRunSprtTimeLimitWiring:
         assert config.handshake_timeout_ms == DEFAULT_HANDSHAKE_TIMEOUT_MS
 
 
-class TestWorktreeCleanupAfterSprt:
-    """Tests verifying worktree cleanup after run_sprt() completes."""
+class TestTheRunsOwnWorktrees:
+    """A run checks commits out in worktrees of its own, and removes them however it ends."""
 
-    @pytest.mark.asyncio
-    async def test_cleanup_called_after_run_sprt(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Worktree cleanup should be called after run_sprt() completes."""
-        _FakeProcess.captured_tasks = []
-
-        created_worktrees: list[Path] = [Path("/fake/worktree/abc123")]
-
-        async def _mock_resolve(spec: object, *, repo_root: Path) -> tuple[str, Path]:
-            return "engine_cmd", Path("/fake/dir")
-
-        def _mock_collect(base: object, test: object, repo_root: Path) -> list[Path]:
-            return created_worktrees
-
-        monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _mock_resolve)
-        monkeypatch.setattr("sprt_runner.runner.parse_engine_spec", _mock_parse_engine_spec)
-        monkeypatch.setattr("sprt_runner.runner.multiprocessing.Process", _FakeProcess)
-        monkeypatch.setattr("sprt_runner.runner._collect_worktree_paths", _mock_collect)
-
-        cleanup_calls: list[Path] = []
-
-        async def _mock_cleanup(path: Path, *, repo_root: Path) -> None:
-            cleanup_calls.append(path)
-
-        monkeypatch.setattr("sprt_runner.runner.cleanup_worktree", _mock_cleanup)
-
-        config = RunConfig(
+    @staticmethod
+    def _config(repo_root: Path, *, keep_worktrees: bool = False) -> RunConfig:
+        """A run that ``_FakeProcess``'s games end within a few games."""
+        return RunConfig(
             base="base-engine",
-            test="test-engine:abc123",
+            test="test-engine",
             time_control=FixedTimeControl(movetime_ms=100),
             elo0=0.0,
             elo1=500.0,
             book_path=None,
+            repo_root=repo_root,
+            keep_worktrees=keep_worktrees,
         )
 
-        await run_sprt(config)
-
-        assert cleanup_calls == [Path("/fake/worktree/abc123")]
-
     @pytest.mark.asyncio
-    async def test_keep_worktrees_skips_cleanup(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """With keep_worktrees=True, cleanup should not be called."""
-        _FakeProcess.captured_tasks = []
+    async def test_both_engines_share_the_runs_worktrees_which_go_at_the_end(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        run_worktrees: list[_RecordingWorktrees],
+        tmp_path: Path,
+    ) -> None:
+        given: list[object] = []
 
-        created_worktrees: list[Path] = [Path("/fake/worktree/abc123")]
-
-        async def _mock_resolve(spec: object, *, repo_root: Path) -> tuple[str, Path]:
+        async def _resolve(spec: object, *, repo_root: Path, worktrees: object) -> tuple[str, Path]:
+            given.append(worktrees)
             return "engine_cmd", Path("/fake/dir")
 
-        def _mock_collect(base: object, test: object, repo_root: Path) -> list[Path]:
-            return created_worktrees
-
-        monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _mock_resolve)
+        _FakeProcess.captured_tasks = []
+        monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _resolve)
         monkeypatch.setattr("sprt_runner.runner.parse_engine_spec", _mock_parse_engine_spec)
         monkeypatch.setattr("sprt_runner.runner.multiprocessing.Process", _FakeProcess)
-        monkeypatch.setattr("sprt_runner.runner._collect_worktree_paths", _mock_collect)
 
-        cleanup_calls: list[Path] = []
+        await run_sprt(self._config(tmp_path))
 
-        async def _mock_cleanup(path: Path, *, repo_root: Path) -> None:
-            cleanup_calls.append(path)
-
-        monkeypatch.setattr("sprt_runner.runner.cleanup_worktree", _mock_cleanup)
-
-        config = RunConfig(
-            base="base-engine",
-            test="test-engine:abc123",
-            time_control=FixedTimeControl(movetime_ms=100),
-            elo0=0.0,
-            elo1=500.0,
-            book_path=None,
-            keep_worktrees=True,
-        )
-
-        await run_sprt(config)
-
-        assert cleanup_calls == []
+        (worktrees,) = run_worktrees
+        assert worktrees.repo_root == tmp_path
+        assert not worktrees.keep
+        assert given == [worktrees, worktrees]
+        assert worktrees.removals == 1
 
     @pytest.mark.asyncio
-    async def test_cleanup_called_on_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Worktree cleanup should be called even when run_sprt() stops on a fatal error."""
-        created_worktrees: list[Path] = [Path("/fake/worktree/abc123")]
+    async def test_keep_worktrees_keeps_them(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        run_worktrees: list[_RecordingWorktrees],
+        tmp_path: Path,
+    ) -> None:
+        """The run's worktrees know it, so a stop doesn't kill a build in one."""
+        _FakeProcess.captured_tasks = []
+        _patch_engines(monkeypatch, _FakeProcess)
 
-        async def _failing_resolve(spec: object, *, repo_root: Path) -> tuple[str, Path]:
-            raise RuntimeError("engine resolution failed")
+        await run_sprt(self._config(tmp_path, keep_worktrees=True))
 
-        def _mock_collect(base: object, test: object, repo_root: Path) -> list[Path]:
-            return created_worktrees
+        (worktrees,) = run_worktrees
+        assert worktrees.keep
+        assert worktrees.removals == 0
 
-        monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _failing_resolve)
+    @pytest.mark.asyncio
+    async def test_a_fatal_error_still_removes_them(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        run_worktrees: list[_RecordingWorktrees],
+        tmp_path: Path,
+    ) -> None:
+        async def _failing(spec: object, *, repo_root: Path, worktrees: object) -> tuple[str, Path]:
+            raise WorktreeError(f"Engine 'x' at commit {'f' * 40} failed to build (exit 1)")
+
+        monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _failing)
         monkeypatch.setattr("sprt_runner.runner.parse_engine_spec", _mock_parse_engine_spec)
-        monkeypatch.setattr("sprt_runner.runner._collect_worktree_paths", _mock_collect)
-
-        cleanup_calls: list[Path] = []
-
-        async def _mock_cleanup(path: Path, *, repo_root: Path) -> None:
-            cleanup_calls.append(path)
-
-        monkeypatch.setattr("sprt_runner.runner.cleanup_worktree", _mock_cleanup)
-
-        config = RunConfig(
-            base="base-engine",
-            test="test-engine:abc123",
-            time_control=FixedTimeControl(movetime_ms=100),
-            elo0=0.0,
-            elo1=500.0,
-        )
 
         with pytest.raises(RunAbortedError):
-            await run_sprt(config)
+            await run_sprt(self._config(tmp_path))
 
-        assert cleanup_calls == [Path("/fake/worktree/abc123")]
+        (worktrees,) = run_worktrees
+        assert worktrees.removals == 1
+
+    @pytest.mark.asyncio
+    async def test_a_cancel_still_removes_them(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        run_worktrees: list[_RecordingWorktrees],
+        tmp_path: Path,
+    ) -> None:
+        """As SIGTERM, SIGHUP or Ctrl-C would, here while an engine builds."""
+        building = asyncio.Event()
+
+        async def _builds_forever(
+            spec: object, *, repo_root: Path, worktrees: object
+        ) -> tuple[str, Path]:
+            building.set()
+            await asyncio.Event().wait()
+            raise AssertionError("the build never ends")
+
+        monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _builds_forever)
+        monkeypatch.setattr("sprt_runner.runner.parse_engine_spec", _mock_parse_engine_spec)
+
+        run = asyncio.create_task(run_sprt(self._config(tmp_path)))
+        await asyncio.wait_for(building.wait(), timeout=3.0)
+        run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(run, timeout=3.0)
+
+        (worktrees,) = run_worktrees
+        assert worktrees.removals == 1
+
+    @pytest.mark.asyncio
+    async def test_every_commit_is_resolved_before_anything_is_checked_out(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        run_worktrees: list[_RecordingWorktrees],
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """A name git can't resolve stops the run before either engine is built."""
+        resolved: list[EngineSpec] = []
+        built: list[object] = []
+
+        async def _resolve_spec(spec: EngineSpec, *, repo_root: Path) -> EngineSpec:
+            resolved.append(spec)
+            if spec.commit == "no-such-name":
+                raise WorktreeError("'no-such-name' doesn't name a commit in this repository")
+            return EngineSpec(spec.engine_id, "f" * 40)
+
+        async def _resolve(spec: object, *, repo_root: Path, worktrees: object) -> tuple[str, Path]:
+            built.append(spec)
+            return "engine_cmd", Path("/fake/dir")
+
+        monkeypatch.setattr("sprt_runner.runner.resolve_spec", _resolve_spec)
+        monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _resolve)
+        config = self._config(tmp_path)
+        config.base, config.test = "base-engine:v1", "test-engine:no-such-name"
+
+        messages = await _run_to_fatal_stop(config, 5.0, monkeypatch, capsys)
+
+        refusal = "'no-such-name' doesn't name a commit in this repository"
+        assert messages == [{"type": "error", "message": f"Failed to resolve engines: {refusal}"}]
+        assert resolved == [
+            EngineSpec("base-engine", "v1"),
+            EngineSpec("test-engine", "no-such-name"),
+        ]
+        assert built == []
+        assert run_worktrees[0].removals == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("kind", ["os-error", "other"])
+    async def test_an_unexpected_errors_details_go_to_the_log_not_the_error_line(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        run_worktrees: list[_RecordingWorktrees],
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        caplog: pytest.LogCaptureFixture,
+        kind: str,
+    ) -> None:
+        """Its message could name a path, which the web UI would show."""
+        secret = str(tmp_path / "secret")
+        error = (
+            PermissionError(13, "Permission denied", secret)
+            if kind == "os-error"
+            else RuntimeError(f"can't decode {secret}")
+        )
+
+        async def _denied(spec: object, *, repo_root: Path, worktrees: object) -> tuple[str, Path]:
+            raise error
+
+        monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _denied)
+        monkeypatch.setattr("sprt_runner.runner.parse_engine_spec", _mock_parse_engine_spec)
+
+        with caplog.at_level(logging.ERROR):
+            messages = await _run_to_fatal_stop(self._config(tmp_path), 5.0, monkeypatch, capsys)
+
+        reason = "an unexpected error, which the runner's log describes"
+        assert messages == [{"type": "error", "message": f"Failed to resolve engines: {reason}"}]
+        assert secret in caplog.text
+        assert run_worktrees[0].removals == 1
 
 
 # ---------------------------------------------------------------------------
@@ -5047,7 +5167,9 @@ class TestSigkillFallback:
         _StubbornFakeProcess.next_pid = _FAKE_PID_BASE + 11000
         _StubbornFakeProcess.kill_called = []
 
-        async def _mock_resolve(spec: object, *, repo_root: Path) -> tuple[str, Path]:
+        async def _mock_resolve(
+            spec: object, *, repo_root: Path, worktrees: object
+        ) -> tuple[str, Path]:
             return "engine_cmd", Path("/fake/dir")
 
         monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _mock_resolve)
@@ -5116,7 +5238,9 @@ class TestSigkillFallback:
         _PromptFakeProcess.captured_tasks = []
         _PromptFakeProcess.next_pid = _FAKE_PID_BASE + 7000
 
-        async def _mock_resolve(spec: object, *, repo_root: Path) -> tuple[str, Path]:
+        async def _mock_resolve(
+            spec: object, *, repo_root: Path, worktrees: object
+        ) -> tuple[str, Path]:
             return "engine_cmd", Path("/fake/dir")
 
         monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _mock_resolve)
@@ -5210,7 +5334,7 @@ class TestTerminateAllWorkers:
     def test_kills_each_workers_group_once_the_worker_has_exited(
         self, process_groups: _ProcessGroups
     ) -> None:
-        """A worker's engines are in its group and can outlive it, so the group is killed (#209).
+        """A worker's engines are in its group and can outlive it, so the group is killed.
 
         It's killed after the worker has exited, when the worker can no longer
         start an engine.
@@ -5424,7 +5548,9 @@ class TestGracefulShutdown:
         """Cancelling run_sprt() terminates workers that are still running."""
         self._reset_interruptible()
 
-        async def _mock_resolve(spec: object, *, repo_root: Path) -> tuple[str, Path]:
+        async def _mock_resolve(
+            spec: object, *, repo_root: Path, worktrees: object
+        ) -> tuple[str, Path]:
             return "engine_cmd", Path("/fake/dir")
 
         monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _mock_resolve)
@@ -5459,7 +5585,9 @@ class TestGracefulShutdown:
         """Partial progress is output before the interrupted message on cancel."""
         self._reset_interruptible()
 
-        async def _mock_resolve(spec: object, *, repo_root: Path) -> tuple[str, Path]:
+        async def _mock_resolve(
+            spec: object, *, repo_root: Path, worktrees: object
+        ) -> tuple[str, Path]:
             return "engine_cmd", Path("/fake/dir")
 
         monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _mock_resolve)
@@ -5510,7 +5638,9 @@ class TestGracefulShutdown:
         self._reset_interruptible()
         _InterruptibleFakeProcess.interrupt_after = 0  # All workers stay alive
 
-        async def _mock_resolve(spec: object, *, repo_root: Path) -> tuple[str, Path]:
+        async def _mock_resolve(
+            spec: object, *, repo_root: Path, worktrees: object
+        ) -> tuple[str, Path]:
             return "engine_cmd", Path("/fake/dir")
 
         monkeypatch.setattr("sprt_runner.runner.resolve_engine_path", _mock_resolve)

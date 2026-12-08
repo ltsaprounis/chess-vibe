@@ -159,8 +159,7 @@ def calculate_llr(
 
     Reusing the observed draw ratio under both hypotheses would be wrong at
     high draw rates. A hypothesis's win or loss probability would then
-    approach or reach zero, and a single decisive game could decide the test
-    (#196).
+    approach or reach zero, and a single decisive game could decide the test.
 
     Args:
         wins: Number of wins for the tested engine.

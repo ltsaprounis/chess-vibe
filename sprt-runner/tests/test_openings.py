@@ -167,7 +167,7 @@ class TestMakeOpeningPairs:
 
 
 class TestShuffleOpenings:
-    """A run's openings come in an order its seed fixes (#12).
+    """A run's openings come in an order its seed fixes.
 
     In file order, every run would start on the same openings, so hundreds of
     attempts would all be tested on the same first positions.
@@ -273,7 +273,7 @@ class TestLoadPGNOpenings:
 
     @pytest.mark.parametrize("setup", ['[SetUp "1"]\n', ""], ids=["with_setup", "without_setup"])
     def test_a_game_with_a_fen_and_no_moves_is_its_fen(self, tmp_path: Path, setup: str) -> None:
-        """A game that sets up a position, with no moves, is still an opening (#12).
+        """A game that sets up a position, with no moves, is still an opening.
 
         python-chess reads the FEN with or without a ``SetUp`` tag.
         """
@@ -283,7 +283,7 @@ class TestLoadPGNOpenings:
         assert load_pgn_openings(pgn_path) == [fen]
 
     def test_the_games_after_one_that_describes_no_opening_still_load(self, tmp_path: Path) -> None:
-        """Text that isn't PGN is skipped, and the game after it is still an opening (#12)."""
+        """Text that isn't PGN is skipped, and the game after it is still an opening."""
         pgn_path = tmp_path / "mixed.pgn"
         pgn_path.write_text('not a position\n\n[Event "T"]\n\n1. e4 *\n')
         assert load_pgn_openings(pgn_path) == [
@@ -336,7 +336,7 @@ class TestLoadOpenings:
     def test_a_book_with_no_positions_is_an_error(
         self, tmp_path: Path, name: str, content: str
     ) -> None:
-        """A book with nothing to play is refused, not read as an empty list (#12).
+        """A book with nothing to play is refused, not read as an empty list.
 
         The runner used to fall back to the initial position for one. python-chess
         reads text that isn't PGN, and a game whose first move is illegal, as a

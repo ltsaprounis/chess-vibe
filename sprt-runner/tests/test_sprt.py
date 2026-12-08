@@ -149,17 +149,19 @@ class TestSPRTTest:
 
 
 class TestDrawRateFittedPerHypothesis:
-    """The draw rate is fitted under each hypothesis, not fixed at the observed ratio (#196).
+    """The draw rate is fitted under each hypothesis, not fixed at the observed ratio.
 
     Fixing it at the observed ratio drove a hypothesis's win or loss
     probability towards zero at high draw rates, so one decisive game could
     decide a test.
 
-    The single-game tests below use #196's [0, elo1] bounds. At [elo0, 0]
+    The single-game tests below use [0, elo1] bounds. At [elo0, 0]
     they hold with wins and losses swapped. No case was found with both
     bounds on the same side of 0 either. When the bounds straddle 0, one
-    decisive game can still decide at near-total draw rates (#203): W1 L0 D3
-    accepts H1 at [-200,200].
+    decisive game can still decide at near-total draw rates: W1 L0 D3
+    accepts H1 at [-200,200]. It's left that way on purpose: neither the
+    runner's default bounds nor the autoresearch loop's planned ones
+    straddle 0.
     """
 
     @pytest.mark.parametrize(
@@ -181,7 +183,7 @@ class TestDrawRateFittedPerHypothesis:
         elo1: float,
         expected: float,
     ) -> None:
-        """The direct cases from #196, which used to end in H0 or H1.
+        """The cases that showed the bug, which used to end in H0 or H1.
 
         The LLR is pinned as well as the decision, because the [-200,200]
         case is one draw short of H1 (see the class docstring).
@@ -343,7 +345,7 @@ def _ends(estimate: EloEstimate) -> tuple[float, float, float]:
 
 
 class TestEstimateElo:
-    """Tests for the Elo estimate and its 95% interval (#189).
+    """Tests for the Elo estimate and its 95% interval.
 
     The formula is cutechess-cli's: a normal approximation to the mean score,
     with the variance of the win, draw and loss results, and each end of the

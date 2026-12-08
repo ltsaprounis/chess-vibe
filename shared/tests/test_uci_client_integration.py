@@ -133,7 +133,7 @@ def _process_exists(pid: int) -> bool:
 
 @pytest.mark.asyncio
 async def test_quit_kills_an_engine_that_closed_its_pipes(tmp_path: Path) -> None:
-    """An engine that closed its input and output but still runs is killed and reaped (#209).
+    """An engine that closed its input and output but still runs is killed and reaped.
 
     The shell writes its pid, closes stdin and stdout, and becomes ``sleep``.
     ``quit`` can't be written into its closed input, so quit() kills it at
