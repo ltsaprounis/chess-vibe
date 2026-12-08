@@ -202,7 +202,10 @@ A stage passes only on H1 with clean games. Any game ending in `engine_crash`
 (`errors`), or more time losses than `max_time_losses` rejects the candidate,
 even after H1. So do H0 and a run that reaches `max_games` undecided. A run that
 doesn't count (the runner exits other than 0, ends without a `complete` line,
-or runs past `timeout_minutes`) fails the attempt instead.
+or runs past `timeout_minutes`) fails the attempt instead. The runner logs why
+to its stderr, a failed build's output and git's reasons included, and its
+`error` line often says only that its log has the reason, so the lab relays
+that log to its own stderr, from WARNING up, once such a run ends.
 
 What's recorded:
 

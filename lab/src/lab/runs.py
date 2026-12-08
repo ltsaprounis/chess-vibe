@@ -10,7 +10,10 @@ messages.
 A run counts only if the runner exits 0 after a ``complete`` line. Anything
 else is a harness failure: another exit code, a run with no ``complete``, or
 one the lab stops at its time limit or on a signal.
-:meth:`RunReport.failure` says which.
+:meth:`RunReport.failure` says which. The runner logs why to its stderr,
+paths, commands, build output and git's reasons included, and its ``error``
+lines point there, so when a run doesn't count, the lab relays that log to
+its own.
 
 The runner stays in the lab's process group. So a signal sent to the group,
 such as Ctrl-C in a terminal, or a kill of the whole group, reaches both, and
@@ -23,8 +26,10 @@ import asyncio
 import contextlib
 import json
 import logging
+import re
 import tempfile
 import time
+from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -49,6 +54,13 @@ PROGRESS_EVERY_S = 60.0
 # How much of the runner's stderr a failure quotes when the runner wrote no
 # error line, as when it stops on a traceback.
 STDERR_TAIL_LINES = 20
+
+# The runner logs with "%(asctime)s %(levelname)s %(name)s: %(message)s" and
+# logging's default time format, at INFO and above. A record's later lines,
+# such as a failed build's output or a traceback, have no prefix.
+_RUNNER_LOG_PREFIX = re.compile(
+    r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3} (INFO|WARNING|ERROR|CRITICAL) "
+)
 
 # The longest line read from the runner. Its lines are well under a kilobyte.
 LINE_LIMIT = 1 << 20
@@ -320,9 +332,48 @@ def _last_line(text: str) -> str:
     return lines[-1] if lines else ""
 
 
-def _tail(data: bytes) -> str:
-    lines = data.decode(errors="replace").splitlines()
-    return "\n".join(lines[-STDERR_TAIL_LINES:])
+def _tail(stderr: IO[bytes]) -> str:
+    """The last lines of the runner's stderr."""
+    lines = deque(
+        (raw.decode(errors="replace").rstrip("\r\n") for raw in stderr), STDERR_TAIL_LINES
+    )
+    return "\n".join(lines)
+
+
+def _runner_log_level(line: str, previous: int) -> int:
+    """The level a line of the runner's log is relayed at.
+
+    Args:
+        line: A line of the runner's stderr.
+        previous: The level the line before it was given.
+
+    Returns:
+        The level the line's prefix names. A line without one goes on with
+        the record before it, at that level but at least WARNING: each of
+        the runner's INFO records is a single line, so what follows one, as
+        a crash's traceback does, is unexpected.
+    """
+    prefix = _RUNNER_LOG_PREFIX.match(line)
+    if prefix is None:
+        return max(previous, logging.WARNING)
+    return logging.getLevelNamesMapping()[prefix.group(1)]
+
+
+def _relay_runner_log(stderr: IO[bytes], label: str) -> None:
+    """Relay the runner's log, from WARNING up, to the lab's log.
+
+    The runner's ``error`` lines say its log has the reason, as a failed
+    build's output, and the lab keeps that log only while the run lasts.
+    Its INFO lines, one for each engine started and stopped, aren't relayed.
+    """
+    level = logging.WARNING
+    for raw in stderr:
+        line = raw.decode(errors="replace").rstrip()
+        if not line:
+            continue
+        level = _runner_log_level(line, level)
+        if level >= logging.WARNING:
+            logger.log(level, "%s: the runner's log: %s", label, line)
 
 
 class LineReader(Protocol):
@@ -550,7 +601,10 @@ class RunnerDriver:
                     run.cancel_read()
                 await self._make_sure_stopped(process, request.label)
             stderr.seek(0)
-            report.stderr_tail = _tail(stderr.read())
+            report.stderr_tail = _tail(stderr)
+            if not report.succeeded:
+                stderr.seek(0)
+                _relay_runner_log(stderr, request.label)
         report.duration_s = self._clock() - started
         return report
 

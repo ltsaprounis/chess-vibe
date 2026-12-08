@@ -209,6 +209,23 @@ class TestParseLine:
         assert parse_line(json.dumps(line)) is None
 
 
+# The start of a line of the runner's log: "%(asctime)s %(levelname)s %(name)s: %(message)s".
+_STAMP = "2026-12-08 16:26:45,913"
+
+# How the lab relays a line of the runner's log, after the run's label.
+_RELAYED = "the runner's log: "
+
+
+def _relayed(caplog: pytest.LogCaptureFixture) -> list[tuple[int, str]]:
+    """The lines of the runner's log the lab relayed, with their levels."""
+    found: list[tuple[int, str]] = []
+    for record in caplog.records:
+        message = record.getMessage()
+        if _RELAYED in message:
+            found.append((record.levelno, message.split(_RELAYED, 1)[1]))
+    return found
+
+
 async def _drive(
     tmp_path: Path,
     process: FakeProcess,
@@ -487,6 +504,72 @@ class TestDriver:
         assert report.failure() == "the runner exited 1: ValueError: the real cause"
         assert report.stderr_tail.splitlines()[-1] == "ValueError: the real cause"
         assert len(report.stderr_tail.splitlines()) == 20
+
+    async def test_a_failed_run_relays_what_the_runner_logged_about_it(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # The runner's error line says its log has the build's output, and the
+        # lab keeps that log only while the run lasts. A build's output follows
+        # its ERROR record on lines of their own, longer than any tail.
+        caplog.set_level(logging.INFO, logger="lab")
+        output = "".join(f"compiling part {n}\n" for n in range(1, 31))
+        stderr = (
+            f"{_STAMP} INFO sprt_runner.worktree: Building engine in /w: sh b.sh\n"
+            f"{_STAMP} ERROR sprt_runner.worktree: Engine build failed in /w (exit 1): sh b.sh\n"
+            f"stdout: {output}"
+            "stderr: Traceback (most recent call last):\n"
+            "ImportError: lab_engine.warm failed\n"
+        )
+        error = (
+            "Failed to resolve engines: Engine 'lab-engine' at commit abc failed to build "
+            "(exit 1): the runner's log has its output"
+        )
+        process = FakeProcess([fakes.error(error)], exit_code=1, stderr=stderr.encode())
+
+        report, _ = await _drive(tmp_path, process)
+
+        assert report.failure() == f"the runner exited 1: {error}"
+        relayed = _relayed(caplog)
+        assert relayed[0] == (
+            logging.ERROR,
+            f"{_STAMP} ERROR sprt_runner.worktree: Engine build failed in /w (exit 1): sh b.sh",
+        )
+        assert (logging.ERROR, "stdout: compiling part 1") in relayed
+        assert (logging.ERROR, "compiling part 30") in relayed
+        assert relayed[-1] == (logging.ERROR, "ImportError: lab_engine.warm failed")
+        assert "Building engine" not in caplog.text
+
+    async def test_a_crash_after_an_info_line_is_relayed_at_warning(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # Each of the runner's INFO records is one line: what follows one is unexpected.
+        caplog.set_level(logging.INFO, logger="lab")
+        stderr = (
+            f"{_STAMP} INFO sprt_runner.runner: Starting\n"
+            "Traceback (most recent call last):\n"
+            "ValueError: bad engine id\n"
+        )
+
+        await _drive(tmp_path, FakeProcess([], exit_code=1, stderr=stderr.encode()))
+
+        assert _relayed(caplog) == [
+            (logging.WARNING, "Traceback (most recent call last):"),
+            (logging.WARNING, "ValueError: bad engine id"),
+        ]
+
+    async def test_a_run_that_counts_relays_nothing(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # The runner warns of every game lost on time, which the verdict counts.
+        caplog.set_level(logging.INFO, logger="lab")
+        stderr = f"{_STAMP} WARNING sprt_runner.game: Engine timed out (limit 300.0 ms)\n"
+        process = FakeProcess([fakes.start(), fakes.complete()], stderr=stderr.encode())
+
+        report, _ = await _drive(tmp_path, process)
+
+        assert report.succeeded
+        assert _relayed(caplog) == []
+        assert "Engine timed out" not in caplog.text
 
     async def test_unreadable_lines_are_skipped(self, tmp_path: Path) -> None:
         process = FakeProcess(["not json", fakes.start(), "{}", fakes.complete()])

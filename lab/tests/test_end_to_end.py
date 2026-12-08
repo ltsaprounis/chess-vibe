@@ -19,6 +19,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import logging
 import os
 import select
 import shutil
@@ -195,6 +196,25 @@ def _assert_clean(repo: LabRepo) -> None:
 
 
 class TestAttempt:
+    def test_a_failed_build_shows_the_runners_log(
+        self, lab_repo: LabRepo, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # The runner's error line says its log has the build's output, and the
+        # lab keeps that log only while the run lasts, so it relays it.
+        caplog.set_level(logging.INFO, logger="lab")
+        registry = json.loads((lab_repo.root / "engines.json").read_text())
+        assert registry[0]["id"] == "lab-engine"
+        registry[0]["build"] = "if [ -f broken ]; then echo 'the build broke here'; exit 1; fi"
+        commit_files(lab_repo.root, {"engines.json": json.dumps(registry) + "\n"}, "builds")
+        broken = {"engines/lab-engine/broken": "x\n"}
+        candidate = commit_on(lab_repo.root, lab_repo.base, broken, "broken")
+
+        code, printed = _attempt(lab_repo, lab_repo.base, candidate)
+
+        assert (code, printed["outcome"]) == (5, "failed"), printed
+        assert "failed to build (exit 1): the runner's log has its output" in printed["message"]
+        assert "stdout: the build broke here" in caplog.text
+
     def test_accepts_a_stronger_candidate(self, lab_repo: LabRepo) -> None:
         candidate = lab_repo.commit_mode("fast", lab_repo.base)
 
