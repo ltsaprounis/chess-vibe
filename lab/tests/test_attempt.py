@@ -657,15 +657,19 @@ class TestPreconditions:
         assert "can be outside the repository" in outcome.message
         assert world.check.calls == []
 
-    async def test_a_worktrees_folder_the_runner_cannot_write_in(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("mode", [0o555, 0o600], ids=["read-only", "unsearchable"])
+    async def test_a_worktrees_folder_the_runner_cannot_write_in(
+        self, tmp_path: Path, mode: int
+    ) -> None:
         # As an empty mount point while its disk isn't mounted: the runner can
-        # make no directory in it, and fails the run.
+        # make no directory in it, and fails the run. Making one takes the
+        # right to search the folder, as well as to write in it.
         if os.geteuid() == 0:
             pytest.skip("root can write in any directory")
         world = make_world(tmp_path)
         folder = world.repo / ".worktrees"
         folder.mkdir()
-        folder.chmod(0o555)
+        folder.chmod(mode)
         try:
             outcome = await _attempt(world)
         finally:
@@ -708,7 +712,9 @@ class TestPreconditions:
         assert world.check.calls == []
 
     @pytest.mark.parametrize(
-        "text", ['[project]\nname = "notes"\n', "[project\n"], ids=["no-uv-table", "unparsable"]
+        "text",
+        ['[project]\nname = "notes"\n', "[tool.ruff]\nline-length = 100\n", "[project\n"],
+        ids=["no-tool-table", "another-tools-table", "unparsable"],
     )
     async def test_a_pyproject_uv_passes_over_in_the_worktrees_folder(
         self, tmp_path: Path, text: str
@@ -720,6 +726,44 @@ class TestPreconditions:
         (folder / "pyproject.toml").write_text(text)
 
         assert (await _attempt(world)).kind == "accepted"
+
+    async def test_a_pyproject_link_to_nothing_in_the_worktrees_folder(
+        self, tmp_path: Path
+    ) -> None:
+        # uv looks past it, as it does a folder with no pyproject.toml.
+        world = make_world(tmp_path, finished(), finished())
+        folder = world.repo / ".worktrees"
+        folder.mkdir()
+        (folder / "pyproject.toml").symlink_to(tmp_path / "nowhere.toml")
+
+        assert (await _attempt(world)).kind == "accepted"
+
+    @pytest.mark.parametrize("kind", ["not-utf-8", "a-directory", "unreadable"])
+    async def test_a_pyproject_uv_cannot_read_in_the_worktrees_folder(
+        self, tmp_path: Path, kind: str
+    ) -> None:
+        # uv stops on one it can't read, so every build in the runner's
+        # worktrees would fail.
+        if kind == "unreadable" and os.geteuid() == 0:
+            pytest.skip("root can read any file")
+        world = make_world(tmp_path)
+        folder = world.repo / ".worktrees"
+        folder.mkdir()
+        pyproject = folder / "pyproject.toml"
+        if kind == "a-directory":
+            pyproject.mkdir()
+        else:
+            pyproject.write_bytes(b'[project]\nname = "\xff"\n' if kind == "not-utf-8" else b"")
+        if kind == "unreadable":
+            pyproject.chmod(0o000)
+        try:
+            outcome = await _attempt(world)
+        finally:
+            if kind == "unreadable":
+                pyproject.chmod(0o644)
+
+        _assert_refused(world, outcome, "worktree", "holds pyproject.toml, which uv can't read")
+        assert world.check.calls == []
 
     async def test_a_worktrees_folder_the_lab_cannot_look_at(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

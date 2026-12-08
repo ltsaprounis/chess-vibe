@@ -321,22 +321,33 @@ def require_runner(repo: Path) -> None:
         )
 
 
-def _uv_settings_in(folder: Path) -> str | None:
-    """The file in ``folder`` uv would take its settings from, or None.
+def _uv_settings_flaw(folder: Path) -> str | None:
+    """Why uv's settings in ``folder`` won't do for the runner's worktrees, or None.
 
-    uv looks for them in each folder up from where it runs: a ``uv.toml``, or
-    a ``pyproject.toml`` with a ``[tool.uv]`` table. It looks past one
-    without that table, or that it can't parse.
+    uv looks for its settings in each folder up from where it runs: a
+    ``uv.toml``, or a ``pyproject.toml`` with a ``[tool.uv]`` table. It
+    looks past a ``pyproject.toml`` that isn't there, as a symlink to
+    nothing isn't, that it can't parse, or that has no such table, and stops
+    on one it can't read.
     """
+    instead = (
+        "which uv would read for the runner's worktrees instead of the repository's "
+        f"`uv.toml`, so they could be built on another Python: move it out of {RUNNER_WORKTREES}/"
+    )
     if (folder / UV_CONFIG).exists(follow_symlinks=False):
-        return UV_CONFIG
+        return f"it holds {UV_CONFIG}, {instead}"
     try:
         project = tomllib.loads((folder / _PYPROJECT).read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+    except (FileNotFoundError, tomllib.TOMLDecodeError):
         return None
+    except (OSError, UnicodeDecodeError) as e:
+        return (
+            f"it holds {_PYPROJECT}, which uv can't read ({e}), so every build in the runner's "
+            f"worktrees would fail: move it out of {RUNNER_WORKTREES}/"
+        )
     tool = project.get("tool")
     if isinstance(tool, dict) and "uv" in tool:
-        return f"{_PYPROJECT}, with a [tool.uv] table"
+        return f"it holds {_PYPROJECT}, with a [tool.uv] table, {instead}"
     return None
 
 
@@ -364,14 +375,7 @@ def _worktrees_folder_flaw(repo: Path) -> str | None:
             "isn't mounted, so the runner couldn't make any: mount the disk, or give yourself "
             "write access"
         )
-    settings = _uv_settings_in(folder)
-    if settings is not None:
-        return (
-            f"it holds {settings}, which uv would read for the runner's worktrees instead of "
-            f"the repository's `uv.toml`, so they could be built on another Python: move it out "
-            f"of {RUNNER_WORKTREES}/"
-        )
-    return None
+    return _uv_settings_flaw(folder)
 
 
 def worktrees_folder_problem(repo: Path) -> str | None:

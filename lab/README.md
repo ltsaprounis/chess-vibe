@@ -43,10 +43,11 @@ it's missing and you can't write in the repository's root to make it. Through
 a symlink, even to a directory, its worktrees can be outside the repository,
 where uv doesn't find the repository's `uv.toml`, and uv settings in
 `.worktrees` (a `uv.toml`, or a `pyproject.toml` with a `[tool.uv]` table) come
-before it: either way, the versions would be built on another Python. So before
-every SPRT and match `attempt` and `anchor` check it: any other `.worktrees`
-refuses the command (`worktree`) before its first run, and fails it, recorded,
-after that.
+before it: either way, the versions would be built on another Python. And a
+`pyproject.toml` there that uv can't read fails every build. So before every
+SPRT and match `attempt` and `anchor` check it: any other `.worktrees` refuses
+the command (`worktree`) before its first run, and fails it, recorded, after
+that.
 
 A runner killed before it removed its worktrees leaves them there. Each is
 named after the first 12 hex digits of its commit and 8 random characters,
@@ -345,9 +346,10 @@ ref; or a ref or a killed git's lock file is in its way, or it can't be
 written or recorded), `ref-lock` (git can't lock the refs the lab records
 with, as when a killed git command left a lock file), `runner` (its venv isn't
 built), `worktree` (`.worktrees` is a symlink, isn't a directory, is one you
-can't write in or that holds uv settings, or is missing from a root you can't
-write in; or the lab couldn't look at it), `scope`, `retry` (the engine tree
-has had its attempt, or its anchor run), `harness`, `book`,
+can't write in, holds uv settings or a `pyproject.toml` uv can't read, or is
+missing from a root you can't write in; or the lab couldn't look at it),
+`scope`, `retry` (the engine tree has had its attempt, or its anchor run),
+`harness`, `book`,
 `correctness` and `environment` (step 4 couldn't run). A `failed` outcome with
 `check` set to `record` means the result couldn't be written; its `entry`
 holds what would have been recorded, and `refs/lab/pending` records it as
