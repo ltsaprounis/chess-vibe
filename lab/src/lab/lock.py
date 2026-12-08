@@ -1,9 +1,12 @@
 """One lab command at a time in a repository, the runners and checks it starts included.
 
-The runner builds each ``ENGINE:COMMIT`` in ``.worktrees/<commit>`` under the
-repository root, and the first run to finish removes it, so two runs at once
-in one repository break each other. They'd also share the machine's cores,
-which skews their clocks. ``lab attempt`` and ``lab anchor`` each hold an
+Two at once would share the machine: each runner plays ``concurrency`` games
+at once at the config's time controls, so their engines would think less in
+the time their clocks give them. More time losses than ``max_time_losses``
+reject a candidate or flag an anchor run, and each engine tree gets one of
+each. And once the first has written ``refs/lab/pending``, a second command
+would take it for the record of a command that died, and record it as failed
+while the first still runs. ``lab attempt`` and ``lab anchor`` each hold an
 exclusive lock on ``lab.lock`` in the repository's git directory, shared by
 all its worktrees, while they run.
 
@@ -25,7 +28,8 @@ the lab's pid and, while a runner or a check runs, its pid too, for the
 refusal's message.
 
 The lock can't see a runner started some other way, such as from the web
-UI's SPRT page, so don't start runs there while the lab runs.
+UI's SPRT page, which shares the machine the same way, so don't start runs
+there while the lab runs.
 """
 
 from __future__ import annotations
@@ -163,15 +167,13 @@ def _busy(record: bytes, lock_file: Path) -> Refused:
     runner = pids.get("runner")
     if runner is None:
         return Refused(
-            "busy",
-            f"{holder}, and the runner allows one run at a time: wait for it to finish. If "
-            f"that command has gone, {unnamed}",
+            "busy", f"{holder}: wait for it to finish. If that command has gone, {unnamed}"
         )
     return Refused(
         "busy",
-        f"{holder}, with the runner it started (pid {runner}), and the runner allows one run "
-        "at a time: wait for it to finish. If that command was killed, its runner holds the "
-        "lock until it stops by itself, at its next line of output, usually within a game",
+        f"{holder}, with the runner it started (pid {runner}): wait for it to finish. If that "
+        "command was killed, its runner holds the lock until it stops by itself, at its next "
+        "line of output, usually within a game",
     )
 
 

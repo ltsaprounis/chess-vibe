@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -13,8 +15,12 @@ from pathlib import Path
 
 import lab.git as lab_git
 import pytest
-from lab.git import Git, GitError, RefUpdate
-from lab.preflight import harness_state, require_lockable
+from lab.git import Git, GitError, NotAFileError, RefUpdate
+from lab.preflight import (
+    harness_state,
+    require_creatable,
+    require_lockable,
+)
 from lab.refusal import Refused
 
 from tests.repos import commit_files, git, init_repo
@@ -68,6 +74,15 @@ class TestLookups:
         assert lab.parents(root) == []
         assert lab.parents(child) == [root]
         assert lab.parents(merge) == [side, child]
+
+    def test_is_ancestor(self, repo: Path) -> None:
+        first = git(repo, "rev-parse", "HEAD").strip()
+        second = commit_files(repo, {"a.txt": "a\n"})
+        lab = Git(repo)
+
+        assert lab.is_ancestor(first, second)
+        assert lab.is_ancestor(second, second)
+        assert not lab.is_ancestor(second, first)
 
     def test_head_and_toplevel(self, repo: Path) -> None:
         lab = Git(repo)
@@ -207,7 +222,8 @@ class TestTreesAndPaths:
         assert lab.read_file("HEAD", "lab/ledger.jsonl") is None
 
     def test_read_file_refuses_a_directory(self, repo: Path) -> None:
-        with pytest.raises(GitError, match="isn't a file"):
+        # Not a failure to run git: what's there isn't a file.
+        with pytest.raises(NotAFileError, match="isn't a file"):
             Git(repo).read_file("HEAD", "shared")
 
     def test_refs_under_lists_the_refs_below_a_prefix(self, repo: Path) -> None:
@@ -385,16 +401,43 @@ class TestWorktrees:
 
         assert Git(repo).checked_out_branches() == {"refs/heads/main", "refs/heads/lab/main"}
 
-    def test_worktree_paths_whose_names_hold_a_carriage_return(
+    def test_checked_out_branches_whatever_a_worktree_path_holds(
         self, repo: Path, tmp_path: Path
     ) -> None:
-        # git ends each line of its porcelain output with a newline, but a path
-        # can hold other characters that Python's splitlines counts as line ends.
-        odd = tmp_path / "odd\rname"
-        git(repo, "worktree", "add", "-q", "--detach", str(odd), "HEAD")
-        shutil.rmtree(odd)
+        # git ends each line of its porcelain output with a NUL, but a path can
+        # hold characters Python's splitlines counts as line ends, and what
+        # follows one would pass for a line of its own.
+        git(repo, "branch", "side")
+        odd = tmp_path / "odd\rbranch refs" / "heads" / "lab" / "main"
+        git(repo, "worktree", "add", "-q", str(odd), "side")
 
-        assert odd.resolve() in {Path(p).resolve() for p in Git(repo).worktree_paths()}
+        assert Git(repo).checked_out_branches() == {"refs/heads/main", "refs/heads/side"}
+
+    def test_a_git_older_than_the_option_for_nul_ends(
+        self, repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # `git worktree list -z` came in git 2.36: an older git, such as Ubuntu
+        # 22.04's, refuses the option as a usage error, and lists by line.
+        real = shutil.which("git")
+        assert real is not None
+        git(repo, "branch", "lab/main")
+        git(repo, "worktree", "add", "-q", str(tmp_path / "wt"), "lab/main")
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        stand_in = bin_dir / "git"
+        stand_in.write_text(
+            f"#!{sys.executable}\n"
+            "import os, sys\n"
+            "args = sys.argv[1:]\n"
+            "if 'worktree' in args and '-z' in args:\n"
+            '    sys.stderr.write("error: unknown switch `z\'\\n")\n'
+            "    sys.exit(129)\n"
+            f"os.execv({real!r}, [{real!r}, *args])\n"
+        )
+        stand_in.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+
+        assert Git(repo).checked_out_branches() == {"refs/heads/main", "refs/heads/lab/main"}
 
     def test_add_and_remove_a_detached_worktree(self, repo: Path, tmp_path: Path) -> None:
         base = git(repo, "rev-parse", "HEAD").strip()
@@ -726,15 +769,52 @@ class TestRefTransactions:
 
         assert git(repo, "rev-parse", "refs/heads/lab/main").strip() == moved
 
-    def test_worktree_paths_include_ones_deleted_by_hand(self, repo: Path, tmp_path: Path) -> None:
-        kept, gone = tmp_path / "kept", tmp_path / "gone"
-        git(repo, "worktree", "add", "-q", "--detach", str(kept), "HEAD")
-        git(repo, "worktree", "add", "-q", "--detach", str(gone), "HEAD")
-        shutil.rmtree(gone)
+    def test_update_refs_waits_out_a_packed_refs_lock_through_a_delete(self, repo: Path) -> None:
+        # Every delete takes packed-refs.lock, which `git pack-refs` holds while
+        # it packs: git's own wait for it is a second.
+        head = git(repo, "rev-parse", "HEAD").strip()
+        git(repo, "update-ref", "refs/lab/pending", head)
+        lock = repo / ".git" / "packed-refs.lock"
+        lock.write_text("")
+        releaser = threading.Timer(2.5, lock.unlink)
+        releaser.start()
+        try:
+            Git(repo).update_refs([RefUpdate("refs/lab/pending", None, head)], "lab")
+        finally:
+            releaser.join()
 
-        paths = {Path(p).resolve() for p in Git(repo).worktree_paths()}
+        assert "refs/lab/pending" not in git(repo, "for-each-ref", "--format=%(refname)")
 
-        assert {kept.resolve(), gone.resolve(), repo.resolve()} <= paths
+    def test_an_index_directory_that_cannot_be_removed_only_warns(
+        self, repo: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # The commit is made by then, so a cleanup failure mustn't undo the record.
+        if os.geteuid() == 0:
+            pytest.skip("root removes a directory whatever its permissions")
+        real_mkdtemp = tempfile.mkdtemp
+        stuck: list[Path] = []
+
+        def mkdtemp(prefix: str | None = None) -> str:
+            made = Path(real_mkdtemp(prefix=prefix))
+            held = made / "held"
+            held.mkdir()
+            (held / "file").write_text("x\n")
+            held.chmod(0o500)
+            stuck.append(held)
+            return str(made)
+
+        monkeypatch.setattr(lab_git.tempfile, "mkdtemp", mkdtemp)
+        base = git(repo, "rev-parse", "HEAD").strip()
+        try:
+            with caplog.at_level(logging.WARNING, logger="lab.git"):
+                commit = Git(repo).commit_file(base, "lab/ledger.jsonl", "{}\n", "record")
+        finally:
+            for held in stuck:
+                held.chmod(0o700)
+
+        assert stuck
+        assert git(repo, "cat-file", "-t", commit).strip() == "commit"
+        assert "couldn't remove" in caplog.text
 
     def test_entries_name_a_directorys_children_with_their_modes(self, repo: Path) -> None:
         (repo / "engines" / "lab-engine" / "src").mkdir(parents=True)
@@ -765,14 +845,129 @@ class TestRefTransactions:
         lab.check_updates([RefUpdate("refs/lab/pending", head, None)])
 
         with pytest.raises(Refused) as refused:
-            require_lockable(lab, head)
+            require_lockable(lab)
 
         assert refused.value.check == "ref-lock"
         assert "packed-refs.lock" in refused.value.message
         lock.unlink()
-        require_lockable(lab, head)
+        require_lockable(lab)
         assert git(repo, "rev-parse", "refs/heads/lab/main", "refs/lab/recorded").split() == [
             head,
             head,
         ]
         assert "refs/lab/pending" not in git(repo, "for-each-ref", "--format=%(refname)")
+
+
+def _reftable_repo(root: Path) -> Path:
+    """A repository on git's reftable backend, which keeps refs in tables under one lock."""
+    root.mkdir(parents=True)
+    made = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(root),
+            "init",
+            "-q",
+            "-b",
+            "main",
+            "--template=",
+            "--ref-format=reftable",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    if made.returncode != 0:
+        pytest.skip(f"this git has no reftable backend: {made.stderr.strip()}")
+    for key, value in (
+        ("user.name", "Lab Test"),
+        ("user.email", "lab-test@invalid"),
+        ("commit.gpgsign", "false"),
+        ("core.hooksPath", os.devnull),
+    ):
+        git(root, "config", key, value)
+    commit_files(root, {"engines/lab-engine/engine.py": "v1\n"}, "base")
+    return root
+
+
+def _waits_for_the_tables_lock(repo: Path, head: str) -> bool:
+    """Whether this git waits for reftable's lock as long as reftable.lockTimeout says."""
+    lock = repo / ".git" / "reftable" / "tables.list.lock"
+    lock.write_text("")
+    releaser = threading.Timer(0.3, lock.unlink)
+    releaser.start()
+    try:
+        waits = ("-c", "reftable.lockTimeout=5000")
+        probe = subprocess.run(
+            ["git", "-C", str(repo), *waits, "update-ref", "refs/lab/probe", head],
+            capture_output=True,
+            timeout=60,
+            check=False,
+        )
+    finally:
+        releaser.join()
+    if probe.returncode == 0:
+        git(repo, "update-ref", "-d", "refs/lab/probe")
+    return probe.returncode == 0
+
+
+class TestReftable:
+    def test_update_refs_waits_out_the_tables_lock(self, tmp_path: Path) -> None:
+        # git's own wait for it is a tenth of a second, as a fetch or a
+        # compaction holds it.
+        repo = _reftable_repo(tmp_path / "reftable")
+        head = git(repo, "rev-parse", "HEAD").strip()
+        if not _waits_for_the_tables_lock(repo, head):
+            pytest.skip("this git has no reftable.lockTimeout")
+        lock = repo / ".git" / "reftable" / "tables.list.lock"
+        lock.write_text("")
+        releaser = threading.Timer(0.5, lock.unlink)
+        releaser.start()
+        try:
+            Git(repo).update_refs([RefUpdate("refs/lab/recorded", head, None)], "lab")
+        finally:
+            releaser.join()
+
+        assert git(repo, "rev-parse", "refs/lab/recorded").strip() == head
+
+    def test_the_lock_advice_names_the_lock_git_does_not(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # git says only "cannot lock references" there.
+        repo = _reftable_repo(tmp_path / "reftable")
+        head = git(repo, "rev-parse", "HEAD").strip()
+        git(repo, "update-ref", "refs/heads/lab/main", head)
+        git(repo, "update-ref", "refs/lab/recorded", head)
+        brief = (
+            "-c",
+            "core.filesRefLockTimeout=100",
+            "-c",
+            "core.packedRefsTimeout=100",
+            "-c",
+            "reftable.lockTimeout=100",
+        )
+        monkeypatch.setattr(lab_git, "_REF_LOCK_WAIT", brief)
+        (repo / ".git" / "reftable" / "tables.list.lock").write_text("")
+
+        with pytest.raises(Refused) as refused:
+            require_lockable(Git(repo))
+
+        assert refused.value.check == "ref-lock"
+        assert "tables.list.lock" in refused.value.message
+
+    def test_the_create_check_names_the_lock_git_does_not(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # It's the first check to meet the lock, and the only one `lab init` makes.
+        repo = _reftable_repo(tmp_path / "reftable")
+        head = git(repo, "rev-parse", "HEAD").strip()
+        brief = ("-c", "reftable.lockTimeout=100")
+        monkeypatch.setattr(lab_git, "_REF_LOCK_WAIT", brief)
+        (repo / ".git" / "reftable" / "tables.list.lock").write_text("")
+
+        with pytest.raises(Refused) as refused:
+            require_creatable(Git(repo), head, [("refs/lab/pending", "pending")], "first")
+
+        assert refused.value.check == "pending"
+        assert "tables.list.lock" in refused.value.message

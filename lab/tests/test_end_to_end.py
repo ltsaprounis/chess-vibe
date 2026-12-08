@@ -19,6 +19,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import logging
 import os
 import select
 import shutil
@@ -195,6 +196,25 @@ def _assert_clean(repo: LabRepo) -> None:
 
 
 class TestAttempt:
+    def test_a_failed_build_shows_the_runners_log(
+        self, lab_repo: LabRepo, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # The runner's error line says its log has the build's output, and the
+        # lab keeps that log only while the run lasts, so it relays it.
+        caplog.set_level(logging.INFO, logger="lab")
+        registry = json.loads((lab_repo.root / "engines.json").read_text())
+        assert registry[0]["id"] == "lab-engine"
+        registry[0]["build"] = "if [ -f broken ]; then echo 'the build broke here'; exit 1; fi"
+        commit_files(lab_repo.root, {"engines.json": json.dumps(registry) + "\n"}, "builds")
+        broken = {"engines/lab-engine/broken": "x\n"}
+        candidate = commit_on(lab_repo.root, lab_repo.base, broken, "broken")
+
+        code, printed = _attempt(lab_repo, lab_repo.base, candidate)
+
+        assert (code, printed["outcome"]) == (5, "failed"), printed
+        assert "failed to build (exit 1): the runner's log has its output" in printed["message"]
+        assert "stdout: the build broke here" in caplog.text
+
     def test_accepts_a_stronger_candidate(self, lab_repo: LabRepo) -> None:
         candidate = lab_repo.commit_mode("fast", lab_repo.base)
 
@@ -320,6 +340,26 @@ class TestAnchorAndReport:
         assert "Latest anchor run, 2: lab/main at " in result.stdout
         assert result.stdout.endswith("\n\nWarnings: none\n")
 
+    def test_plays_past_a_worktree_an_older_runner_left_where_it_built(
+        self, lab_repo: LabRepo
+    ) -> None:
+        # Older runners built at .worktrees/<commit>, and git keeps a worktree
+        # deleted by hand until `git worktree prune`. Each run now checks its
+        # commits out in new directories of its own, so it's no one's concern.
+        lab_repo.accept("fast")
+        there = lab_repo.root / ".worktrees" / lab_repo.main
+        git(lab_repo.root, "worktree", "add", "-q", "--detach", str(there), lab_repo.main)
+        shutil.rmtree(there)
+
+        code, printed = _cli(
+            "anchor", "--repo", str(lab_repo.root), "--config", str(lab_repo.config)
+        )
+
+        assert (code, printed["outcome"]) == (0, "milestone"), printed
+        listed = git(lab_repo.root, "worktree", "list", "--porcelain")
+        assert (listed.count("worktree "), listed.count("prunable")) == (2, 1)
+        assert not any((lab_repo.root / ".worktrees").glob("*"))
+
 
 class TestInit:
     def test_starts_lab_main_with_only_the_checkouts_engine(self, tmp_path: Path) -> None:
@@ -420,14 +460,34 @@ class TestInit:
 
 
 class TestRefusals:
-    def test_a_lab_main_started_with_git_branch(self, lab_repo: LabRepo) -> None:
+    def test_a_lab_main_moved_onto_main_by_hand(self, lab_repo: LabRepo) -> None:
+        # As `git branch -f lab/main main` leaves it: moving it back keeps the ledger.
+        started = lab_repo.lab_main()
         lab_repo.move_lab_main(lab_repo.main)
+        candidate = lab_repo.commit_mode("fast", lab_repo.main)
+
+        code, printed = _attempt(lab_repo, lab_repo.main, candidate)
+
+        assert (code, printed["check"]) == (3, "tip")
+        advice = f"git update-ref refs/heads/lab/main {started} {lab_repo.main}"
+        assert f"`{advice}`" in printed["message"]
+        assert lab_repo.lab_main() == lab_repo.main
+        git(lab_repo.root, *advice.split()[1:])
+        assert lab_repo.lab_main() == started
+
+    def test_a_lab_main_moved_onto_main_with_its_ref_to_the_last_record(
+        self, lab_repo: LabRepo
+    ) -> None:
+        # Both refs moved by hand: the lab's own commits hold only the engine.
+        lab_repo.move_lab_main(lab_repo.main)
+        git(lab_repo.root, "update-ref", "refs/lab/recorded", lab_repo.main)
         candidate = lab_repo.commit_mode("fast", lab_repo.main)
 
         code, printed = _attempt(lab_repo, lab_repo.main, candidate)
 
         assert (code, printed["check"]) == (3, "layout")
         assert "engines.json" in printed["message"]
+        assert "git log -g" in printed["message"]
         assert lab_repo.lab_main() == lab_repo.main
 
     def test_a_directory_that_is_not_a_repository(self, tmp_path: Path) -> None:
@@ -443,22 +503,6 @@ class TestRefusals:
 
         assert (code, printed["check"]) == (3, "repo")
         assert "top-level" in printed["message"]
-
-    def test_a_worktree_deleted_by_hand_where_the_runner_builds(self, lab_repo: LabRepo) -> None:
-        # git keeps a worktree it has until `git worktree prune`, even once its folder has
-        # gone, and won't add another there: the runner's random-engine build would fail.
-        there = lab_repo.root / ".worktrees" / lab_repo.main
-        git(lab_repo.root, "worktree", "add", "-q", "--detach", str(there), lab_repo.main)
-        shutil.rmtree(there)
-
-        code, printed = _cli(
-            "anchor", "--repo", str(lab_repo.root), "--config", str(lab_repo.config)
-        )
-
-        assert (code, printed["check"]) == (3, "worktree")
-        assert "git worktree prune" in printed["message"]
-        refs = git(lab_repo.root, "for-each-ref", "--format=%(refname)").split()
-        assert "refs/lab/pending" not in refs
 
     def test_a_missing_config(self, lab_repo: LabRepo) -> None:
         code, printed = _cli("anchor", "--repo", str(lab_repo.root))

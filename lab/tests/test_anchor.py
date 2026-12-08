@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -72,6 +72,29 @@ def _assert_refused(world: World, outcome: Outcome, check: str, *words: str) -> 
     assert world.runner.requests == []
 
 
+def _unmount_the_worktrees_folder(world: World) -> None:
+    """Make ``.worktrees``, where the runner makes its worktrees, a link to a disk that's gone."""
+    (world.repo / ".worktrees").symlink_to(world.repo.parent / "unmounted" / "worktrees")
+
+
+def _turn_up_after_the_checks(world: World, change: Callable[[], object]) -> None:
+    """Make ``change`` once the run's checks are done, as the first match is about to start.
+
+    The checks look at the harness once; the next look is the one before the
+    first match.
+    """
+    real_dirty = world.git.dirty
+    looks: list[Sequence[str]] = []
+
+    def dirty(paths: Sequence[str]) -> list[str]:
+        looks.append(paths)
+        if len(looks) == 2:
+            change()
+        return real_dirty(paths)
+
+    world.git.dirty = dirty  # type: ignore[method-assign]
+
+
 class TestRefusals:
     async def test_no_identity(self, tmp_path: Path) -> None:
         world = make_world(tmp_path)
@@ -82,19 +105,44 @@ class TestRefusals:
     async def test_no_lab_main(self, tmp_path: Path) -> None:
         world = make_world(tmp_path)
         del world.git.refs[LAB_MAIN]
+        del world.git.refs["refs/lab/recorded"]
 
         _assert_refused(world, await _anchor(world), "lab-main", "start it with `lab init`")
+
+    async def test_a_lab_main_deleted_is_put_back(self, tmp_path: Path) -> None:
+        world = make_world(tmp_path)
+        del world.git.refs[LAB_MAIN]
+
+        outcome = await _anchor(world)
+
+        _assert_refused(world, outcome, "lab-main", f"`git branch lab/main {world.base}`")
+        assert "lab init" not in outcome.message
 
     async def test_lab_main_holding_more_than_the_engine_and_its_ledger(
         self, tmp_path: Path
     ) -> None:
         world = make_world(tmp_path)
         tip = world.git.add_commit({"engines.json": "[]\n", "shared/lib.py": "s\n"}, [world.base])
+        world.git.refs[LAB_MAIN] = world.git.refs["refs/lab/recorded"] = tip
+
+        outcome = await _anchor(world)
+
+        _assert_refused(
+            world, outcome, "layout", "engines.json, shared/lib.py", "refs/lab/recorded"
+        )
+        assert "lab init" not in outcome.message
+        assert world.git.refs[LAB_MAIN] == tip
+
+    async def test_lab_main_moved_by_hand_onto_more_than_the_engine(self, tmp_path: Path) -> None:
+        world = make_world(tmp_path)
+        tip = world.git.add_commit({"engines.json": "[]\n", "shared/lib.py": "s\n"}, [world.base])
         world.git.refs[LAB_MAIN] = tip
 
         outcome = await _anchor(world)
 
-        _assert_refused(world, outcome, "layout", "engines.json, shared/lib.py", "`lab init`")
+        _assert_refused(
+            world, outcome, "tip", f"`git update-ref refs/heads/lab/main {world.base} {tip}`"
+        )
         assert world.git.refs[LAB_MAIN] == tip
 
     async def test_an_engine_change_committed_straight_onto_lab_main(self, tmp_path: Path) -> None:
@@ -162,22 +210,38 @@ class TestRefusals:
         _assert_refused(world, await _anchor(world), "runner")
 
     @pytest.mark.parametrize("which", ["tip", "random-engine", "milestone"])
-    async def test_a_worktree_the_runner_would_reuse(self, tmp_path: Path, which: str) -> None:
+    async def test_plays_past_what_an_older_runner_left_at_a_commits_path(
+        self, tmp_path: Path, which: str
+    ) -> None:
+        # Older runners built at .worktrees/<commit>. The runner now checks each
+        # commit out in a new directory of its own under .worktrees/, and touches
+        # nothing else there, so nothing at that path is in its way.
         world = make_world(tmp_path, _match(), _match())
         (milestone,) = _with_milestones(world, "m1\n")
         commit = {"tip": world.git.refs[LAB_MAIN], "random-engine": world.head}.get(
             which, milestone
         )
-        (world.repo / ".worktrees" / commit).mkdir(parents=True)
-        world.git.worktrees.add(str(world.repo / ".worktrees" / commit))
-        tip = world.git.refs[LAB_MAIN]
+        there = world.repo / ".worktrees" / commit
+        there.mkdir(parents=True)
+        (there / ".git").write_text("gitdir: elsewhere\n")
+        (there / "work.py").write_text("uncommitted\n")
 
         outcome = await _anchor(world)
 
-        assert (outcome.kind, outcome.check) == ("refused", "worktree")
-        assert f".worktrees/{commit}" in outcome.message
-        assert world.runner.requests == []
-        assert world.git.refs[LAB_MAIN] == tip
+        assert (outcome.kind, outcome.check) == ("milestone", None)
+        assert len(world.runner.requests) == 2
+        assert (there / "work.py").read_text() == "uncommitted\n"
+
+    async def test_a_worktrees_folder_that_is_a_symlink(self, tmp_path: Path) -> None:
+        # As a link to a disk that isn't mounted: the runner couldn't make its worktrees.
+        world = make_world(tmp_path, _match())
+        _unmount_the_worktrees_folder(world)
+
+        outcome = await _anchor(world)
+
+        _assert_refused(world, outcome, "worktree", "a symlink, to")
+        # Refused with the checks, not only as the first match is about to start.
+        assert outcome.message.startswith("the runner makes its worktrees under .worktrees/")
 
     async def test_a_dirty_harness(self, tmp_path: Path) -> None:
         world = make_world(tmp_path)
@@ -190,6 +254,32 @@ class TestRefusals:
         (world.repo / "books" / "test.epd").unlink()
 
         _assert_refused(world, await _anchor(world), "book")
+
+    async def test_a_rejected_ref_ahead_of_the_ledger(self, tmp_path: Path) -> None:
+        # Both refs moved back past rejected attempt 2: a run recorded as id 2
+        # would make that permanent, and the rejected engine could be tried again.
+        world = make_world(tmp_path, finished(), finished(), finished("H0"), _match())
+        first = await run_attempt(
+            world.lab, AttemptRequest("first", world.base, world.candidate), asyncio.Event()
+        )
+        assert first.kind == "accepted"
+        accepted = world.git.refs[LAB_MAIN]
+        rejected = world.git.add_commit({f"{ENGINE_DIR}/engine.py": "v3\n"}, [accepted])
+        second = await run_attempt(
+            world.lab, AttemptRequest("second", accepted, rejected), asyncio.Event()
+        )
+        assert second.kind == "rejected"
+        world.git.refs[LAB_MAIN] = world.git.refs["refs/lab/recorded"] = accepted
+        played = len(world.runner.requests)
+
+        outcome = await _anchor(world)
+
+        assert (outcome.kind, outcome.check, outcome.entry) == ("refused", "rejected-ref", None)
+        assert "refs/lab/rejected/2" in outcome.message
+        assert "next entry is 2" in outcome.message
+        assert len(world.runner.requests) == played
+        assert world.git.refs[LAB_MAIN] == accepted
+        assert "refs/lab/pending" not in world.git.refs
 
     async def test_lab_main_without_the_engine(self, tmp_path: Path) -> None:
         world = make_world(tmp_path)
@@ -486,16 +576,12 @@ class TestFailures:
         assert world.runner.requests == []
         assert world.git.refs[LAB_MAIN] == world.base
 
-    async def test_a_worktree_that_turns_up_between_matches(self, tmp_path: Path) -> None:
+    async def test_a_worktrees_folder_that_stops_being_one_between_matches(
+        self, tmp_path: Path
+    ) -> None:
         world = make_world(tmp_path, _match(), _match())
-        (milestone,) = _with_milestones(world, "m1\n")
-
-        def make_one(request: RunRequest, stop: asyncio.Event) -> None:
-            there = world.repo / ".worktrees" / milestone
-            there.mkdir(parents=True)
-            world.git.worktrees.add(str(there))
-
-        world.runner.on_run = make_one
+        _with_milestones(world, "m1\n")
+        world.runner.on_run = lambda request, stop: _unmount_the_worktrees_folder(world)
 
         outcome = await _anchor(world)
 
@@ -504,6 +590,30 @@ class TestFailures:
         entry = _last_anchor(world)
         assert entry.reasons == ["worktree"]
         assert "milestone 1" in entry.message
+        assert "a symlink, to" in entry.message
+        assert "refs/lab/pending" not in world.git.refs
+
+    async def test_a_worktrees_folder_that_stops_being_one_just_before_the_first_match(
+        self, tmp_path: Path
+    ) -> None:
+        # After the checks, before refs/lab/pending: nothing has played, so nothing counts.
+        world = make_world(tmp_path, _match())
+        _turn_up_after_the_checks(world, lambda: _unmount_the_worktrees_folder(world))
+
+        outcome = await _anchor(world)
+
+        _assert_refused(world, outcome, "worktree", "a symlink, to")
+        assert world.git.refs[LAB_MAIN] == world.base
+        assert "refs/lab/pending" not in world.git.refs
+
+    async def test_a_ref_lock_left_just_before_the_first_match(self, tmp_path: Path) -> None:
+        world = make_world(tmp_path, _match())
+        _turn_up_after_the_checks(world, lambda: world.git.locked.add("packed-refs"))
+
+        outcome = await _anchor(world)
+
+        _assert_refused(world, outcome, "ref-lock", "packed-refs.lock")
+        assert "refs/lab/pending" not in world.git.refs
 
     async def test_a_harness_change_between_matches_is_recorded(self, tmp_path: Path) -> None:
         world = make_world(tmp_path, _match(), _match())

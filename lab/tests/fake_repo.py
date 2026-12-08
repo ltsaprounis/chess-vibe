@@ -12,7 +12,7 @@ import hashlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
-from lab.git import GitError, RefUpdate
+from lab.git import GitError, NotAFileError, RefUpdate
 
 
 def _under(found: Sequence[str], paths: Sequence[str]) -> list[str]:
@@ -43,8 +43,6 @@ class FakeRepo:
     # "packed-refs" for packed-refs.lock, which any delete needs.
     locked: set[str] = field(default_factory=lambda: set[str]())
     symbolic: set[str] = field(default_factory=lambda: set[str]())
-    # Paths git has as worktrees, whether or not they're still there.
-    worktrees: set[str] = field(default_factory=lambda: set[str]())
     # File modes other than 100644, by commit and path, such as 120000 for a symlink.
     modes: dict[tuple[str, str], str] = field(default_factory=lambda: dict[tuple[str, str], str]())
 
@@ -144,17 +142,26 @@ class FakeRepo:
     def read_file(self, commit: str, path: str) -> str | None:
         files = self._get(commit).files
         if path not in files and any(p.startswith(f"{path}/") for p in files):
-            raise GitError(f"{path} at {commit} isn't a file, it's a tree")
+            raise NotAFileError(f"{path} at {commit} isn't a file, it's a tree")
         return files.get(path)
+
+    def is_ancestor(self, ancestor: str, commit: str) -> bool:
+        seen: set[str] = set()
+        todo = [commit]
+        while todo:
+            current = todo.pop()
+            if current == ancestor:
+                return True
+            if current not in seen:
+                seen.add(current)
+                todo.extend(self._get(current).parents)
+        return False
 
     def dirty(self, paths: Sequence[str]) -> list[str]:
         return _under(self.dirty_paths, paths)
 
     def unwatched(self, paths: Sequence[str]) -> list[str]:
         return _under(self.unwatched_paths, paths)
-
-    def worktree_paths(self) -> list[str]:
-        return sorted(self.worktrees)
 
     def checked_out_branches(self) -> set[str]:
         return set(self.checked_out)

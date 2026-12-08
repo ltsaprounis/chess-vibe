@@ -51,9 +51,10 @@ from lab.preflight import (
     require_creatable,
     require_lab_tip,
     require_lockable,
-    require_no_runner_worktrees,
+    require_no_rejected_ahead,
     require_runner,
-    runner_worktree_problem,
+    require_worktrees_folder,
+    worktrees_folder_problem,
 )
 from lab.refusal import Refused
 from lab.runs import RunReport, RunRequest
@@ -124,6 +125,9 @@ def _prepare(lab: Lab, tip: str) -> _Prepared:
     if tree is None:
         raise Refused("lab-main", f"{LAB_MAIN_BRANCH} has no {ENGINE_DIR}/")
     require_lab_tip(git, tip, ledger)
+    # The run would take the id of an attempt whose record lab/main was moved
+    # back past, and make that permanent.
+    require_no_rejected_ahead(git, ledger)
     earlier = ledger.anchor_for_tree(tree)
     if earlier is not None:
         raise Refused(
@@ -135,9 +139,9 @@ def _prepare(lab: Lab, tip: str) -> _Prepared:
     milestones = ledger.milestones()
     opponents = [_Opponent(RANDOM_ENGINE_ID, RANDOM_ENGINE_ID, harness.commit)]
     opponents += [_Opponent(f"milestone {m.milestone}", ENGINE_ID, m.version) for m in milestones]
-    require_no_runner_worktrees(git, lab.repo, [tip, *(o.commit for o in opponents)])
+    require_worktrees_folder(lab.repo)
     require_creatable(git, tip, [(PENDING_REF, "pending")], "before the first match")
-    require_lockable(git, tip)
+    require_lockable(git)
     return _Prepared(
         id=ledger.next_id(),
         tip=tip,
@@ -294,11 +298,14 @@ async def run_anchor(lab: Lab, stop: asyncio.Event) -> Outcome:
         stop: Set to stop the run early, as a signal handler does.
 
     Returns:
-        ``milestone``, ``flagged`` or ``failed`` with the entry recorded;
-        ``refused``; or ``failed`` with nothing recorded, when a signal or a
-        harness change stopped the run before its first match. Any of them
-        may first record what an earlier command left in refs/lab/pending,
-        and its message then starts by saying so.
+        ``milestone``, ``flagged`` or ``failed`` with the entry recorded, a
+        failure's with no matches if a signal came as refs/lab/pending was
+        written and git couldn't take it back; ``refused``; or ``failed`` with
+        nothing recorded, when a signal or a harness change stopped the run
+        before its first match. Any of them may first record what an earlier
+        command left in refs/lab/pending, and its message then starts by
+        saying so. If the lab crashes or is killed once it has written
+        refs/lab/pending, the next command records the run as failed.
     """
     started_at = lab.now()
     first = ""
@@ -327,9 +334,9 @@ async def _play(
                 [HARNESS_CHANGED], f"before the match against {opponent.name}, {change}"
             )
             break
-        in_way = runner_worktree_problem(lab.git, lab.repo, [prepared.tip, opponent.commit])
-        if in_way is not None:
-            message = f"before the match against {opponent.name}, {in_way}"
+        no_worktrees = worktrees_folder_problem(lab.repo)
+        if no_worktrees is not None:
+            message = f"before the match against {opponent.name}, {no_worktrees}"
             if pending is None:
                 return Outcome("refused", message, "worktree")
             stopped = _Stopped([WORKTREE], message)
@@ -340,7 +347,14 @@ async def _play(
             )
             break
         if pending is None:
-            # Right before the first match: from here on, the run counts.
+            # Right before the first match: from here on, the run counts. The
+            # record's deletes need packed-refs.lock, which a git killed since
+            # the checks can have left, to fail the record after the matches.
+            try:
+                require_lockable(lab.git)
+            except Refused as e:
+                message = f"before the match against {opponent.name}, {e.message}"
+                return Outcome("refused", message, e.check)
             unrecorded = _Stopped(
                 [UNRECORDED], "the lab stopped during its matches without recording them"
             )

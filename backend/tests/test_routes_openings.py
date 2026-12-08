@@ -140,7 +140,7 @@ class TestOpeningsRoutes:
     def test_oversized_rejection_leaks_no_path(
         self, client: TestClient, data_dir: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Per the #169/#171 invariant, no filesystem path in the detail."""
+        """No filesystem path in the detail, since API responses never expose one."""
         monkeypatch.setattr(openings, "MAX_BOOK_UPLOAD_BYTES", 8)
 
         resp = client.post(
