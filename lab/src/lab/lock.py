@@ -24,7 +24,10 @@ until it next writes a line, then cleans up and stops, and until then the
 next command is refused. No pid decides whether a runner still runs, so a
 pid the system has since given another process can't mislead it. The file
 names the lab's pid and, while a runner runs, the runner's, for the
-refusal's message.
+refusal's message. That record can be out of date: a lab killed as it
+starts a runner hasn't named it yet, and a killed lab's pids stay there
+until the next command to take the lock replaces them. So the refusal
+also says how to list what holds the lock.
 
 The lock can't see a runner started some other way, such as from the web
 UI's SPRT page, which shares the machine the same way, so don't start runs
@@ -37,6 +40,7 @@ import fcntl
 import logging
 import os
 import re
+import shlex
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -53,20 +57,6 @@ _RECORD_LIMIT = 256
 _RECORD_LINE = re.compile(r"(lab|runner) ([0-9]+)")
 
 
-def _write(fd: int, text: str) -> None:
-    """Replace the lock file's record with ``text``.
-
-    The record only names pids for a refusal's message, and the lock is the
-    open file itself, so a record that can't be written stops nothing.
-    """
-    data = text.encode()
-    try:
-        os.pwrite(fd, data, 0)
-        os.ftruncate(fd, len(data))
-    except OSError as e:
-        logger.warning("Couldn't write the lab's pids into %s: %s", LOCK_NAME, e)
-
-
 class HeldLock:
     """The lab's lock, held by a command, and the record of who holds it.
 
@@ -81,15 +71,42 @@ class HeldLock:
     def __init__(self, fd: int) -> None:
         self.fd = fd
         self._lab = f"lab {os.getpid()}\n"
-        _write(fd, self._lab)
+        self._record = ""
+        self._write(self._lab)
 
     def runner_started(self, pid: int) -> None:
         """Name a runner the lab has handed the lock to, beside the lab, while it runs."""
-        _write(self.fd, f"{self._lab}runner {pid}\n")
+        self._write(f"{self._lab}runner {pid}\n")
 
     def runner_stopped(self) -> None:
         """Take the runner out of the record, once it has exited."""
-        _write(self.fd, self._lab)
+        self._write(self._lab)
+
+    def lab_stopped(self) -> None:
+        """Clear the record as the lab lets go of the lock, if it names only the lab.
+
+        Anything else it names, such as a runner the lab couldn't stop, still
+        holds the lock, so it stays named.
+        """
+        if self._record == self._lab:
+            self._write("")
+
+    def _write(self, record: str) -> None:
+        """Replace the lock file's record with ``record``.
+
+        The old record goes first, so a command that reads it meanwhile finds
+        no pids, rather than some of the old ones beside the new. The record
+        only names pids for a refusal's message, and the lock is the open file
+        itself, so a record that can't be written stops nothing.
+        """
+        self._record = record
+        data = record.encode()
+        try:
+            os.ftruncate(self.fd, 0)
+            if data:
+                os.pwrite(self.fd, data, 0)
+        except OSError as e:
+            logger.warning("Couldn't write the lab's pids into %s: %s", LOCK_NAME, e)
 
 
 def _open(directory: Path) -> int:
@@ -108,22 +125,32 @@ def _open(directory: Path) -> int:
         os.close(fd)
 
 
-def _busy(record: bytes) -> Refused:
-    """The refusal for a lock held by another command, or by a runner it started."""
+def _busy(record: bytes, lock_file: Path) -> Refused:
+    """The refusal for a lock held by another command, or by a runner it started.
+
+    The pids come from the record, which can be out of date, so the message
+    also says how to list what holds the lock.
+    """
     pids: dict[str, str] = {}
     for line in record.decode(errors="replace").splitlines():
         found = _RECORD_LINE.fullmatch(line)
         if found is not None:
             pids[found[1]] = found[2]
     holder = f"another lab command is running in this repository (pid {pids.get('lab', 'unknown')})"
+    listed = f"`lsof {shlex.quote(str(lock_file))}` lists what has its file open"
     runner = pids.get("runner")
     if runner is None:
-        return Refused("busy", f"{holder}: wait for it to finish")
+        return Refused(
+            "busy",
+            f"{holder}: wait for it to finish. If that command has gone, something it started "
+            f"still holds the lock: {listed}",
+        )
     return Refused(
         "busy",
         f"{holder}, with the runner it started (pid {runner}): wait for it to finish. If that "
         "command was killed, its runner holds the lock until it stops by itself, at its next "
-        "line of output, usually within a game",
+        "line of output, usually within a game. If it has already stopped, something else "
+        f"holds the lock: {listed}",
     )
 
 
@@ -135,18 +162,25 @@ def exclusive(directory: Path) -> Iterator[HeldLock]:
         directory: The repository's git directory.
 
     Yields:
-        The lock, which the command hands to each runner it starts.
+        The lock, which the command hands to each runner it starts. The
+        record names the command until it lets go of the lock, and after
+        that while a runner it started still holds it.
 
     Raises:
         Refused: If another lab command holds the lock, or a runner one
-            started does. Its message gives their pids.
+            started does. Its message gives their pids as the record names
+            them, and the ``lsof`` command that lists what holds the lock.
     """
     fd = _open(directory)
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise _busy(os.pread(fd, _RECORD_LIMIT, 0)) from None
-        yield HeldLock(fd)
+            raise _busy(os.pread(fd, _RECORD_LIMIT, 0), directory / LOCK_NAME) from None
+        held = HeldLock(fd)
+        try:
+            yield held
+        finally:
+            held.lab_stopped()
     finally:
         os.close(fd)

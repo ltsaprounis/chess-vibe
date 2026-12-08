@@ -22,10 +22,24 @@ from lab.runs import RunRequest
 from lab.services import Lab
 from typer.testing import CliRunner
 
+from tests import fakes
 from tests.doubles import World, broken, finished, make_world
 from tests.fake_repo import FakeRepo
+from tests.fakes import FakeProcess
+from tests.helpers import config_data, is_the_held_lock, toml_dumps
 
 RUNNER = CliRunner()
+
+REQUEST = RunRequest(
+    label="attempt 1 fast SPRT",
+    base="lab-engine:aaaa",
+    test="lab-engine:bbbb",
+    tc="wtime=1000,btime=1000,winc=10,binc=10",
+    concurrency=2,
+    book="books/test.epd",
+    max_games=100,
+    timeout_s=30.0,
+)
 
 
 def _plain(text: str) -> bool:
@@ -222,7 +236,7 @@ class TestAttempt:
         handed: list[HeldLock] = []
 
         def lab_for(held: HeldLock) -> Lab:
-            assert os.path.samestat(os.fstat(held.fd), (lock_dir / LOCK_NAME).stat())
+            assert is_the_held_lock(held.fd, lock_dir / LOCK_NAME)
             with pytest.raises(Refused) as caught, exclusive(lock_dir):
                 pass
             assert caught.value.check == "busy"
@@ -419,6 +433,45 @@ class TestOpenRepo:
 
         assert refused.value.check == "repo"
         assert "gone" in refused.value.message
+
+
+class TestOpenSession:
+    @pytest.mark.asyncio
+    async def test_its_runner_is_started_holding_the_lock(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The commands run with the lab open_session sets up. Its runner not
+        # handed the lock would let a lab killed alone free the lock while
+        # that runner played on. Nothing here runs git or starts a process.
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        git_dir = tmp_path / "git"
+        git_dir.mkdir()
+        config = tmp_path / "lab.toml"
+        config.write_text(toml_dumps(config_data()))
+        started: list[dict[str, object]] = []
+
+        def toplevel(self: Git) -> Path:
+            return repo
+
+        def common_dir(self: Git) -> Path:
+            return git_dir
+
+        async def create(*argv: str, **kwargs: object) -> FakeProcess:
+            started.append(kwargs)
+            return FakeProcess([fakes.start(), fakes.complete()])
+
+        monkeypatch.setattr(Git, "toplevel", toplevel)
+        monkeypatch.setattr(Git, "common_dir", common_dir)
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", create)
+
+        session = cli.open_session(repo, config)
+        with exclusive(session.lock_dir) as held:
+            report = await session.lab(held).runner.run(REQUEST, asyncio.Event())
+
+        assert session.lock_dir == git_dir
+        assert report.succeeded
+        assert [kwargs["pass_fds"] for kwargs in started] == [(held.fd,)]
 
 
 class TestReport:
