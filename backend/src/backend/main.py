@@ -1,8 +1,8 @@
 """FastAPI application factory and lifespan management.
 
 Creates the backend application with CORS middleware, mounts all
-routes and WebSocket handlers, and manages startup/shutdown lifecycle
-including SPRT recovery.
+routes and WebSocket handlers, sets up logging, and manages
+startup/shutdown lifecycle including SPRT recovery.
 """
 
 from __future__ import annotations
@@ -29,7 +29,7 @@ from shared.utils import get_repo_root
 from backend.routes import engines, games, openings, sprt
 from backend.services.engine_pool import EnginePool
 from backend.services.game_manager import GameManager
-from backend.services.sprt_service import SPRTService
+from backend.services.sprt_service import RUNNER_LOGGER_NAME, SPRTService
 from backend.ws import play as ws_play
 from backend.ws import sprt as ws_sprt
 
@@ -37,6 +37,31 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_DATA_DIR = Path("data")
 _DEFAULT_RUNNER_PYTHON = "sprt-runner/.venv/bin/python"
+_LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
+
+
+def _configure_logging() -> None:
+    """Send INFO and above to stderr with a timestamp, level and logger name.
+
+    uvicorn sets up only its own loggers, which have handlers of their own
+    and don't propagate to the root logger. Without this, the backend's
+    records below WARNING went nowhere, and the rest reached stderr bare,
+    through logging's last resort.
+
+    The SPRT runner's relayed log shows from WARNING: its INFO lines, an
+    engine starting and stopping, come several to a game and would bury
+    everything else. Its warnings and errors still show, a failed build's
+    whole record and a crash's traceback among them.
+
+    It is a no-op once the root logger has a handler, as under pytest's
+    log capture, or with a logging config given to uvicorn that sets one.
+    Nothing is touched then, the runner's logger included, so such a
+    config stays in charge and can show the runner's INFO lines.
+    """
+    if logging.getLogger().handlers:
+        return
+    logging.basicConfig(level=logging.INFO, format=_LOG_FORMAT)
+    logging.getLogger(RUNNER_LOGGER_NAME).setLevel(logging.WARNING)
 
 
 def _json_safe(value: Any) -> Any:
@@ -124,6 +149,10 @@ def create_app(
 ) -> FastAPI:
     """Create and configure the FastAPI application.
 
+    Also sends INFO and above to stderr, the SPRT runner's relayed log
+    from WARNING, unless logging is set up already (see
+    :func:`_configure_logging`).
+
     Args:
         data_dir: Root data directory for storage.
         runner_python: Path to the Python interpreter in the
@@ -134,6 +163,8 @@ def create_app(
     Returns:
         Configured :class:`FastAPI` application.
     """
+    _configure_logging()
+
     app = FastAPI(
         title="chess-vibe",
         description="Chess engine development suite backend",
