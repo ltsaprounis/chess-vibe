@@ -20,9 +20,9 @@ such as Ctrl-C in a terminal, or a kill of the whole group, reaches both, and
 the runner's own handling ends its workers.
 
 The runner also holds the lab's lock (see :mod:`lab.lock`): it inherits the
-open file the lock belongs to, and the lab names it there from its start
-until it exits. So a runner left running by a lab killed alone keeps the
-next command out until it stops.
+open file the lock belongs to, and the lab names it there once it has
+started, until it exits. So a runner left running by a lab killed alone
+keeps the next command out until it stops.
 """
 
 from __future__ import annotations

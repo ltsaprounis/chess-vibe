@@ -251,15 +251,20 @@ What's recorded:
   recorded as failed (`interrupted`), with git's error. Killed alone, the lab
   leaves its runner to stop by itself, which it does, cleaning up, the next
   time it writes a line, usually within a game. Until then the runner holds
-  the lab's lock, so the next command is refused (`busy`), with the runner's
-  pid in its message. Once the lab's own pid has gone, `kill <runner's pid>`
-  stops the runner sooner: it cleans up on SIGTERM. Don't do that while the
-  lab still runs, since the run would fail, and be recorded. A lab killed
-  during step 4 leaves its check running, in a process group of its own. The
-  check holds the lock in the same way, so the next command is refused
-  (`busy`), with the check's pid in its message, until the check ends. Once
-  the lab's own pid has gone, `pgrep -g <check's pid>` lists what's left of
-  the check, and `kill -- -<check's pid>` ends it sooner: an attempt killed
+  the lab's lock, so the next command is refused (`busy`). The message names
+  the lab's pid and the runner's as `lab.lock` records them, and that record
+  can be out of date: a lab killed just as it started a runner hasn't named
+  it yet, and a killed lab's pids stay there until the next command to take
+  the lock replaces them. So the message also gives the `lsof` command that
+  lists what holds the lock. Once that's only the runner, whose command line
+  (`ps -o command= -p <pid>`) has `sprt_runner run`, `kill <its pid>` stops it
+  sooner: it cleans up on SIGTERM, stopping an engine build first. Don't do
+  that while the lab still runs, since the run would fail, and be recorded.
+  A lab killed during step 4 leaves its check running, in a process group of
+  its own. The check holds the lock in the same way, so the next command is
+  refused (`busy`), with the check's pid in its message, until the check ends.
+  Once the lab's own pid has gone, `pgrep -g <check's pid>` lists what's left
+  of the check, and `kill -- -<check's pid>` ends it sooner: an attempt killed
   during step 4 hasn't been recorded, so it can be made again. Don't do that
   while the lab still runs, since the attempt would be refused as if the
   candidate's checks had failed. A process a check starts that leaves its
