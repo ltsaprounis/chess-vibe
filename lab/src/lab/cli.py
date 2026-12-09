@@ -17,11 +17,11 @@ the runner is stopped, and an attempt that had reached the SPRT, or an anchor
 run that had started a match, is recorded as failed. A signal the command
 started ignoring stays ignored, as SIGHUP does under nohup and SIGINT does
 for a script's background job. If the lab dies instead, the next command
-records it (see :mod:`lab.pending`), once any runner or check the lab left
-running has ended: each holds the lab's lock until it exits (see
-:mod:`lab.lock`). ``lab init`` holds those signals from its dry runs until
-lab/main is written: one before the write stops it, and one during the write
-lets the write finish first.
+records it (see :mod:`lab.pending`). Any runner or check the lab left
+running holds the lab's lock until it exits, so until then the next command
+is refused (see :mod:`lab.lock`). ``lab init`` holds those signals from its
+dry runs until lab/main is written: one before the write stops it, and one
+during the write lets the write finish first.
 """
 
 from __future__ import annotations

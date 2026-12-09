@@ -1,4 +1,4 @@
-"""Tests for running one lab command at a time in a repository, its runner included."""
+"""Tests for running one lab command at a time in a repository, its runners and checks included."""
 
 from __future__ import annotations
 
@@ -193,74 +193,27 @@ def test_names_a_check_beside_the_lab_while_it_runs(tmp_path: Path) -> None:
         assert (tmp_path / LOCK_NAME).read_text() == f"lab {os.getpid()}\n"
 
 
-def _still_there(pgid: int) -> bool:
-    return True
-
-
-def _gone(pgid: int) -> bool:
-    return False
-
-
-def test_a_second_command_is_told_how_to_end_a_check_still_running(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # Step 4's command leads a process group of its own, which its pid
-    # names, and an attempt killed during step 4 hasn't been recorded.
-    monkeypatch.setattr(lock, "_group_left", _still_there)
+def test_a_second_command_is_told_about_the_check(tmp_path: Path) -> None:
     with exclusive(tmp_path) as held:
         held.check_started(FAKE_PID)
         with pytest.raises(Refused) as caught, exclusive(tmp_path):
             pass
 
-    message = caught.value.message
     assert caught.value.check == "busy"
-    assert f"pid {os.getpid()}" in message
-    assert f"step 4's check it started (pid {FAKE_PID})" in message
-    assert "If that command was killed, its check holds the lock until it ends by itself" in message
-    assert "Once the lab's own pid has gone" in message
-    assert f"`pgrep -g {FAKE_PID}`" in message
-    assert f"`kill -- -{FAKE_PID}`" in message
-    assert "can be made again" in message
-    assert "runner it started" not in message
+    # The record can be out of date, so nothing is advised that its pid could
+    # turn against a process group someone else's by now: a killed lab's
+    # watchdog ends the check, and lsof lists what else holds the lock.
+    assert caught.value.message == (
+        f"another lab command is running in this repository (pid {os.getpid()}), with step "
+        f"4's check it started (pid {FAKE_PID}): wait for it to finish. If that command was "
+        "killed, the watchdog it started for step 4 ends the check within 10 s, and the "
+        "attempt can be made again: one killed during its checks isn't recorded. If the check "
+        f"has already ended, something else holds the lock: `lsof "
+        f"{shlex.quote(str(tmp_path / LOCK_NAME))}` lists what has its file open"
+    )
 
 
-def test_a_check_whose_group_has_gone_is_not_advised_to_be_killed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # Its id may belong to another group by now.
-    monkeypatch.setattr(lock, "_group_left", _gone)
-    with exclusive(tmp_path) as held:
-        held.check_started(FAKE_PID)
-        with pytest.raises(Refused) as caught, exclusive(tmp_path):
-            pass
-
-    message = caught.value.message
-    assert caught.value.check == "busy"
-    assert f"step 4's check it started (pid {FAKE_PID}) has ended" in message
-    assert f"`lsof {shlex.quote(str(tmp_path / LOCK_NAME))}`" in message
-    assert "kill" not in message
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    ("group", "left"),
-    [
-        # pytest's own group, which is only looked at, never signalled.
-        pytest.param(os.getpgrp(), True, id="ours"),
-        pytest.param(FAKE_PID, False, id="gone"),
-        # `kill -- -0` would reach the reader's own group, and 1 is init's.
-        pytest.param(0, False, id="zero"),
-        pytest.param(1, False, id="init"),
-        pytest.param(2**80, False, id="too-large"),
-    ],
-)
-def test_whether_a_check_has_anything_left(group: int, left: bool) -> None:
-    assert lock._group_left(group) is left  # pyright: ignore[reportPrivateUsage]
-
-
-def test_the_way_to_list_what_holds_the_lock_quotes_its_path(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_the_way_to_list_what_holds_the_lock_quotes_its_path(tmp_path: Path) -> None:
     directory = tmp_path / "My Repos" / ".git"
     directory.mkdir(parents=True)
     with exclusive(directory) as held:
@@ -270,15 +223,11 @@ def test_the_way_to_list_what_holds_the_lock_quotes_its_path(
         with pytest.raises(Refused) as with_runner, exclusive(directory):
             pass
         held.check_started(FAKE_PID)
-        monkeypatch.setattr(lock, "_group_left", _still_there)
         with pytest.raises(Refused) as with_check, exclusive(directory):
-            pass
-        monkeypatch.setattr(lock, "_group_left", _gone)
-        with pytest.raises(Refused) as with_check_ended, exclusive(directory):
             pass
 
     # What a shell makes of the command, as the message prints it.
-    for caught in (lab_only, with_runner, with_check, with_check_ended):
+    for caught in (lab_only, with_runner, with_check):
         command, listed = caught.value.message.rsplit("`", 2)[-2:]
         assert listed == " lists what has its file open"
         assert shlex.split(command) == ["lsof", str(directory / LOCK_NAME)]

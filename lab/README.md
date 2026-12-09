@@ -253,23 +253,24 @@ What's recorded:
   time it writes a line, usually within a game. Until then the runner holds
   the lab's lock, so the next command is refused (`busy`). The message names
   the lab's pid and the runner's as `lab.lock` records them, and that record
-  can be out of date: a lab killed just as it started a runner hasn't named
-  it yet, and a killed lab's pids stay there until the next command to take
-  the lock replaces them. So the message also gives the `lsof` command that
-  lists what holds the lock. Once that's only the runner, whose command line
-  (`ps -o command= -p <pid>`) has `sprt_runner run`, `kill <its pid>` stops it
-  sooner: it cleans up on SIGTERM, stopping an engine build first. Don't do
-  that while the lab still runs, since the run would fail, and be recorded.
-  A lab killed during step 4 leaves its check running, in a process group of
-  its own. The check holds the lock in the same way, so the next command is
-  refused (`busy`), with the check's pid in its message, until the check ends.
-  Once the lab's own pid has gone, `pgrep -g <check's pid>` lists what's left
-  of the check, and `kill -- -<check's pid>` ends it sooner: an attempt killed
-  during step 4 hasn't been recorded, so it can be made again. Don't do that
-  while the lab still runs, since the attempt would be refused as if the
-  candidate's checks had failed. A process a check starts that leaves its
-  process group, as a daemon does, holds the lock until it exits, named
-  nowhere: `lsof` on `lab.lock`, in the repository's git directory, lists it.
+  can be out of date: a lab killed just as it started a runner or a check
+  hasn't named it yet, and a killed lab's pids stay there until the next
+  command to take the lock replaces them. So the message also gives the `lsof`
+  command that lists what holds the lock. Once that's only the runner, whose
+  command line (`ps -o command= -p <pid>`) has `sprt_runner run`,
+  `kill <its pid>` stops it sooner: it cleans up on SIGTERM, stopping an
+  engine build first. Don't do that while the lab still runs, since the run
+  would fail, and be recorded. A lab killed during step 4 leaves its check
+  running for a moment, in a process group of its own, and holding the lock in
+  the same way: the next command is refused (`busy`), with the check's pid in
+  its message once the lab has named it. A watchdog the lab started for
+  step 4, in a session of its own, ends the check's process group as the lab
+  goes: SIGTERM, then SIGKILL 10 s later, if anything is left. An attempt
+  killed during step 4 hasn't been recorded, so it can be made again. A
+  process a check starts that leaves its process group, as a daemon does,
+  isn't ended. If it kept the lock's descriptor, it holds the lock until it
+  exits, named nowhere, and the `lsof` command lists it; if it didn't, it runs
+  on without the lock.
 
 ## `lab anchor`
 

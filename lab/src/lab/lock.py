@@ -21,14 +21,15 @@ The lab hands the file to every runner it starts, and to each of step 4's
 commands, so the lock stays held while one runs, even once the lab has
 gone. That's what happens when the lab alone is killed, by a SIGKILL to its
 pid, say: its runner plays on until it next writes a line, then cleans up
-and stops, and a check runs on until it ends, and until then the next
-command is refused. No pid decides whether one still runs, so a pid the
-system has since given another process can't mislead it. The file names
-the lab's pid and, while a runner or a check runs, its pid too, for the
-refusal's message. That record can be out of date: a lab killed as it
-starts a runner or a check hasn't named it yet, and a killed lab's pids
-stay there until the next command to take the lock replaces them. So the
-refusal also says how to list what holds the lock.
+and stops, and a check runs on until the watchdog step 4 started ends it
+(see :mod:`lab.watchdog`). Until then the next command is refused. No pid
+decides whether one still runs, so a pid the system has since given another
+process can't mislead it. The file names the lab's pid and, while a runner
+or a check runs, its pid too, for the refusal's message. That record can be
+out of date: a lab killed as it starts a runner or a check hasn't named it
+yet, and a killed lab's pids stay there until the next command to take the
+lock replaces them. So the refusal advises killing nothing by those pids,
+and says how to list what holds the lock.
 
 The lock can't see a runner started some other way, such as from the web
 UI's SPRT page, which shares the machine the same way, so don't start runs
@@ -46,6 +47,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+from lab.correctness import DEFAULT_GRACE_S
 from lab.refusal import Refused
 
 logger = logging.getLogger(__name__)
@@ -134,30 +136,12 @@ def _open(directory: Path) -> int:
         os.close(fd)
 
 
-def _group_left(pgid: int) -> bool:
-    """Whether process group ``pgid`` still has a process in it, for a refusal's wording only.
-
-    While it has, the system can't give its id to another group, so it's
-    safe to advise killing it. 0 and 1 never are: ``kill -- -0`` signals the
-    reader's own group.
-    """
-    if pgid <= 1:
-        return False
-    try:
-        os.killpg(pgid, 0)
-    except (ProcessLookupError, OverflowError):
-        return False
-    except PermissionError:
-        # It's there, if only as an exited process not yet reaped.
-        return True
-    return True
-
-
 def _busy(record: bytes, lock_file: Path) -> Refused:
     """The refusal for a lock held by another command, or by a runner or check it started.
 
     The pids come from the record, which can be out of date, so the message
-    also says how to list what holds the lock.
+    advises nothing they could turn against a process someone else's by now,
+    and says how to list what holds the lock.
     """
     pids: dict[str, str] = {}
     for line in record.decode(errors="replace").splitlines():
@@ -167,22 +151,14 @@ def _busy(record: bytes, lock_file: Path) -> Refused:
     holder = f"another lab command is running in this repository (pid {pids.get('lab', 'unknown')})"
     listed = f"`lsof {shlex.quote(str(lock_file))}` lists what has its file open"
     check = pids.get("check")
-    if check is not None and not _group_left(int(check)):
-        return Refused(
-            "busy",
-            f"{holder}, and step 4's check it started (pid {check}) has ended, but something "
-            f"it started still holds the lock: {listed}",
-        )
     if check is not None:
-        # Each check leads a process group of its own, which its pid names.
         return Refused(
             "busy",
             f"{holder}, with step 4's check it started (pid {check}): wait for it to finish. "
-            "If that command was killed, its check holds the lock until it ends by itself. "
-            f"Once the lab's own pid has gone, `pgrep -g {check}` lists what's left of the "
-            f"check, and `kill -- -{check}` ends it: an attempt killed during its checks "
-            "hasn't been recorded, so it can be made again. If it has already ended, something "
-            f"else holds the lock: {listed}",
+            "If that command was killed, the watchdog it started for step 4 ends the check "
+            f"within {DEFAULT_GRACE_S:g} s, and the attempt can be made again: one killed "
+            "during its checks isn't recorded. If the check has already ended, something else "
+            f"holds the lock: {listed}",
         )
     runner = pids.get("runner")
     if runner is None:
