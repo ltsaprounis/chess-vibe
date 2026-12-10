@@ -179,8 +179,8 @@ def test_a_second_command_is_told_about_the_runner(tmp_path: Path) -> None:
         f"another lab command is running in this repository (pid {os.getpid()}), with the "
         f"runner it started (pid {FAKE_PID}): wait for it to finish. If that command was "
         "killed, its runner holds the lock until it stops by itself, at its next line of "
-        "output, usually within a game. If it has already stopped, something else holds the "
-        f"lock: `lsof {shlex.quote(str(tmp_path / LOCK_NAME))}` lists what has its file open"
+        "output, usually within a game. If the lock is still held after that, "
+        f"`lsof {shlex.quote(str(tmp_path / LOCK_NAME))}` lists what has its file open"
     )
 
 
@@ -202,14 +202,15 @@ def test_a_second_command_is_told_about_the_check(tmp_path: Path) -> None:
     assert caught.value.check == "busy"
     # The record can be out of date, so nothing is advised that its pid could
     # turn against a process group someone else's by now: a killed lab's
-    # watchdog ends the check, and lsof lists what else holds the lock.
+    # watchdog ends the check, and if the watchdog was killed too, lsof lists
+    # the check.
     assert caught.value.message == (
         f"another lab command is running in this repository (pid {os.getpid()}), with step "
         f"4's check it started (pid {FAKE_PID}): wait for it to finish. If that command was "
         "killed, the watchdog it started for step 4 ends the check within 10 s, and the "
-        "attempt can be made again: one killed during its checks isn't recorded. If the check "
-        f"has already ended, something else holds the lock: `lsof "
-        f"{shlex.quote(str(tmp_path / LOCK_NAME))}` lists what has its file open"
+        "attempt can be made again: one killed during its checks isn't recorded. If the lock "
+        f"is still held after that, `lsof {shlex.quote(str(tmp_path / LOCK_NAME))}` lists "
+        "what has its file open"
     )
 
 

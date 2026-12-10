@@ -141,7 +141,10 @@ def _busy(record: bytes, lock_file: Path) -> Refused:
 
     The pids come from the record, which can be out of date, so the message
     advises nothing they could turn against a process someone else's by now,
-    and says how to list what holds the lock.
+    and says how to list what holds the lock. Nor can it tell whether what a
+    killed lab left will end by itself: a runner in a hung engine build
+    won't, nor a check whose watchdog was killed too. So its advice holds
+    either way.
     """
     pids: dict[str, str] = {}
     for line in record.decode(errors="replace").splitlines():
@@ -157,8 +160,7 @@ def _busy(record: bytes, lock_file: Path) -> Refused:
             f"{holder}, with step 4's check it started (pid {check}): wait for it to finish. "
             "If that command was killed, the watchdog it started for step 4 ends the check "
             f"within {DEFAULT_GRACE_S:g} s, and the attempt can be made again: one killed "
-            "during its checks isn't recorded. If the check has already ended, something else "
-            f"holds the lock: {listed}",
+            f"during its checks isn't recorded. If the lock is still held after that, {listed}",
         )
     runner = pids.get("runner")
     if runner is None:
@@ -171,8 +173,7 @@ def _busy(record: bytes, lock_file: Path) -> Refused:
         "busy",
         f"{holder}, with the runner it started (pid {runner}): wait for it to finish. If that "
         "command was killed, its runner holds the lock until it stops by itself, at its next "
-        "line of output, usually within a game. If it has already stopped, something else "
-        f"holds the lock: {listed}",
+        f"line of output, usually within a game. If the lock is still held after that, {listed}",
     )
 
 

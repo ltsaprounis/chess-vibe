@@ -262,8 +262,8 @@ class FakeWatchdogOutput:
 class FakeWatchdog:
     """Stands in for step 4's watchdog process, recording what the lab tells it in ``told``.
 
-    It says it's ready, as the real one does once it has started, unless
-    ``ready`` is False: then it writes ``said`` to its stderr and exits with
+    It writes ``out`` to its stdout, by default that it's ready, as the real
+    one does once it has started, and ``err`` to its stderr, and exits with
     ``exit_code``. With ``silent``, it says nothing at all. With ``hang``,
     it never exits. With ``stderr_open``, its stderr never ends either, as a
     process stuck in the kernel keeps its pipes open.
@@ -273,8 +273,8 @@ class FakeWatchdog:
         self,
         told: list[str],
         *,
-        ready: bool = True,
-        said: bytes = b"",
+        out: bytes = b"ready\n",
+        err: bytes = b"",
         exit_code: int = 0,
         silent: bool = False,
         hang: bool = False,
@@ -283,8 +283,8 @@ class FakeWatchdog:
         self.pid = FAKE_PID + 1
         self.returncode: int | None = None
         self.stdin = FakeWatchdogInput(told)
-        self.stdout = FakeWatchdogOutput(b"ready\n" if ready else b"", silent=silent)
-        self.stderr = FakeWatchdogOutput(said, silent=stderr_open)
+        self.stdout = FakeWatchdogOutput(out, silent=silent)
+        self.stderr = FakeWatchdogOutput(err, silent=stderr_open)
         self.killed = 0
         self._exit_code = exit_code
         self._hang = hang

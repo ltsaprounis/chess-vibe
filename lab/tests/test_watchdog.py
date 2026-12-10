@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 import lab.watchdog as watchdog
@@ -100,10 +101,16 @@ class TestMain:
         self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
     ) -> None:
         # The lab starts no command until it has.
-        monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+        said_by_then: list[str] = []
+
+        def reading() -> Iterator[str]:
+            said_by_then.append(capsys.readouterr().out)
+            yield from ()
+
+        monkeypatch.setattr(sys, "stdin", reading())
 
         assert watchdog.main(["2.5"]) == 0
-        assert capsys.readouterr().out == f"{watchdog.READY}\n"
+        assert said_by_then == [f"{watchdog.READY}\n"]
 
     def test_ends_the_group_named_when_its_input_ends(
         self, monkeypatch: pytest.MonkeyPatch
@@ -142,9 +149,12 @@ class TestTheWatchdogProcess:
     def _group(tmp_path: Path, ignoring_sigterm: bool) -> tuple[subprocess.Popen[bytes], int]:
         """A process group as a check leaves it: a leader, and a member that may ignore SIGTERM."""
         member_pid = tmp_path / "member"
-        member = "import signal, time\n"
+        member = "import os, signal, time\n"
         if ignoring_sigterm:
             member += "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        # The member writes its own pid, so one that ignores SIGTERM already does
+        # by the time a test has its pid.
+        member += f"open({str(member_pid)!r}, 'w').write(str(os.getpid()))\n"
         member += "time.sleep(60)\n"
         leader = subprocess.Popen(
             [
@@ -152,7 +162,6 @@ class TestTheWatchdogProcess:
                 "-c",
                 "import subprocess, sys, time\n"
                 f"m = subprocess.Popen([sys.executable, '-c', {member!r}])\n"
-                f"open({str(member_pid)!r}, 'w').write(str(m.pid))\n"
                 "time.sleep(60)\n",
             ],
             start_new_session=True,
@@ -193,8 +202,11 @@ class TestTheWatchdogProcess:
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(leader.pid, signal.SIGKILL)
             leader.wait()
-        if not self._gone(member):
-            os.kill(member, signal.SIGKILL)
+        # It may be gone, or be reaped by init at any moment; while it's in
+        # the leader's group, its pid can't be anyone else's.
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            if os.getpgid(member) == leader.pid:
+                os.kill(member, signal.SIGKILL)
 
     def test_the_group_named_when_the_lab_goes_gets_sigterm(self, tmp_path: Path) -> None:
         leader, member = self._group(tmp_path, ignoring_sigterm=False)

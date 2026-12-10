@@ -91,6 +91,7 @@ class Step:
         self.lock = StepLock(self.events)
         self.started: list[tuple[tuple[str, ...], dict[str, object]]] = []
         self.watchdog = FakeWatchdog(self.events)
+        self.watchdog_error: OSError | None = None
         self.commands = [Command(self.events)]
         self.repo = tmp_path / "repo"
         self.repo.mkdir()
@@ -100,6 +101,8 @@ class Step:
         async def create(*argv: str, **kwargs: object) -> object:
             self.started.append((argv, kwargs))
             if "lab.watchdog" in argv:
+                if self.watchdog_error is not None:
+                    raise self.watchdog_error
                 return self.watchdog
             return self.commands.pop(0)
 
@@ -278,8 +281,8 @@ async def test_a_cancel_while_the_command_gets_its_grace_period_still_ends_it(
 async def test_a_watchdog_that_cannot_start_stops_the_step_before_its_commands(
     step: Step,
 ) -> None:
-    said = b"Traceback (most recent call last):\nModuleNotFoundError: No module named 'lab'\n"
-    step.watchdog = FakeWatchdog(step.events, ready=False, said=said, exit_code=1)
+    err = b"Traceback (most recent call last):\nModuleNotFoundError: No module named 'lab'\n"
+    step.watchdog = FakeWatchdog(step.events, out=b"", err=err, exit_code=1)
 
     result = await step.run()
 
@@ -288,6 +291,32 @@ async def test_a_watchdog_that_cannot_start_stops_the_step_before_its_commands(
     assert result.message == (
         "the checks' watchdog couldn't start: ModuleNotFoundError: No module named 'lab'"
     )
+    assert len(step.started) == 1
+    assert step.watchdog.killed == 1
+
+
+async def test_a_watchdog_the_system_cannot_start_stops_the_step(step: Step) -> None:
+    # As when the Python the lab runs on has been removed.
+    step.watchdog_error = FileNotFoundError(2, "No such file or directory", "python")
+
+    result = await step.run()
+
+    assert not result.passed
+    assert not result.ran
+    assert result.message == (
+        "the checks' watchdog couldn't start: [Errno 2] No such file or directory: 'python'"
+    )
+    assert len(step.started) == 1
+
+
+async def test_a_watchdog_that_says_anything_else_stops_the_step(step: Step) -> None:
+    step.watchdog = FakeWatchdog(step.events, out=b"hello\n")
+
+    result = await step.run()
+
+    assert not result.passed
+    assert not result.ran
+    assert result.message == "the checks' watchdog couldn't start: it said 'hello', not 'ready'"
     assert len(step.started) == 1
     assert step.watchdog.killed == 1
 
