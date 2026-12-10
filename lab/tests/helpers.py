@@ -1,9 +1,12 @@
-"""Builders shared by the lab's tests."""
+"""Builders and checks shared by the lab's tests."""
 
 from __future__ import annotations
 
 import copy
+import fcntl
 import json
+import os
+from pathlib import Path
 from typing import Any
 
 # A complete, valid configuration, as the TOML file's tables.
@@ -87,3 +90,19 @@ def toml_dumps(data: dict[str, Any]) -> str:
         lines.append(f"\n[{name}]")
         lines.extend(f"{key} = {_toml_value(value)}" for key, value in table.items())
     return "\n".join(lines) + "\n"
+
+
+def is_the_held_lock(fd: int, lock_file: Path) -> bool:
+    """Whether ``fd`` is the open file that holds the lab's lock on ``lock_file``.
+
+    Call it while the lock is held. Locking again through that open file
+    succeeds, and changes nothing. Through any other open of the file it
+    fails, so a second open of the same file isn't taken for it.
+    """
+    if not os.path.samestat(os.fstat(fd), lock_file.stat()):
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    return True

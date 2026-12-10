@@ -7,7 +7,9 @@ would:
 - ``fast``: answers every ``go`` at once;
 - ``slow``: takes a second over every move, so with a short clock it loses
   on time at its first move;
-- ``think:<ms>``: takes that many milliseconds over every move.
+- ``think:<ms>``: takes that many milliseconds over every move;
+- ``wait:<path>``: answers each ``go`` once ``<path>`` exists, so a test
+  decides when its games move on.
 
 It always plays the first legal move in UCI order, so games are repeatable.
 It runs on the lab venv's interpreter, which has python-chess through shared.
@@ -17,19 +19,30 @@ from __future__ import annotations
 
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import chess
 
 
-def _delay() -> float:
+def _thinking() -> Callable[[], None]:
+    """What the engine does before it answers a ``go``, as its mode file says."""
     mode = (Path(__file__).resolve().parent / "mode").read_text().strip()
     if mode == "fast":
-        return 0.0
+        return lambda: None
     if mode == "slow":
-        return 1.0
+        return lambda: time.sleep(1.0)
     if mode.startswith("think:"):
-        return int(mode.removeprefix("think:")) / 1000.0
+        delay = int(mode.removeprefix("think:")) / 1000.0
+        return lambda: time.sleep(delay)
+    if mode.startswith("wait:"):
+        gate = Path(mode.removeprefix("wait:"))
+
+        def wait() -> None:
+            while not gate.exists():
+                time.sleep(0.01)
+
+        return wait
     raise SystemExit(f"unknown mode {mode!r}")
 
 
@@ -45,7 +58,7 @@ def _position(words: list[str]) -> chess.Board:
 
 
 def main() -> None:
-    delay = _delay()
+    think = _thinking()
     board = chess.Board()
 
     def say(line: str) -> None:
@@ -65,7 +78,7 @@ def main() -> None:
         elif command == "position":
             board = _position(words)
         elif command == "go":
-            time.sleep(delay)
+            think()
             move = min(board.legal_moves, key=lambda m: m.uci())
             say("info depth 1 score cp 0 nodes 1 time 1 pv " + move.uci())
             say(f"bestmove {move.uci()}")

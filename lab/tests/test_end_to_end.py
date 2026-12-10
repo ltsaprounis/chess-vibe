@@ -541,10 +541,59 @@ def _drain(process: subprocess.Popen[str], seconds: float) -> str:
     return "".join(out)
 
 
+def _still_running(pid: int) -> bool:
+    """Whether a process the lab left behind is still running: one gone is reaped by init."""
+    try:
+        os.getsid(pid)
+    except ProcessLookupError:
+        return False
+    return True
+
+
 def _kill_session(sid: int) -> None:
     for pid in _session_members(sid):
         with contextlib.suppress(ProcessLookupError, PermissionError):
             os.kill(pid, signal.SIGKILL)
+
+
+def _await_stderr(process: subprocess.Popen[str], marker: str, seconds: float) -> str:
+    """Read the process's stderr from its descriptor until ``marker`` has come; return it.
+
+    Not through the text wrapper's readline: a line it had already buffered
+    wouldn't wake select, and the process may write nothing more.
+    """
+    assert process.stderr is not None
+    fd = process.stderr.fileno()
+    seen = b""
+    deadline = time.monotonic() + seconds
+    while marker.encode() not in seen:
+        text = seen.decode(errors="replace")
+        assert time.monotonic() < deadline, f"no {marker!r} in time:\n{text}"
+        ready, _, _ = select.select([fd], [], [], 1.0)
+        if ready:
+            chunk = os.read(fd, 65536)
+            assert chunk, f"stderr closed before {marker!r}:\n{text}"
+            seen += chunk
+    return seen.decode(errors="replace")
+
+
+def _runner_in(sid: int) -> int | None:
+    """The pid of the runner in session ``sid``, or None if there's none."""
+    # -ww: never cut the command short, whatever the terminal's width.
+    out = subprocess.run(
+        ["ps", "-A", "-ww", "-o", "pid=,command="],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    ).stdout
+    for line in out.splitlines():
+        pid, _, command = line.strip().partition(" ")
+        if "-m sprt_runner run" in command:
+            with contextlib.suppress(OSError):
+                if os.getsid(int(pid)) == sid:
+                    return int(pid)
+    return None
 
 
 class TestProcess:
@@ -647,7 +696,8 @@ class TestProcess:
         self, lab_repo: LabRepo, tmp_path: Path
     ) -> None:
         # SIGKILL can't be handled: the lab dies at once, recording nothing and
-        # leaving its runner to play on, and its lock goes with it.
+        # leaving its runner to play on, holding the lab's lock. Here the whole
+        # session is killed, the runner with it, so the lock goes with them.
         slow_games = dict(CONFIG)
         slow_games["fast"] = dict(CONFIG["fast"], tc="wtime=60000,btime=60000,winc=0,binc=0")
         config = tmp_path / "slow-games.toml"
@@ -709,6 +759,155 @@ class TestProcess:
 
             assert (code, printed["check"]) == (3, "retry"), printed
         finally:
+            _kill_session(process.pid)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                process.wait(timeout=10)
+
+    def test_a_runner_left_by_a_killed_lab_holds_the_lock_until_it_stops(
+        self, lab_repo: LabRepo, tmp_path: Path
+    ) -> None:
+        # A SIGKILL to the lab alone leaves its runner playing until its next
+        # line of output finds no reader, when it cleans up and stops. Until
+        # then the next command mustn't start a run beside it. The candidate
+        # answers no move until the gate opens, so no game ends, and the
+        # runner writes no line, until the test opens it.
+        gate = tmp_path / "gate"
+        slow_games = dict(CONFIG)
+        slow_games["fast"] = dict(CONFIG["fast"], tc="wtime=60000,btime=60000,winc=0,binc=0")
+        config = tmp_path / "slow-games.toml"
+        config.write_text(toml_dumps(slow_games))
+        thinking = lab_repo.accept("think:200")
+        candidate = lab_repo.commit_mode(f"wait:{gate}", thinking)
+        argv = [
+            *(sys.executable, "-m", "lab", "attempt", "--repo", str(lab_repo.root)),
+            *("--config", str(config), "--base", thinking, "--candidate", candidate),
+            *("--hypothesis", "Think less"),
+        ]
+        process = subprocess.Popen(
+            argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            _await_stderr(process, "fast SPRT: started", 60)
+            runner = _runner_in(process.pid)
+            assert runner is not None
+            pending = git(lab_repo.root, "rev-parse", "refs/lab/pending").strip()
+
+            process.kill()
+            # Not reaped, so its pid can't be reused while its session is checked.
+            exited = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
+            assert exited is not None
+            assert exited.si_code == os.CLD_KILLED
+            assert runner in _session_members(process.pid)
+
+            code, printed = _attempt(lab_repo, thinking, candidate, str(config))
+
+            assert (code, printed["check"]) == (3, "busy"), printed
+            assert f"runner it started (pid {runner})" in printed["message"]
+            assert lab_repo.lab_main() == thinking
+
+            gate.touch()
+            deadline = time.monotonic() + 120
+            while [pid for pid in _session_members(process.pid) if pid != process.pid]:
+                assert time.monotonic() < deadline, "the runner didn't stop by itself"
+                time.sleep(0.5)
+            assert not any((lab_repo.root / ".worktrees").glob("*"))
+
+            code, printed = _attempt(lab_repo, thinking, candidate, str(config))
+
+            assert (code, printed["check"]) == (3, "base"), printed
+            assert lab_repo.lab_main() == pending
+        finally:
+            _kill_session(process.pid)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                process.wait(timeout=10)
+
+    def test_a_check_left_by_a_killed_lab_is_ended_by_the_watchdog(
+        self, lab_repo: LabRepo, tmp_path: Path
+    ) -> None:
+        # Step 4's commands run in sessions of their own, so a SIGKILL to the
+        # lab alone leaves the one running at the time, holding the lab's
+        # lock. This one would run until the test opens the gate, so only the
+        # watchdog the lab started for step 4 ends it. On SIGTERM it waits for
+        # the gate, still holding the lock, so the next command is seen
+        # refused meanwhile.
+        gate = tmp_path / "gate"
+        ready = tmp_path / "ready"
+        ended = tmp_path / "sigterm"
+        hung = (
+            "import pathlib, signal, sys, time\n"
+            f"gate = pathlib.Path({str(gate)!r})\n"
+            "def stop(*_):\n"
+            f"    pathlib.Path({str(ended)!r}).touch()\n"
+            "    while not gate.exists():\n"
+            "        time.sleep(0.05)\n"
+            "    sys.exit(1)\n"
+            "signal.signal(signal.SIGTERM, stop)\n"
+            f"pathlib.Path({str(ready)!r}).touch()\n"
+            "while not gate.exists():\n"
+            "    time.sleep(0.1)\n"
+        )
+        waiting = dict(CONFIG)
+        waiting["correctness"] = {
+            "commands": [[sys.executable, "-c", hung]],
+            "timeout_minutes": 2,
+        }
+        config = tmp_path / "hung-check.toml"
+        config.write_text(toml_dumps(waiting))
+        candidate = lab_repo.commit_mode("think:150", lab_repo.base)
+        argv = [
+            *(sys.executable, "-m", "lab", "attempt", "--repo", str(lab_repo.root)),
+            *("--config", str(config), "--base", lab_repo.base, "--candidate", candidate),
+            *("--hypothesis", "Think less"),
+        ]
+        process = subprocess.Popen(
+            argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            _await_stderr(process, "correctness: running", 60)
+            record = (lab_repo.root / ".git" / "lab.lock").read_text().splitlines()
+            check = next(int(line.split()[1]) for line in record if line.startswith("check "))
+            # Its handler in place, or the watchdog's SIGTERM would end it at once.
+            deadline = time.monotonic() + 30
+            while not ready.exists():
+                assert time.monotonic() < deadline, "the check didn't start in time"
+                time.sleep(0.05)
+
+            process.kill()
+            # Not reaped, so its pid can't be reused while the check is looked at.
+            exited = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
+            assert exited is not None
+            assert exited.si_code == os.CLD_KILLED
+            deadline = time.monotonic() + 30
+            while not ended.exists():
+                assert time.monotonic() < deadline, "nothing ended the check"
+                time.sleep(0.05)
+            assert os.getsid(check) == check
+
+            code, printed = _attempt(lab_repo, lab_repo.base, candidate, str(config))
+
+            assert (code, printed["check"]) == (3, "busy"), printed
+            assert f"step 4's check it started (pid {check})" in printed["message"]
+
+            gate.touch()
+            deadline = time.monotonic() + 60
+            while _still_running(check):
+                assert time.monotonic() < deadline, "the check didn't end"
+                time.sleep(0.2)
+
+            code, printed = _attempt(lab_repo, candidate, candidate, str(config))
+
+            assert (code, printed["check"]) == (3, "base"), printed
+            assert lab_repo.lab_main() == lab_repo.base
+        finally:
+            gate.touch()
             _kill_session(process.pid)
             with contextlib.suppress(subprocess.TimeoutExpired):
                 process.wait(timeout=10)

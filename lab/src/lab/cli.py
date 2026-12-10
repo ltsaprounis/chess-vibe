@@ -17,8 +17,10 @@ the runner is stopped, and an attempt that had reached the SPRT, or an anchor
 run that had started a match, is recorded as failed. A signal the command
 started ignoring stays ignored, as SIGHUP does under nohup and SIGINT does
 for a script's background job. If the lab dies instead, the next command
-records it (see :mod:`lab.pending`). ``lab init`` holds them from its dry
-runs until lab/main is written: one before the write stops it, and one
+records it (see :mod:`lab.pending`). Any runner or check the lab left
+running holds the lab's lock until it exits, so until then the next command
+is refused (see :mod:`lab.lock`). ``lab init`` holds those signals from its
+dry runs until lab/main is written: one before the write stops it, and one
 during the write lets the write finish first.
 """
 
@@ -48,7 +50,7 @@ from lab.config import (
 from lab.correctness import CorrectnessResult, check_correctness
 from lab.git import Git, GitError, Repo
 from lab.init import run_init
-from lab.lock import exclusive
+from lab.lock import HeldLock, exclusive
 from lab.outcome import Outcome
 from lab.refusal import Refused
 from lab.report import report_text
@@ -78,11 +80,12 @@ class Session:
     """What a command runs with, and where its lock lives.
 
     Attributes:
-        lab: The repository, config, runner and clock.
+        lab: The repository, config, runner and clock, set up with the lock
+            held, since the runner and step 4's commands hold it too.
         lock_dir: The repository's git directory, shared by its worktrees.
     """
 
-    lab: Lab
+    lab: Callable[[HeldLock], Lab]
     lock_dir: Path
 
 
@@ -134,19 +137,21 @@ def open_session(repo_path: Path, config_path: Path | None) -> Session:
         raise Refused("config", str(e)) from e
     config_sha256 = hashlib.sha256(data).hexdigest()
 
-    async def check(
-        candidate: str, settings: CorrectnessSettings, stop: asyncio.Event
-    ) -> CorrectnessResult:
-        return await check_correctness(git, candidate, settings, stop)
+    def lab(held: HeldLock) -> Lab:
+        async def check(
+            candidate: str, settings: CorrectnessSettings, stop: asyncio.Event
+        ) -> CorrectnessResult:
+            return await check_correctness(git, candidate, settings, stop, lock=held)
 
-    lab = Lab(
-        repo=repo,
-        git=git,
-        config=config,
-        runner=RunnerDriver(repo),
-        check=check,
-        config_sha256=config_sha256,
-    )
+        return Lab(
+            repo=repo,
+            git=git,
+            config=config,
+            runner=RunnerDriver(repo, lock=held),
+            check=check,
+            config_sha256=config_sha256,
+        )
+
     return Session(lab, git.common_dir())
 
 
@@ -180,8 +185,9 @@ async def with_signals(work: Callable[[asyncio.Event], Awaitable[Outcome]]) -> O
 def _run(repo: Path, config: Path | None, command: Command) -> Outcome:
     try:
         session = open_session(repo, config)
-        with exclusive(session.lock_dir):
-            return asyncio.run(with_signals(lambda stop: command(session.lab, stop)))
+        with exclusive(session.lock_dir) as held:
+            lab = session.lab(held)
+            return asyncio.run(with_signals(lambda stop: command(lab, stop)))
     except Refused as e:
         return Outcome("refused", e.message, e.check)
 

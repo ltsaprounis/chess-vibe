@@ -25,13 +25,18 @@ required, and must be the repository's top-level directory: the lab
 never falls back to the directory it runs from. `attempt` and `anchor` read
 their settings from `lab/lab.toml` in that repository, or from `--config`.
 
-Only one `attempt` or `anchor` runs at a time in a repository (a lock in its
-git directory refuses a second). Don't start SPRT tests from the web UI while
-the lab runs either: they'd share the machine with the lab's games, which play
-`concurrency` at once at the config's time controls. The lab's engines would
-then think less in the time their clocks give them, and more time losses than
-`max_time_losses` reject a candidate or flag an anchor run, and each engine
-tree gets one of each.
+Only one `attempt` or `anchor` runs at a time in a repository: a lock in its
+git directory refuses a second (`busy`). Every runner the lab starts, and each
+of step 4's commands, holds that lock too, until it exits, so one left running
+by a lab killed alone keeps the next command out until it ends, rather than
+sharing its cores with a second run. The lock belongs to the open file, which
+each of them inherits, so it can't be fooled by a pid that the system has given
+another process since. Don't start SPRT tests from the web UI while the lab
+runs either: the lock can't see those, and they'd share the machine with the
+lab's games, which play `concurrency` at once at the config's time controls.
+The lab's engines would then think less in the time their clocks give them, and
+more time losses than `max_time_losses` reject a candidate or flag an anchor
+run, and each engine tree gets one of each.
 
 The runner checks each `ENGINE:COMMIT` out in a new directory of its own under
 `.worktrees/`, and removes it when the run ends. It never uses or touches
@@ -245,8 +250,27 @@ What's recorded:
   it back, the attempt counts, as the pending record would have it: it's
   recorded as failed (`interrupted`), with git's error. Killed alone, the lab
   leaves its runner to stop by itself, which it does, cleaning up, the next
-  time it writes a line, usually within a game: wait for that before the next
-  command.
+  time it writes a line, usually within a game. Until then the runner holds
+  the lab's lock, so the next command is refused (`busy`). The message names
+  the lab's pid and the runner's as `lab.lock` records them, and that record
+  can be out of date: a lab killed just as it started a runner or a check
+  hasn't named it yet, and a killed lab's pids stay there until the next
+  command to take the lock replaces them. So the message also gives the `lsof`
+  command that lists what holds the lock. Once that's only the runner, whose
+  command line (`ps -o command= -p <pid>`) has `sprt_runner run`,
+  `kill <its pid>` stops it sooner: it cleans up on SIGTERM, stopping an
+  engine build first. Don't do that while the lab still runs, since the run
+  would fail, and be recorded. A lab killed during step 4 leaves its check
+  running for a moment, in a process group of its own, and holding the lock in
+  the same way: the next command is refused (`busy`), with the check's pid in
+  its message once the lab has named it. A watchdog the lab started for
+  step 4, in a session of its own, ends the check's process group as the lab
+  goes: SIGTERM, then SIGKILL 10 s later, if anything is left. An attempt
+  killed during step 4 hasn't been recorded, so it can be made again. A
+  process a check starts that leaves its process group, as a daemon does,
+  isn't ended. If it kept the lock's descriptor, it holds the lock until it
+  exits, named nowhere, and the `lsof` command lists it; if it didn't, it runs
+  on without the lock.
 
 ## `lab anchor`
 
@@ -326,34 +350,33 @@ pass, `attempt` or `anchor` first records what an earlier command left in
 starts by saying so.
 
 The checks a refusal can name: `repo`, `config`, `busy` (another lab command
-holds the lock), `identity` (git can't commit), `lab-main` (missing, without
-the engine, or a symbolic ref; a lab/main deleted or renamed while
-`refs/lab/recorded` is there gets the `git branch` that puts it back; for
-`init`, already there, left from an earlier lab/main in `refs/lab/recorded`,
-or not written), `source` (`init`'s commit has no engine, or one with uv
-settings of its own, or a `pyproject.toml` or `.gitattributes` the lab can't
-read), `layout` (lab/main and `refs/lab/recorded` both moved onto a commit
-that holds more than the engine and its ledger), `tip` (lab/main's tip isn't a
-commit the lab made, or isn't its last record, or `refs/lab/recorded` is
-missing, symbolic, or moved back), `checked-out`, `unknown-commit`, `base`
-(not lab/main's tip), `one-commit`, `ledger` (unreadable), `rejected-ref` (a
-`refs/lab/rejected/<id>` the ledger hasn't reached, most likely because
-lab/main and `refs/lab/recorded` were both moved back past its attempt, or a
-ref in the way of the next one; or, for `init`, rejected refs are left from an
-earlier lab/main), `pending` (`refs/lab/pending` holds a record that doesn't
-build on the lab's last record, isn't one the lab writes, or is a symbolic
-ref; or a ref or a killed git's lock file is in its way, or it can't be
-written or recorded), `ref-lock` (git can't lock the refs the lab records
-with, as when a killed git command left a lock file), `runner` (its venv isn't
-built), `worktree` (`.worktrees` is a symlink, isn't a directory, is one you
-can't write in, holds uv settings or a `pyproject.toml` uv can't read, or is
-missing from a root you can't write in; or the lab couldn't look at it),
-`scope`, `retry` (the engine tree has had its attempt, or its anchor run),
-`harness`, `book`,
-`correctness` and `environment` (step 4 couldn't run). A `failed` outcome with
-`check` set to `record` means the result couldn't be written; its `entry`
-holds what would have been recorded, and `refs/lab/pending` records it as
-failed for the next command.
+holds the lock, or a runner or a step-4 check one started does), `identity`
+(git can't commit), `lab-main` (missing, without the engine, or a symbolic ref;
+a lab/main deleted or renamed while `refs/lab/recorded` is there gets the
+`git branch` that puts it back; for `init`, already there, left from an earlier
+lab/main in `refs/lab/recorded`, or not written), `source` (`init`'s commit has
+no engine, or one with uv settings of its own, or a `pyproject.toml` or
+`.gitattributes` the lab can't read), `layout` (lab/main and
+`refs/lab/recorded` both moved onto a commit that holds more than the engine
+and its ledger), `tip` (lab/main's tip isn't a commit the lab made, or isn't
+its last record, or `refs/lab/recorded` is missing, symbolic, or moved back),
+`checked-out`, `unknown-commit`, `base` (not lab/main's tip), `one-commit`,
+`ledger` (unreadable), `rejected-ref` (a `refs/lab/rejected/<id>` the ledger
+hasn't reached, most likely because lab/main and `refs/lab/recorded` were both
+moved back past its attempt, or a ref in the way of the next one; or, for
+`init`, rejected refs are left from an earlier lab/main), `pending`
+(`refs/lab/pending` holds a record that doesn't build on the lab's last record,
+isn't one the lab writes, or is a symbolic ref; or a ref or a killed git's lock
+file is in its way, or it can't be written or recorded), `ref-lock` (git can't
+lock the refs the lab records with, as when a killed git command left a lock
+file), `runner` (its venv isn't built), `worktree` (`.worktrees` is a symlink,
+isn't a directory, is one you can't write in, holds uv settings or a
+`pyproject.toml` uv can't read, or is missing from a root you can't write in;
+or the lab couldn't look at it), `scope`, `retry` (the engine tree has had its
+attempt, or its anchor run), `harness`, `book`, `correctness` and `environment`
+(step 4 couldn't run). A `failed` outcome with `check` set to `record` means
+the result couldn't be written; its `entry` holds what would have been
+recorded, and `refs/lab/pending` records it as failed for the next command.
 
 SIGTERM, SIGINT and SIGHUP stop `attempt` and `anchor` cleanly: the runner is
 stopped, and an attempt that had reached the SPRT, or an anchor run that had

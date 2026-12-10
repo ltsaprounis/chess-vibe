@@ -18,6 +18,11 @@ its own.
 The runner stays in the lab's process group. So a signal sent to the group,
 such as Ctrl-C in a terminal, or a kill of the whole group, reaches both, and
 the runner's own handling ends its workers.
+
+The runner also holds the lab's lock (see :mod:`lab.lock`): it inherits the
+open file the lock belongs to, and the lab names it there once it has
+started, until it exits. So a runner left running by a lab killed alone
+keeps the next command out until it stops.
 """
 
 from __future__ import annotations
@@ -388,6 +393,11 @@ class RunnerProcess(Protocol):
     """The parts of :class:`asyncio.subprocess.Process` the lab uses."""
 
     @property
+    def pid(self) -> int:
+        """The process id."""
+        ...
+
+    @property
     def stdout(self) -> LineReader | None:
         """The process's stdout."""
         ...
@@ -410,13 +420,22 @@ class RunnerProcess(Protocol):
         ...
 
 
-Spawn = Callable[[Sequence[str], Path, IO[bytes], Mapping[str, str]], Awaitable[RunnerProcess]]
+Spawn = Callable[
+    [Sequence[str], Path, IO[bytes], Mapping[str, str], Sequence[int]], Awaitable[RunnerProcess]
+]
 
 
 async def spawn_process(
-    argv: Sequence[str], cwd: Path, stderr: IO[bytes], env: Mapping[str, str]
+    argv: Sequence[str],
+    cwd: Path,
+    stderr: IO[bytes],
+    env: Mapping[str, str],
+    pass_fds: Sequence[int],
 ) -> RunnerProcess:
-    """Start a process with its stdout piped, its stderr to a file, and no stdin."""
+    """Start a process with its stdout piped, its stderr to a file, and no stdin.
+
+    It inherits the descriptors in ``pass_fds``, and no others.
+    """
     return await asyncio.create_subprocess_exec(
         *argv,
         cwd=cwd,
@@ -425,7 +444,28 @@ async def spawn_process(
         stderr=stderr,
         env=dict(env),
         limit=LINE_LIMIT,
+        pass_fds=tuple(pass_fds),
     )
+
+
+class RunnerLock(Protocol):
+    """The lab's lock, which each runner holds too, from its start until it exits.
+
+    :class:`lab.lock.HeldLock`, or a fake in unit tests.
+    """
+
+    @property
+    def fd(self) -> int:
+        """The open file the lock belongs to, which the runner inherits."""
+        ...
+
+    def runner_started(self, pid: int) -> None:
+        """Name the runner in the lock's record, once it has started."""
+        ...
+
+    def runner_stopped(self) -> None:
+        """Take it out of the record, once it has exited."""
+        ...
 
 
 class _Run:
@@ -539,6 +579,7 @@ class RunnerDriver:
         grace_s: float = DEFAULT_GRACE_S,
         clock: Callable[[], float] = time.monotonic,
         progress_every_s: float = PROGRESS_EVERY_S,
+        lock: RunnerLock | None = None,
     ) -> None:
         """Set up the driver.
 
@@ -549,12 +590,15 @@ class RunnerDriver:
                 after SIGKILL, before the lab stops waiting.
             clock: Seconds, for timing the run and spacing progress logs.
             progress_every_s: Least time between two progress log lines.
+            lock: The lab's lock, which each runner is handed, or None to
+                hand it nothing.
         """
         self._repo = repo
         self._spawn = spawn
         self._grace_s = grace_s
         self._clock = clock
         self._progress_every_s = progress_every_s
+        self._lock = lock
 
     async def run(self, request: RunRequest, stop: asyncio.Event) -> RunReport:
         """Run the runner once.
@@ -577,18 +621,22 @@ class RunnerDriver:
             report.duration_s = self._clock() - started
             return report
 
+        lock = self._lock
+        handed = () if lock is None else (lock.fd,)
         with contextlib.ExitStack() as files:
             try:
                 stderr = files.enter_context(tempfile.TemporaryFile())
             except OSError as e:
                 return start_failed(f"no temporary file for its stderr: {e}")
             try:
-                process = await self._spawn(argv, self._repo, stderr, clean_environment())
+                process = await self._spawn(argv, self._repo, stderr, clean_environment(), handed)
             except OSError as e:
                 return start_failed(str(e))
             stop_wait = asyncio.create_task(stop.wait())
             run: _Run | None = None
             try:
+                if lock is not None:
+                    lock.runner_started(process.pid)
                 run = _Run(process, request, report, self._clock, self._progress_every_s)
                 report.ending = await self._follow(run, stop_wait, request.timeout_s)
                 if report.ending != "exited":
@@ -600,6 +648,9 @@ class RunnerDriver:
                 if run is not None:
                     run.cancel_read()
                 await self._make_sure_stopped(process, request.label)
+                # A runner that wouldn't die still holds the lock, so it stays named.
+                if lock is not None and process.returncode is not None:
+                    lock.runner_stopped()
             stderr.seek(0)
             report.stderr_tail = _tail(stderr)
             if not report.succeeded:
@@ -611,8 +662,8 @@ class RunnerDriver:
     async def _make_sure_stopped(self, process: RunnerProcess, label: str) -> None:
         """Leave no runner behind, however the run ended: SIGTERM, then SIGKILL.
 
-        A runner left running would hold its worktrees and the machine's cores
-        after the lab had released its lock.
+        A runner left running would hold its worktrees and the machine's
+        cores, and the lab's lock with them, after the lab had finished.
         """
         for send in (process.terminate, process.kill):
             if process.returncode is not None:

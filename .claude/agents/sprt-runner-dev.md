@@ -38,6 +38,19 @@ Scope and boundaries:
   settings, and its README has people keep their own worktrees
   there.
   stdout is protocol; logs and noise go to stderr.
+- The lab hands every runner it starts the open file of its lock, as
+  an inherited descriptor, so the lock is held until the runner
+  exits. Leave the descriptors the runner inherits beyond stdin,
+  stdout and stderr open, and don't pass them on to a process that
+  can outlive the runner: a process that kept one would hold the
+  lab's lock after the runner had gone. Today none of the processes
+  the runner starts keeps one. Builds, git, engines and the process
+  that holds a build's process group start through asyncio's
+  subprocesses, whose `close_fds=True` default leaves them out. The
+  forkserver and the resource tracker start with only their own
+  descriptors, and workers fork from the forkserver. The fork start
+  method, Linux's default before Python 3.14, would copy the lock
+  into every worker.
 - Engines are opaque UCI subprocesses driven via
   `shared.uci_client`; never import engine code. Game artifacts
   (PGN + eval JSON) are written only into the `--output-dir` the
