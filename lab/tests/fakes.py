@@ -224,6 +224,82 @@ class FakeSpawn:
         return process
 
 
+class FakeWatchdogInput:
+    """The lab's end of a fake watchdog's stdin: it keeps the bytes, and records each write."""
+
+    def __init__(self, told: list[str]) -> None:
+        self._told = told
+        self.written = bytearray()
+
+    def write(self, data: bytes) -> None:
+        self.written += data
+        self._told.append(f"watchdog {data.decode().strip()}")
+
+    def close(self) -> None:
+        self._told.append("watchdog closed")
+
+
+class FakeWatchdogOutput:
+    """A fake watchdog's stdout or stderr: ``data``, then its end, or nothing ever if ``silent``."""
+
+    def __init__(self, data: bytes, *, silent: bool = False) -> None:
+        self._data = data
+        self._silent = silent
+
+    async def readline(self) -> bytes:
+        if self._silent:
+            await asyncio.Event().wait()
+        line, newline, self._data = self._data.partition(b"\n")
+        return line + newline
+
+    async def read(self) -> bytes:
+        if self._silent:
+            await asyncio.Event().wait()
+        data, self._data = self._data, b""
+        return data
+
+
+class FakeWatchdog:
+    """Stands in for step 4's watchdog process, recording what the lab tells it in ``told``.
+
+    It writes ``out`` to its stdout, by default that it's ready, as the real
+    one does once it has started, and ``err`` to its stderr, and exits with
+    ``exit_code``. With ``silent``, it says nothing at all. With ``hang``,
+    it never exits. With ``stderr_open``, its stderr never ends either, as a
+    process stuck in the kernel keeps its pipes open.
+    """
+
+    def __init__(
+        self,
+        told: list[str],
+        *,
+        out: bytes = b"ready\n",
+        err: bytes = b"",
+        exit_code: int = 0,
+        silent: bool = False,
+        hang: bool = False,
+        stderr_open: bool = False,
+    ) -> None:
+        self.pid = FAKE_PID + 1
+        self.returncode: int | None = None
+        self.stdin = FakeWatchdogInput(told)
+        self.stdout = FakeWatchdogOutput(out, silent=silent)
+        self.stderr = FakeWatchdogOutput(err, silent=stderr_open)
+        self.killed = 0
+        self._exit_code = exit_code
+        self._hang = hang
+
+    def kill(self) -> None:
+        self.killed += 1
+
+    async def wait(self) -> int:
+        if self._hang:
+            await asyncio.Event().wait()
+        if self.returncode is None:
+            self.returncode = self._exit_code
+        return self.returncode
+
+
 # Not a descriptor any process has open: a fake lock's, which only a fake
 # spawn ever receives.
 FAKE_FD = 999_999

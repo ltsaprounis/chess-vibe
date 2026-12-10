@@ -14,6 +14,8 @@ import pytest
 from lab.anchor import run_anchor
 from lab.attempt import AttemptRequest, run_attempt
 from lab.cli import Session, app, open_repo, with_signals
+from lab.config import CorrectnessSettings
+from lab.correctness import CheckLock, CorrectnessResult
 from lab.git import Git
 from lab.lock import LOCK_NAME, HeldLock, exclusive
 from lab.outcome import Outcome
@@ -472,6 +474,50 @@ class TestOpenSession:
         assert session.lock_dir == git_dir
         assert report.succeeded
         assert [kwargs["pass_fds"] for kwargs in started] == [(held.fd,)]
+
+    @pytest.mark.asyncio
+    async def test_its_checks_are_handed_the_lock(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Step 4's commands not handed the lock would let a lab killed during
+        # step 4 free the lock while its check ran on. Nothing here runs git or
+        # starts a process.
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        git_dir = tmp_path / "git"
+        git_dir.mkdir()
+        config = tmp_path / "lab.toml"
+        config.write_text(toml_dumps(config_data()))
+        handed: list[CheckLock] = []
+
+        def toplevel(self: Git) -> Path:
+            return repo
+
+        def common_dir(self: Git) -> Path:
+            return git_dir
+
+        async def check_correctness(
+            git: Git,
+            candidate: str,
+            settings: CorrectnessSettings,
+            stop: asyncio.Event,
+            *,
+            lock: CheckLock,
+        ) -> CorrectnessResult:
+            handed.append(lock)
+            return CorrectnessResult(True, False, 0.0, "stood in")
+
+        monkeypatch.setattr(Git, "toplevel", toplevel)
+        monkeypatch.setattr(Git, "common_dir", common_dir)
+        monkeypatch.setattr(cli, "check_correctness", check_correctness)
+        settings = CorrectnessSettings(commands=[["check"]], timeout_minutes=1.0)
+
+        session = cli.open_session(repo, config)
+        with exclusive(session.lock_dir) as held:
+            result = await session.lab(held).check("candidate", settings, asyncio.Event())
+
+        assert result.message == "stood in"
+        assert handed == [held]
 
 
 class TestReport:

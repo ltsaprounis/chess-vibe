@@ -17,11 +17,11 @@ the runner is stopped, and an attempt that had reached the SPRT, or an anchor
 run that had started a match, is recorded as failed. A signal the command
 started ignoring stays ignored, as SIGHUP does under nohup and SIGINT does
 for a script's background job. If the lab dies instead, the next command
-records it (see :mod:`lab.pending`), once any runner the lab left running has
-stopped: each runner holds the lab's lock until it exits (see
-:mod:`lab.lock`). ``lab init`` holds those signals from its dry runs until
-lab/main is written: one before the write stops it, and one during the write
-lets the write finish first.
+records it (see :mod:`lab.pending`). Any runner or check the lab left
+running holds the lab's lock until it exits, so until then the next command
+is refused (see :mod:`lab.lock`). ``lab init`` holds those signals from its
+dry runs until lab/main is written: one before the write stops it, and one
+during the write lets the write finish first.
 """
 
 from __future__ import annotations
@@ -81,7 +81,7 @@ class Session:
 
     Attributes:
         lab: The repository, config, runner and clock, set up with the lock
-            held, since the runner holds the lock too.
+            held, since the runner and step 4's commands hold it too.
         lock_dir: The repository's git directory, shared by its worktrees.
     """
 
@@ -137,12 +137,12 @@ def open_session(repo_path: Path, config_path: Path | None) -> Session:
         raise Refused("config", str(e)) from e
     config_sha256 = hashlib.sha256(data).hexdigest()
 
-    async def check(
-        candidate: str, settings: CorrectnessSettings, stop: asyncio.Event
-    ) -> CorrectnessResult:
-        return await check_correctness(git, candidate, settings, stop)
-
     def lab(held: HeldLock) -> Lab:
+        async def check(
+            candidate: str, settings: CorrectnessSettings, stop: asyncio.Event
+        ) -> CorrectnessResult:
+            return await check_correctness(git, candidate, settings, stop, lock=held)
+
         return Lab(
             repo=repo,
             git=git,

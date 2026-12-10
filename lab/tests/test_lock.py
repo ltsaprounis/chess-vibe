@@ -1,4 +1,4 @@
-"""Tests for running one lab command at a time in a repository, its runner included."""
+"""Tests for running one lab command at a time in a repository, its runners and checks included."""
 
 from __future__ import annotations
 
@@ -23,8 +23,9 @@ def test_a_second_command_is_refused_while_the_first_runs(tmp_path: Path) -> Non
         pass
 
     assert caught.value.check == "busy"
-    # A lab killed as it started a runner hasn't named the runner yet, so the
-    # message says how to find what holds the lock.
+    # A lab killed as it started a runner or a check hasn't named it yet, and
+    # something a killed command started may hold the lock, named nowhere, so
+    # the message says how to find what holds the lock.
     assert caught.value.message == (
         f"another lab command is running in this repository (pid {os.getpid()}): "
         "wait for it to finish. If that command has gone, something it started still holds "
@@ -80,6 +81,14 @@ def test_the_record_is_cleared_as_the_command_lets_go(tmp_path: Path) -> None:
     assert (tmp_path / LOCK_NAME).read_text() == ""
 
 
+def test_the_record_is_cleared_as_the_command_lets_go_after_a_check(tmp_path: Path) -> None:
+    with exclusive(tmp_path) as held:
+        held.check_started(FAKE_PID)
+        held.check_stopped()
+
+    assert (tmp_path / LOCK_NAME).read_text() == ""
+
+
 def test_the_record_is_cleared_after_an_error_too(tmp_path: Path) -> None:
     with pytest.raises(RuntimeError), exclusive(tmp_path):
         raise RuntimeError("boom")
@@ -93,6 +102,14 @@ def test_a_runner_still_running_stays_named_as_the_command_lets_go(tmp_path: Pat
         held.runner_started(FAKE_PID)
 
     assert (tmp_path / LOCK_NAME).read_text() == f"lab {os.getpid()}\nrunner {FAKE_PID}\n"
+
+
+def test_a_check_still_running_stays_named_as_the_command_lets_go(tmp_path: Path) -> None:
+    # A check the lab couldn't stop still holds the lock.
+    with exclusive(tmp_path) as held:
+        held.check_started(FAKE_PID)
+
+    assert (tmp_path / LOCK_NAME).read_text() == f"lab {os.getpid()}\ncheck {FAKE_PID}\n"
 
 
 def test_a_record_is_never_read_half_replaced(
@@ -162,8 +179,38 @@ def test_a_second_command_is_told_about_the_runner(tmp_path: Path) -> None:
         f"another lab command is running in this repository (pid {os.getpid()}), with the "
         f"runner it started (pid {FAKE_PID}): wait for it to finish. If that command was "
         "killed, its runner holds the lock until it stops by itself, at its next line of "
-        "output, usually within a game. If it has already stopped, something else holds the "
-        f"lock: `lsof {shlex.quote(str(tmp_path / LOCK_NAME))}` lists what has its file open"
+        "output, usually within a game. If the lock is still held after that, "
+        f"`lsof {shlex.quote(str(tmp_path / LOCK_NAME))}` lists what has its file open"
+    )
+
+
+def test_names_a_check_beside_the_lab_while_it_runs(tmp_path: Path) -> None:
+    with exclusive(tmp_path) as held:
+        held.check_started(FAKE_PID)
+        assert (tmp_path / LOCK_NAME).read_text() == f"lab {os.getpid()}\ncheck {FAKE_PID}\n"
+
+        held.check_stopped()
+        assert (tmp_path / LOCK_NAME).read_text() == f"lab {os.getpid()}\n"
+
+
+def test_a_second_command_is_told_about_the_check(tmp_path: Path) -> None:
+    with exclusive(tmp_path) as held:
+        held.check_started(FAKE_PID)
+        with pytest.raises(Refused) as caught, exclusive(tmp_path):
+            pass
+
+    assert caught.value.check == "busy"
+    # The record can be out of date, so nothing is advised that its pid could
+    # turn against a process group someone else's by now: a killed lab's
+    # watchdog ends the check, and if the watchdog was killed too, lsof lists
+    # the check.
+    assert caught.value.message == (
+        f"another lab command is running in this repository (pid {os.getpid()}), with step "
+        f"4's check it started (pid {FAKE_PID}): wait for it to finish. If that command was "
+        "killed, the watchdog it started for step 4 ends the check within 10 s, and the "
+        "attempt can be made again: one killed during its checks isn't recorded. If the lock "
+        f"is still held after that, `lsof {shlex.quote(str(tmp_path / LOCK_NAME))}` lists "
+        "what has its file open"
     )
 
 
@@ -176,10 +223,13 @@ def test_the_way_to_list_what_holds_the_lock_quotes_its_path(tmp_path: Path) -> 
         held.runner_started(FAKE_PID)
         with pytest.raises(Refused) as with_runner, exclusive(directory):
             pass
+        held.check_started(FAKE_PID)
+        with pytest.raises(Refused) as with_check, exclusive(directory):
+            pass
 
     # What a shell makes of the command, as the message prints it.
-    for message in (lab_only.value.message, with_runner.value.message):
-        command, listed = message.rsplit("`", 2)[-2:]
+    for caught in (lab_only, with_runner, with_check):
+        command, listed = caught.value.message.rsplit("`", 2)[-2:]
         assert listed == " lists what has its file open"
         assert shlex.split(command) == ["lsof", str(directory / LOCK_NAME)]
 
