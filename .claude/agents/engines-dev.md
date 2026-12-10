@@ -62,7 +62,17 @@ Scope and boundaries:
   cache is named after a hash of the package's Python files and its
   `data/` folder. Keep data the compiled code reads in
   `src/lab_engine/data/`, found relative to the package, never the
-  working directory.
+  working directory. Its tests and deep perft are the lab's step 4
+  checks, the `[correctness]` commands in `lab/lab.toml`: each runs
+  in a process group of its own and inherits the open file of the
+  lab's lock, so the lock is held while it runs. When it exits, the
+  lab ends whatever is left in its group, and if the lab dies, the
+  lab's watchdog ends the group. So start any helper a test needs
+  with the default `close_fds`, never in a session or process group
+  of its own (`start_new_session`, `setsid`), and end it in the
+  test's teardown: a helper that leaves the group isn't ended, and
+  if it kept the lock's descriptor, it holds the lab's lock until it
+  exits.
 - External engines (e.g. Stockfish) arrive as git submodules under
   `engines/external/` plus a registry entry and, if needed, a thin
   build wrapper — never vendored source copies. (Neither

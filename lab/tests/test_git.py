@@ -1,0 +1,973 @@
+"""Integration tests for the lab's git layer, against throwaway repositories."""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+from pathlib import Path
+
+import lab.git as lab_git
+import pytest
+from lab.git import Git, GitError, NotAFileError, RefUpdate
+from lab.preflight import (
+    harness_state,
+    require_creatable,
+    require_lockable,
+)
+from lab.refusal import Refused
+
+from tests.repos import commit_files, git, init_repo
+
+pytestmark = pytest.mark.integration
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> Path:
+    root = init_repo(tmp_path / "repo")
+    commit_files(root, {"engines/lab-engine/engine.py": "v1\n", "shared/lib.py": "x\n"}, "base")
+    return root
+
+
+class TestLookups:
+    def test_commit_resolves_names_to_full_shas(self, repo: Path) -> None:
+        head = git(repo, "rev-parse", "HEAD").strip()
+
+        lab = Git(repo)
+
+        assert lab.commit("HEAD") == head
+        assert lab.commit("main") == head
+        assert lab.commit(head[:10]) == head
+
+    def test_commit_is_none_for_anything_else(self, repo: Path) -> None:
+        tree = git(repo, "rev-parse", "HEAD^{tree}").strip()
+
+        lab = Git(repo)
+
+        assert lab.commit("no-such-branch") is None
+        assert lab.commit(tree) is None
+        assert lab.commit("--all") is None
+
+    def test_ref(self, repo: Path) -> None:
+        lab = Git(repo)
+
+        assert lab.ref("refs/heads/lab/main") is None
+        git(repo, "branch", "lab/main")
+        assert lab.ref("refs/heads/lab/main") == git(repo, "rev-parse", "HEAD").strip()
+
+    def test_parents(self, repo: Path) -> None:
+        root = git(repo, "rev-parse", "HEAD").strip()
+        child = commit_files(repo, {"a.txt": "a\n"})
+        git(repo, "checkout", "-q", "-b", "side", root)
+        side = commit_files(repo, {"b.txt": "b\n"})
+        git(repo, "merge", "-q", "--no-edit", "main")
+        merge = git(repo, "rev-parse", "HEAD").strip()
+
+        lab = Git(repo)
+
+        assert lab.parents(root) == []
+        assert lab.parents(child) == [root]
+        assert lab.parents(merge) == [side, child]
+
+    def test_is_ancestor(self, repo: Path) -> None:
+        first = git(repo, "rev-parse", "HEAD").strip()
+        second = commit_files(repo, {"a.txt": "a\n"})
+        lab = Git(repo)
+
+        assert lab.is_ancestor(first, second)
+        assert lab.is_ancestor(second, second)
+        assert not lab.is_ancestor(second, first)
+
+    def test_head_and_toplevel(self, repo: Path) -> None:
+        lab = Git(repo)
+
+        assert lab.head() == git(repo, "rev-parse", "HEAD").strip()
+        assert lab.toplevel() == repo.resolve()
+
+    @pytest.mark.parametrize("end", [" ", "\t"])
+    def test_paths_whose_names_end_in_whitespace(self, tmp_path: Path, end: str) -> None:
+        # git ends each path with a newline, and only the newline is git's.
+        work = tmp_path / f"work{end}"
+        work.mkdir()
+        store = tmp_path / f"store{end}"
+        git(work, "init", "-q", f"--separate-git-dir={store}")
+        lab = Git(work)
+
+        assert lab.toplevel() == work.resolve()
+        assert lab.common_dir() == store.resolve()
+
+    def test_common_dir_is_shared_by_worktrees(self, repo: Path, tmp_path: Path) -> None:
+        linked = tmp_path / "linked"
+        git(repo, "worktree", "add", "-q", "--detach", str(linked), "HEAD")
+
+        assert Git(repo).common_dir() == (repo / ".git").resolve()
+        assert Git(linked).common_dir() == (repo / ".git").resolve()
+
+    def test_can_commit_with_an_identity(self, repo: Path) -> None:
+        assert Git(repo).can_commit()
+
+    def test_cannot_commit_without_an_identity(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        anonymous = tmp_path / "anonymous"
+        anonymous.mkdir()
+        git(anonymous, "init", "-q")
+        git(anonymous, "config", "user.useConfigOnly", "true")
+        home = tmp_path / "home"
+        home.mkdir()
+        # Hide every config file but the repository's own, and any identity
+        # in the environment.
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(home))
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(home / "gitconfig"))
+        monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+        for name in (
+            "GIT_AUTHOR_NAME",
+            "GIT_AUTHOR_EMAIL",
+            "GIT_COMMITTER_NAME",
+            "GIT_COMMITTER_EMAIL",
+            "EMAIL",
+        ):
+            monkeypatch.delenv(name, raising=False)
+
+        assert not Git(anonymous).can_commit()
+
+
+class TestTreesAndPaths:
+    def test_changed_paths_lists_both_sides_of_a_rename(self, repo: Path) -> None:
+        base = git(repo, "rev-parse", "HEAD").strip()
+        git(repo, "mv", "shared/lib.py", "engines/lab-engine/lib.py")
+        candidate = commit_files(repo, {"engines/lab-engine/engine.py": "v2\n"})
+
+        paths = Git(repo).changed_paths(base, candidate)
+
+        assert sorted(paths) == [
+            "engines/lab-engine/engine.py",
+            "engines/lab-engine/lib.py",
+            "shared/lib.py",
+        ]
+
+    def test_changed_paths_lists_a_mode_change_and_a_deletion(self, repo: Path) -> None:
+        base = git(repo, "rev-parse", "HEAD").strip()
+        (repo / "shared/lib.py").chmod(0o755)
+        git(repo, "add", "shared/lib.py")
+        candidate = commit_files(repo, {"engines/lab-engine/engine.py": None})
+
+        assert sorted(Git(repo).changed_paths(base, candidate)) == [
+            "engines/lab-engine/engine.py",
+            "shared/lib.py",
+        ]
+
+    @pytest.mark.parametrize(
+        "setting",
+        [
+            pytest.param("config", id="diff.ignoreSubmodules"),
+            pytest.param("gitmodules", id="gitmodules-ignore"),
+        ],
+    )
+    def test_changed_paths_lists_a_submodule_whatever_the_settings(
+        self, repo: Path, setting: str
+    ) -> None:
+        base = git(repo, "rev-parse", "HEAD").strip()
+        git(repo, "update-index", "--add", "--cacheinfo", f"160000,{base},sprt-runner/sub")
+        candidate = commit_files(repo, {"engines/lab-engine/engine.py": "v2\n"})
+        if setting == "config":
+            git(repo, "config", "diff.ignoreSubmodules", "all")
+        else:
+            (repo / ".gitmodules").write_text(
+                '[submodule "sub"]\n\tpath = sprt-runner/sub\n\turl = ./sub\n\tignore = all\n'
+            )
+
+        assert sorted(Git(repo).changed_paths(base, candidate)) == [
+            "engines/lab-engine/engine.py",
+            "sprt-runner/sub",
+        ]
+
+    def test_changed_paths_of_an_empty_commit(self, repo: Path) -> None:
+        base = git(repo, "rev-parse", "HEAD").strip()
+        candidate = commit_files(repo, {})
+
+        assert Git(repo).changed_paths(base, candidate) == []
+
+    def test_tree_is_content_addressed(self, repo: Path) -> None:
+        first = git(repo, "rev-parse", "HEAD").strip()
+        second = commit_files(repo, {"shared/lib.py": "y\n"})
+        third = commit_files(repo, {"engines/lab-engine/engine.py": "v2\n"})
+
+        lab = Git(repo)
+
+        assert lab.tree(first, "engines/lab-engine") == lab.tree(second, "engines/lab-engine")
+        assert lab.tree(third, "engines/lab-engine") != lab.tree(first, "engines/lab-engine")
+        assert (
+            lab.tree(first, "engines/lab-engine")
+            == git(repo, "rev-parse", f"{first}:engines/lab-engine").strip()
+        )
+
+    def test_tree_is_none_for_a_file_or_a_missing_path(self, repo: Path) -> None:
+        lab = Git(repo)
+
+        assert lab.tree("HEAD", "shared/lib.py") is None
+        assert lab.tree("HEAD", "engines/nothing") is None
+
+    def test_read_file(self, repo: Path) -> None:
+        lab = Git(repo)
+
+        assert lab.read_file("HEAD", "shared/lib.py") == "x\n"
+        assert lab.read_file("HEAD", "lab/ledger.jsonl") is None
+
+    def test_read_file_refuses_a_directory(self, repo: Path) -> None:
+        # Not a failure to run git: what's there isn't a file.
+        with pytest.raises(NotAFileError, match="isn't a file"):
+            Git(repo).read_file("HEAD", "shared")
+
+    def test_refs_under_lists_the_refs_below_a_prefix(self, repo: Path) -> None:
+        lab = Git(repo)
+        assert lab.refs_under("refs/lab/rejected/") == []
+        for name in (
+            "refs/lab/rejected/3",
+            "refs/lab/rejected/1",
+            "refs/lab/rejected-old/2",
+            "refs/lab/other/1",
+        ):
+            git(repo, "update-ref", name, "HEAD")
+        git(repo, "branch", "lab/main")
+
+        assert lab.refs_under("refs/lab/rejected/") == [
+            "refs/lab/rejected/1",
+            "refs/lab/rejected/3",
+        ]
+
+    def test_object_at_names_a_directory_or_a_file(self, repo: Path) -> None:
+        lab = Git(repo)
+
+        assert lab.object_at("HEAD", "shared") == git(repo, "rev-parse", "HEAD:shared").strip()
+        assert (
+            lab.object_at("HEAD", "shared/lib.py")
+            == git(repo, "rev-parse", "HEAD:shared/lib.py").strip()
+        )
+        assert lab.object_at("HEAD", "engines/nothing") is None
+
+    def test_files_lists_every_file_in_a_commit(self, repo: Path) -> None:
+        commit = commit_files(repo, {"docs/a b.md": "spaced\n", "shared/lib.py": None})
+
+        assert Git(repo).files(commit) == ["docs/a b.md", "engines/lab-engine/engine.py"]
+
+    def test_trees_in_history_has_every_version_of_a_directory(self, repo: Path) -> None:
+        first = git(repo, "rev-parse", "HEAD").strip()
+        second = commit_files(repo, {"engines/lab-engine/engine.py": "v2\n"})
+        commit_files(repo, {"shared/lib.py": "y\n"})
+        gone = commit_files(repo, {"engines/lab-engine/engine.py": None})
+
+        lab = Git(repo)
+
+        first_tree = lab.tree(first, "engines/lab-engine")
+        second_tree = lab.tree(second, "engines/lab-engine")
+        assert lab.trees_in_history(gone, "engines/lab-engine") == {first_tree, second_tree}
+        assert lab.trees_in_history(first, "engines/lab-engine") == {first_tree}
+        assert lab.trees_in_history(first, "engines/nothing") == set()
+
+    def test_trees_in_history_ignores_the_users_log_settings(self, repo: Path) -> None:
+        # log.showRoot=false hid a root commit's change from git log, and with
+        # it lab/main's first version.
+        git(repo, "config", "log.follow", "true")
+        git(repo, "config", "log.showRoot", "false")
+        head = git(repo, "rev-parse", "HEAD").strip()
+        lab = Git(repo)
+        root = lab.commit_subtree(head, "engines/lab-engine", "start\n")
+
+        assert lab.trees_in_history(root, "engines/lab-engine") == {
+            lab.tree(head, "engines/lab-engine")
+        }
+
+    def test_trees_in_history_follows_a_merged_branch(self, repo: Path) -> None:
+        # The side branch changes the engine and changes it back, so the merge
+        # matches main there, and git log would skip the side branch by default.
+        first = git(repo, "rev-parse", "HEAD").strip()
+        git(repo, "checkout", "-q", "-b", "side")
+        detour = commit_files(repo, {"engines/lab-engine/engine.py": "v2\n"})
+        commit_files(repo, {"engines/lab-engine/engine.py": "v1\n"})
+        git(repo, "checkout", "-q", "main")
+        commit_files(repo, {"shared/lib.py": "y\n"})
+        git(repo, "merge", "-q", "--no-edit", "side")
+        merge = git(repo, "rev-parse", "HEAD").strip()
+
+        lab = Git(repo)
+
+        assert lab.trees_in_history(merge, "engines/lab-engine") == {
+            lab.tree(first, "engines/lab-engine"),
+            lab.tree(detour, "engines/lab-engine"),
+        }
+
+
+class TestDirty:
+    def test_a_clean_tree(self, repo: Path) -> None:
+        assert Git(repo).dirty(["shared", "sprt-runner"]) == []
+
+    @pytest.mark.parametrize(
+        "setting",
+        [
+            pytest.param("config", id="diff.ignoreSubmodules"),
+            pytest.param("gitmodules", id="gitmodules-ignore"),
+        ],
+    )
+    def test_a_changed_submodule_counts_whatever_the_settings(
+        self, repo: Path, setting: str
+    ) -> None:
+        # Its checkout has moved on from the commit the repository records.
+        sub = init_repo(repo / "sprt-runner" / "sub")
+        recorded = commit_files(sub, {"f": "1\n"}, "one")
+        commit_files(sub, {"f": "2\n"}, "two")
+        git(repo, "update-index", "--add", "--cacheinfo", f"160000,{recorded},sprt-runner/sub")
+        commit_files(repo, {}, "add a submodule")
+        if setting == "config":
+            git(repo, "config", "diff.ignoreSubmodules", "all")
+        else:
+            (repo / ".gitmodules").write_text(
+                '[submodule "sub"]\n\tpath = sprt-runner/sub\n\turl = ./sub\n\tignore = all\n'
+            )
+
+        assert Git(repo).dirty(["sprt-runner"]) == ["sprt-runner/sub"]
+
+    def test_lists_changes_under_the_paths_only(self, repo: Path) -> None:
+        (repo / "shared/lib.py").write_text("edited\n")
+        (repo / "shared/new.py").write_text("new\n")
+        (repo / "engines/lab-engine/engine.py").write_text("edited\n")
+        (repo / ".gitignore").write_text("*.log\n")
+        (repo / "shared/run.log").write_text("ignored\n")
+
+        assert sorted(Git(repo).dirty(["shared", "sprt-runner"])) == [
+            "shared/lib.py",
+            "shared/new.py",
+        ]
+
+    def test_a_staged_rename_counts(self, repo: Path) -> None:
+        git(repo, "mv", "shared/lib.py", "shared/renamed.py")
+
+        assert sorted(Git(repo).dirty(["shared"])) == ["shared/lib.py", "shared/renamed.py"]
+
+    def test_unwatched_lists_the_files_flagged_to_hide_their_changes(self, repo: Path) -> None:
+        git(repo, "update-index", "--skip-worktree", "shared/lib.py")
+        git(repo, "update-index", "--assume-unchanged", "engines/lab-engine/engine.py")
+        (repo / "shared/lib.py").write_text("edited\n")
+        lab = Git(repo)
+
+        assert lab.dirty(["shared"]) == []
+        assert lab.unwatched(["shared", "sprt-runner"]) == ["shared/lib.py"]
+        assert lab.unwatched(["engines", "uv.toml"]) == ["engines/lab-engine/engine.py"]
+        git(repo, "update-index", "--no-skip-worktree", "shared/lib.py")
+        assert lab.unwatched(["shared"]) == []
+
+    def test_the_harness_refusal_says_how_to_clear_both_flags(self, repo: Path) -> None:
+        # Run as the refusal gives them, its commands clear both flags.
+        git(repo, "update-index", "--skip-worktree", "shared/lib.py")
+        git(repo, "update-index", "--assume-unchanged", "shared/lib.py")
+        with pytest.raises(Refused) as refused:
+            harness_state(Git(repo), repo, "book.epd")
+        commands = re.findall(r"`(git [^`]*)`", refused.value.message)
+
+        assert commands
+        for command in commands:
+            git(repo, *shlex.split(command.replace("<file>", "shared/lib.py"))[1:])
+
+        assert Git(repo).unwatched(["shared"]) == []
+
+
+class TestLeavesTheIndexAlone:
+    def test_status_does_not_rewrite_the_index(self, repo: Path) -> None:
+        index = repo / ".git" / "index"
+        before = index.read_bytes()
+        # A file touched but not changed: git status would refresh its stat
+        # data in the index, and write the index, if it took the lock.
+        lib = repo / "shared" / "lib.py"
+        stat = lib.stat()
+        os.utime(lib, (stat.st_atime + 100, stat.st_mtime + 100))
+
+        assert Git(repo).dirty(["shared"]) == []
+
+        assert index.read_bytes() == before
+
+
+class TestWorktrees:
+    def test_checked_out_branches(self, repo: Path, tmp_path: Path) -> None:
+        git(repo, "branch", "lab/main")
+        git(repo, "worktree", "add", "-q", str(tmp_path / "wt"), "lab/main")
+        git(repo, "worktree", "add", "-q", "--detach", str(tmp_path / "detached"), "HEAD")
+
+        assert Git(repo).checked_out_branches() == {"refs/heads/main", "refs/heads/lab/main"}
+
+    def test_checked_out_branches_whatever_a_worktree_path_holds(
+        self, repo: Path, tmp_path: Path
+    ) -> None:
+        # git ends each line of its porcelain output with a NUL, but a path can
+        # hold characters Python's splitlines counts as line ends, and what
+        # follows one would pass for a line of its own.
+        git(repo, "branch", "side")
+        odd = tmp_path / "odd\rbranch refs" / "heads" / "lab" / "main"
+        git(repo, "worktree", "add", "-q", str(odd), "side")
+
+        assert Git(repo).checked_out_branches() == {"refs/heads/main", "refs/heads/side"}
+
+    def test_a_git_older_than_the_option_for_nul_ends(
+        self, repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # `git worktree list -z` came in git 2.36: an older git, such as Ubuntu
+        # 22.04's, refuses the option as a usage error, and lists by line.
+        real = shutil.which("git")
+        assert real is not None
+        git(repo, "branch", "lab/main")
+        git(repo, "worktree", "add", "-q", str(tmp_path / "wt"), "lab/main")
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        stand_in = bin_dir / "git"
+        stand_in.write_text(
+            f"#!{sys.executable}\n"
+            "import os, sys\n"
+            "args = sys.argv[1:]\n"
+            "if 'worktree' in args and '-z' in args:\n"
+            '    sys.stderr.write("error: unknown switch `z\'\\n")\n'
+            "    sys.exit(129)\n"
+            f"os.execv({real!r}, [{real!r}, *args])\n"
+        )
+        stand_in.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+
+        assert Git(repo).checked_out_branches() == {"refs/heads/main", "refs/heads/lab/main"}
+
+    def test_add_and_remove_a_detached_worktree(self, repo: Path, tmp_path: Path) -> None:
+        base = git(repo, "rev-parse", "HEAD").strip()
+        commit_files(repo, {"engines/lab-engine/engine.py": "v2\n"})
+        path = tmp_path / "check" / "tree"
+        lab = Git(repo)
+
+        lab.add_worktree(path, base)
+
+        assert (path / "engines/lab-engine/engine.py").read_text() == "v1\n"
+        assert git(path, "rev-parse", "HEAD").strip() == base
+        assert git(path, "rev-parse", "--abbrev-ref", "HEAD").strip() == "HEAD"  # detached
+
+        lab.remove_worktree(path)
+
+        assert not path.exists()
+        assert str(path) not in git(repo, "worktree", "list", "--porcelain")
+
+
+class TestWriting:
+    def test_commit_file_adds_a_commit_without_touching_the_checkout(self, repo: Path) -> None:
+        base = git(repo, "rev-parse", "HEAD").strip()
+        (repo / "staged.txt").write_text("staged\n")
+        git(repo, "add", "staged.txt")
+        status_before = git(repo, "status", "--porcelain")
+
+        commit = Git(repo).commit_file(base, "lab/ledger.jsonl", '{"id": 1}\n', "lab: record 1")
+
+        assert git(repo, "rev-parse", f"{commit}^").strip() == base
+        assert git(repo, "show", f"{commit}:lab/ledger.jsonl") == '{"id": 1}\n'
+        assert git(repo, "show", f"{commit}:shared/lib.py") == "x\n"
+        assert git(repo, "log", "-1", "--format=%B", commit).strip() == "lab: record 1"
+        assert git(repo, "diff", "--name-only", base, commit).split() == ["lab/ledger.jsonl"]
+        assert git(repo, "rev-parse", "HEAD").strip() == base
+        assert git(repo, "status", "--porcelain") == status_before
+        assert not (repo / "lab").exists()
+
+    def test_commit_file_never_signs(self, repo: Path) -> None:
+        # Signing could wait on a passphrase prompt after hours of games.
+        git(repo, "config", "commit.gpgsign", "true")
+        git(repo, "config", "gpg.program", "false")
+
+        commit = Git(repo).commit_file("HEAD", "lab/ledger.jsonl", "x\n", "record")
+
+        assert git(repo, "cat-file", "-p", commit).count("gpgsig") == 0
+
+    def test_commit_subtree_starts_a_history_with_only_that_directory(self, repo: Path) -> None:
+        head = git(repo, "rev-parse", "HEAD").strip()
+        status = git(repo, "status", "--porcelain")
+        refs = git(repo, "for-each-ref")
+
+        commit = Git(repo).commit_subtree(head, "engines/lab-engine", "start\n")
+
+        assert git(repo, "rev-list", "--parents", "-n", "1", commit).split() == [commit]
+        assert git(repo, "ls-tree", "-r", "--name-only", commit).splitlines() == [
+            "engines/lab-engine/engine.py"
+        ]
+        assert (
+            git(repo, "rev-parse", f"{commit}:engines/lab-engine").strip()
+            == git(repo, "rev-parse", f"{head}:engines/lab-engine").strip()
+        )
+        assert git(repo, "log", "-1", "--format=%B", commit).strip() == "start"
+        assert git(repo, "rev-parse", "HEAD").strip() == head
+        assert git(repo, "status", "--porcelain") == status
+        assert git(repo, "for-each-ref") == refs
+
+    def test_commit_subtree_never_signs(self, repo: Path) -> None:
+        git(repo, "config", "commit.gpgsign", "true")
+        git(repo, "config", "gpg.program", "false")
+
+        commit = Git(repo).commit_subtree("HEAD", "engines/lab-engine", "start\n")
+
+        assert git(repo, "cat-file", "-p", commit).count("gpgsig") == 0
+
+    def test_a_temporary_directory_that_cannot_be_made(
+        self, repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # A full disk, or a TMPDIR that's gone, as the lab writes its record.
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "gone"))
+        lab = Git(repo)
+
+        with pytest.raises(GitError, match="temporary directory"):
+            lab.commit_file("HEAD", "lab/ledger.jsonl", "x\n", "record")
+        with pytest.raises(GitError, match="temporary directory"):
+            lab.commit_subtree("HEAD", "engines/lab-engine", "start\n")
+
+    def test_commit_subtree_of_a_missing_directory_fails(self, repo: Path) -> None:
+        with pytest.raises(GitError, match="read-tree"):
+            Git(repo).commit_subtree("HEAD", "engines/nothing", "start\n")
+
+    def test_commit_file_replaces_an_existing_file(self, repo: Path) -> None:
+        lab = Git(repo)
+        first = lab.commit_file("HEAD", "lab/ledger.jsonl", "a\n", "one")
+        second = lab.commit_file(first, "lab/ledger.jsonl", "a\nb\n", "two")
+
+        assert git(repo, "show", f"{second}:lab/ledger.jsonl") == "a\nb\n"
+        assert git(repo, "rev-parse", f"{second}^").strip() == first
+
+    def test_update_refs_creates_and_moves_refs_together(self, repo: Path) -> None:
+        base = git(repo, "rev-parse", "HEAD").strip()
+        git(repo, "branch", "lab/main")
+        newer = Git(repo).commit_file(base, "lab/ledger.jsonl", "x\n", "record")
+
+        Git(repo).update_refs(
+            [
+                RefUpdate("refs/heads/lab/main", newer, base),
+                RefUpdate("refs/lab/rejected/1", base, None),
+            ],
+            "lab: attempt 1",
+        )
+
+        assert git(repo, "rev-parse", "refs/heads/lab/main").strip() == newer
+        assert git(repo, "rev-parse", "refs/lab/rejected/1").strip() == base
+
+    def test_update_refs_changes_nothing_if_one_update_fails(self, repo: Path) -> None:
+        base = git(repo, "rev-parse", "HEAD").strip()
+        git(repo, "branch", "lab/main")
+        newer = Git(repo).commit_file(base, "lab/ledger.jsonl", "x\n", "record")
+        git(repo, "update-ref", "refs/lab/rejected/1", base)
+
+        with pytest.raises(GitError):
+            Git(repo).update_refs(
+                [
+                    RefUpdate("refs/heads/lab/main", newer, base),
+                    RefUpdate("refs/lab/rejected/1", newer, None),
+                ],
+                "lab: attempt 1",
+            )
+
+        assert git(repo, "rev-parse", "refs/heads/lab/main").strip() == base
+        assert git(repo, "rev-parse", "refs/lab/rejected/1").strip() == base
+
+    def test_update_refs_refuses_a_stale_old_value(self, repo: Path) -> None:
+        base = git(repo, "rev-parse", "HEAD").strip()
+        moved = commit_files(repo, {"a.txt": "a\n"})
+        git(repo, "branch", "lab/main", moved)
+
+        with pytest.raises(GitError):
+            Git(repo).update_refs([RefUpdate("refs/heads/lab/main", base, base)], "lab")
+
+        assert git(repo, "rev-parse", "refs/heads/lab/main").strip() == moved
+
+
+class TestEnvironment:
+    def test_ignores_a_repository_named_by_the_environment(
+        self, repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        other = init_repo(tmp_path / "other")
+        commit_files(other, {"other.txt": "o\n"})
+        monkeypatch.setenv("GIT_DIR", str(other / ".git"))
+        monkeypatch.setenv("GIT_WORK_TREE", str(other))
+        monkeypatch.setenv("GIT_INDEX_FILE", str(other / ".git" / "index"))
+
+        lab = Git(repo)
+
+        assert lab.read_file("HEAD", "shared/lib.py") == "x\n"
+        assert lab.toplevel() == repo.resolve()
+
+    def test_a_failure_names_the_command(self, repo: Path) -> None:
+        with pytest.raises(GitError, match="git cat-file"):
+            Git(repo).run("cat-file", "-p", "no-such-object")
+
+    def test_git_runs_in_a_session_of_its_own_with_no_input(
+        self, repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Out of the lab's session, git can't be killed half-way through writing
+        # the ledger by a Ctrl-C or a hangup sent to the lab's process group.
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        stand_in = bin_dir / "git"
+        stand_in.write_text(
+            f"#!{sys.executable}\n"
+            "import os\n"
+            "print(os.getsid(0), os.path.samestat(os.fstat(0), os.stat(os.devnull)))\n"
+        )
+        stand_in.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+        # This process's stdin is a pipe for the call, as a terminal would be
+        # something other than /dev/null.
+        read_end, write_end = os.pipe()
+        saved = os.dup(0)
+        os.dup2(read_end, 0)
+        try:
+            session, no_input = Git(repo).run("status").split()
+        finally:
+            os.dup2(saved, 0)
+            for fd in (saved, read_end, write_end):
+                os.close(fd)
+
+        assert int(session) != os.getsid(0)
+        assert no_input == "True"
+
+    def test_messages_git_prints_in_another_encoding(
+        self, repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Translated for a locale, git's messages on stderr needn't be UTF-8: a
+        # warning doesn't fail the command, and an error keeps what can be read.
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        stand_in = bin_dir / "git"
+        stand_in.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "sys.stderr.buffer.write(b'warnung: \\xfcber\\n')\n"
+            "print('out')\n"
+            "sys.exit(int(sys.argv[-1]))\n"
+        )
+        stand_in.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+        lab = Git(repo)
+
+        assert lab.run("status", "0") == "out\n"
+        with pytest.raises(GitError, match="warnung"):
+            lab.run("status", "1")
+
+    def test_is_symbolic_names_gits_error(
+        self, repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # An exit other than 0 or 1 is an error, quoted in whatever language git uses.
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        stand_in = bin_dir / "git"
+        stand_in.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "sys.stderr.write('fatal: the stand-in failed\\n')\n"
+            "sys.exit(128)\n"
+        )
+        stand_in.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+
+        with pytest.raises(GitError, match="the stand-in failed"):
+            Git(repo).is_symbolic("refs/lab/pending")
+
+    def test_text_git_cannot_take_is_a_git_error(self, repo: Path) -> None:
+        # A lone surrogate, as Python decodes bytes in argv that aren't UTF-8.
+        with pytest.raises(GitError, match="git hash-object"):
+            Git(repo).run("hash-object", "--stdin", stdin="caf\udce9")
+
+
+class TestRefTransactions:
+    def test_update_refs_deletes_a_ref_at_its_old_value(self, repo: Path) -> None:
+        head = git(repo, "rev-parse", "HEAD").strip()
+        git(repo, "update-ref", "refs/lab/pending", head)
+
+        Git(repo).update_refs([RefUpdate("refs/lab/pending", None, head)], "lab")
+
+        assert "refs/lab/pending" not in git(repo, "for-each-ref", "--format=%(refname)")
+
+    def test_update_refs_keeps_a_ref_whose_old_value_is_stale(self, repo: Path) -> None:
+        head = git(repo, "rev-parse", "HEAD").strip()
+        moved = commit_files(repo, {"a.txt": "a\n"})
+        git(repo, "update-ref", "refs/lab/pending", moved)
+
+        with pytest.raises(GitError):
+            Git(repo).update_refs([RefUpdate("refs/lab/pending", None, head)], "lab")
+
+        assert git(repo, "rev-parse", "refs/lab/pending").strip() == moved
+
+    def test_check_updates_writes_nothing(self, repo: Path) -> None:
+        head = git(repo, "rev-parse", "HEAD").strip()
+
+        Git(repo).check_updates(
+            [
+                RefUpdate("refs/lab/pending", head, None),
+                RefUpdate("refs/lab/rejected/1", head, None),
+            ]
+        )
+
+        assert git(repo, "for-each-ref", "--format=%(refname)", "refs/lab") == ""
+
+    @pytest.mark.parametrize(
+        ("existing", "created"),
+        [
+            ("refs/lab/rejected", "refs/lab/rejected/1"),
+            ("refs/lab/pending/1", "refs/lab/pending"),
+            ("refs/lab/rejected/1", "refs/lab/rejected/1"),
+        ],
+    )
+    def test_check_updates_fails_for_a_ref_in_the_way(
+        self, repo: Path, existing: str, created: str
+    ) -> None:
+        head = git(repo, "rev-parse", "HEAD").strip()
+        git(repo, "update-ref", existing, head)
+
+        with pytest.raises(GitError, match=existing):
+            Git(repo).check_updates([RefUpdate(created, head, None)])
+
+        assert git(repo, "for-each-ref", "--format=%(refname)", "refs/lab").split() == [existing]
+
+    def test_a_ref_given_its_own_value_is_verified_and_left_alone(self, repo: Path) -> None:
+        head = git(repo, "rev-parse", "HEAD").strip()
+        moved = commit_files(repo, {"a.txt": "a\n"})
+        git(repo, "update-ref", "refs/heads/lab/main", head)
+        lab = Git(repo)
+
+        lab.update_refs([RefUpdate("refs/heads/lab/main", head, head)], "lab")
+
+        with pytest.raises(GitError):
+            lab.update_refs([RefUpdate("refs/heads/lab/main", moved, moved)], "lab")
+        assert git(repo, "rev-parse", "refs/heads/lab/main").strip() == head
+        assert "lab" not in git(repo, "reflog", "--format=%gs", "refs/heads/lab/main")
+
+    def test_a_symbolic_ref_is_deleted_itself_never_what_it_points_at(self, repo: Path) -> None:
+        head = git(repo, "rev-parse", "HEAD").strip()
+        git(repo, "update-ref", "refs/heads/lab/main", head)
+        git(repo, "symbolic-ref", "refs/lab/pending", "refs/heads/lab/main")
+        lab = Git(repo)
+        assert lab.is_symbolic("refs/lab/pending")
+        assert not lab.is_symbolic("refs/heads/lab/main")
+
+        lab.update_refs([RefUpdate("refs/lab/pending", None, head)], "lab")
+
+        assert git(repo, "rev-parse", "refs/heads/lab/main").strip() == head
+        assert not lab.is_symbolic("refs/lab/pending")
+
+    def test_update_refs_waits_out_a_lock_another_git_holds_briefly(self, repo: Path) -> None:
+        head = git(repo, "rev-parse", "HEAD").strip()
+        moved = commit_files(repo, {"a.txt": "a\n"})
+        git(repo, "update-ref", "refs/heads/lab/main", head)
+        lock = repo / ".git" / "refs" / "heads" / "lab" / "main.lock"
+        lock.write_text("")
+        releaser = threading.Timer(0.5, lock.unlink)
+        releaser.start()
+        try:
+            Git(repo).update_refs([RefUpdate("refs/heads/lab/main", moved, head)], "lab")
+        finally:
+            releaser.join()
+
+        assert git(repo, "rev-parse", "refs/heads/lab/main").strip() == moved
+
+    def test_update_refs_waits_out_a_packed_refs_lock_through_a_delete(self, repo: Path) -> None:
+        # Every delete takes packed-refs.lock, which `git pack-refs` holds while
+        # it packs: git's own wait for it is a second.
+        head = git(repo, "rev-parse", "HEAD").strip()
+        git(repo, "update-ref", "refs/lab/pending", head)
+        lock = repo / ".git" / "packed-refs.lock"
+        lock.write_text("")
+        releaser = threading.Timer(2.5, lock.unlink)
+        releaser.start()
+        try:
+            Git(repo).update_refs([RefUpdate("refs/lab/pending", None, head)], "lab")
+        finally:
+            releaser.join()
+
+        assert "refs/lab/pending" not in git(repo, "for-each-ref", "--format=%(refname)")
+
+    def test_an_index_directory_that_cannot_be_removed_only_warns(
+        self, repo: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # The commit is made by then, so a cleanup failure mustn't undo the record.
+        if os.geteuid() == 0:
+            pytest.skip("root removes a directory whatever its permissions")
+        real_mkdtemp = tempfile.mkdtemp
+        stuck: list[Path] = []
+
+        def mkdtemp(prefix: str | None = None) -> str:
+            made = Path(real_mkdtemp(prefix=prefix))
+            held = made / "held"
+            held.mkdir()
+            (held / "file").write_text("x\n")
+            held.chmod(0o500)
+            stuck.append(held)
+            return str(made)
+
+        monkeypatch.setattr(lab_git.tempfile, "mkdtemp", mkdtemp)
+        base = git(repo, "rev-parse", "HEAD").strip()
+        try:
+            with caplog.at_level(logging.WARNING, logger="lab.git"):
+                commit = Git(repo).commit_file(base, "lab/ledger.jsonl", "{}\n", "record")
+        finally:
+            for held in stuck:
+                held.chmod(0o700)
+
+        assert stuck
+        assert git(repo, "cat-file", "-t", commit).strip() == "commit"
+        assert "couldn't remove" in caplog.text
+
+    def test_entries_name_a_directorys_children_with_their_modes(self, repo: Path) -> None:
+        (repo / "engines" / "lab-engine" / "src").mkdir(parents=True)
+        (repo / "engines" / "lab-engine" / "src" / "a.py").write_text("a\n")
+        (repo / "engines" / "lab-engine" / "pyproject.toml").symlink_to("../elsewhere.toml")
+        git(repo, "add", "-A")
+        commit = commit_files(repo, {}, "entries")
+
+        assert Git(repo).entries(commit, "engines/lab-engine") == [
+            ("engine.py", "100644"),
+            ("pyproject.toml", "120000"),
+            ("src", "040000"),
+        ]
+
+    def test_a_held_packed_refs_lock_is_found_by_a_dry_run_of_the_deletes(
+        self, repo: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # A delete takes packed-refs.lock, which a git killed while holding it
+        # leaves behind. A create doesn't, so only a dry run of the deletes finds it.
+        head = git(repo, "rev-parse", "HEAD").strip()
+        git(repo, "update-ref", "refs/heads/lab/main", head)
+        git(repo, "update-ref", "refs/lab/recorded", head)
+        brief = ("-c", "core.filesRefLockTimeout=100", "-c", "core.packedRefsTimeout=100")
+        monkeypatch.setattr(lab_git, "_REF_LOCK_WAIT", brief)
+        lock = repo / ".git" / "packed-refs.lock"
+        lock.write_text("")
+        lab = Git(repo)
+        lab.check_updates([RefUpdate("refs/lab/pending", head, None)])
+
+        with pytest.raises(Refused) as refused:
+            require_lockable(lab)
+
+        assert refused.value.check == "ref-lock"
+        assert "packed-refs.lock" in refused.value.message
+        lock.unlink()
+        require_lockable(lab)
+        assert git(repo, "rev-parse", "refs/heads/lab/main", "refs/lab/recorded").split() == [
+            head,
+            head,
+        ]
+        assert "refs/lab/pending" not in git(repo, "for-each-ref", "--format=%(refname)")
+
+
+def _reftable_repo(root: Path) -> Path:
+    """A repository on git's reftable backend, which keeps refs in tables under one lock."""
+    root.mkdir(parents=True)
+    made = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(root),
+            "init",
+            "-q",
+            "-b",
+            "main",
+            "--template=",
+            "--ref-format=reftable",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    if made.returncode != 0:
+        pytest.skip(f"this git has no reftable backend: {made.stderr.strip()}")
+    for key, value in (
+        ("user.name", "Lab Test"),
+        ("user.email", "lab-test@invalid"),
+        ("commit.gpgsign", "false"),
+        ("core.hooksPath", os.devnull),
+    ):
+        git(root, "config", key, value)
+    commit_files(root, {"engines/lab-engine/engine.py": "v1\n"}, "base")
+    return root
+
+
+def _waits_for_the_tables_lock(repo: Path, head: str) -> bool:
+    """Whether this git waits for reftable's lock as long as reftable.lockTimeout says."""
+    lock = repo / ".git" / "reftable" / "tables.list.lock"
+    lock.write_text("")
+    releaser = threading.Timer(0.3, lock.unlink)
+    releaser.start()
+    try:
+        waits = ("-c", "reftable.lockTimeout=5000")
+        probe = subprocess.run(
+            ["git", "-C", str(repo), *waits, "update-ref", "refs/lab/probe", head],
+            capture_output=True,
+            timeout=60,
+            check=False,
+        )
+    finally:
+        releaser.join()
+    if probe.returncode == 0:
+        git(repo, "update-ref", "-d", "refs/lab/probe")
+    return probe.returncode == 0
+
+
+class TestReftable:
+    def test_update_refs_waits_out_the_tables_lock(self, tmp_path: Path) -> None:
+        # git's own wait for it is a tenth of a second, as a fetch or a
+        # compaction holds it.
+        repo = _reftable_repo(tmp_path / "reftable")
+        head = git(repo, "rev-parse", "HEAD").strip()
+        if not _waits_for_the_tables_lock(repo, head):
+            pytest.skip("this git has no reftable.lockTimeout")
+        lock = repo / ".git" / "reftable" / "tables.list.lock"
+        lock.write_text("")
+        releaser = threading.Timer(0.5, lock.unlink)
+        releaser.start()
+        try:
+            Git(repo).update_refs([RefUpdate("refs/lab/recorded", head, None)], "lab")
+        finally:
+            releaser.join()
+
+        assert git(repo, "rev-parse", "refs/lab/recorded").strip() == head
+
+    def test_the_lock_advice_names_the_lock_git_does_not(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # git says only "cannot lock references" there.
+        repo = _reftable_repo(tmp_path / "reftable")
+        head = git(repo, "rev-parse", "HEAD").strip()
+        git(repo, "update-ref", "refs/heads/lab/main", head)
+        git(repo, "update-ref", "refs/lab/recorded", head)
+        brief = (
+            "-c",
+            "core.filesRefLockTimeout=100",
+            "-c",
+            "core.packedRefsTimeout=100",
+            "-c",
+            "reftable.lockTimeout=100",
+        )
+        monkeypatch.setattr(lab_git, "_REF_LOCK_WAIT", brief)
+        (repo / ".git" / "reftable" / "tables.list.lock").write_text("")
+
+        with pytest.raises(Refused) as refused:
+            require_lockable(Git(repo))
+
+        assert refused.value.check == "ref-lock"
+        assert "tables.list.lock" in refused.value.message
+
+    def test_the_create_check_names_the_lock_git_does_not(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # It's the first check to meet the lock, and the only one `lab init` makes.
+        repo = _reftable_repo(tmp_path / "reftable")
+        head = git(repo, "rev-parse", "HEAD").strip()
+        brief = ("-c", "reftable.lockTimeout=100")
+        monkeypatch.setattr(lab_git, "_REF_LOCK_WAIT", brief)
+        (repo / ".git" / "reftable" / "tables.list.lock").write_text("")
+
+        with pytest.raises(Refused) as refused:
+            require_creatable(Git(repo), head, [("refs/lab/pending", "pending")], "first")
+
+        assert refused.value.check == "pending"
+        assert "tables.list.lock" in refused.value.message

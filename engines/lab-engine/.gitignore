@@ -1,0 +1,10 @@
+# Build and test output. lab/main holds only this directory, without the
+# repository's own .gitignore, so these keep a candidate's commits clean.
+__pycache__/
+*.py[cod]
+.coverage
+.coverage.*
+.pytest_cache/
+.venv/
+uv.lock
+.DS_Store

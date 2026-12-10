@@ -14,7 +14,7 @@ chess-vibe suite: `sprt-runner/src/sprt_runner/`.
 
 Before writing code, read in order:
 1. `.github/prompts/architecture.md` — principles; the runner is a
-   standalone CLI, invoked by the backend as a subprocess.
+   standalone CLI, invoked by the backend and the lab as a subprocess.
 2. `.github/copilot-instructions.md` — binding toolchain, TDD, and
    style rules.
 3. The modules you touch: `runner.py` (orchestrator, CLI), `sprt.py`
@@ -23,13 +23,34 @@ Before writing code, read in order:
 
 Scope and boundaries:
 - Edit only `sprt-runner/` (source and `sprt-runner/tests/`).
-- You are a CLI, not a library: the backend runs
-  `python -m sprt_runner run ...` and parses your stdout. The CLI
+- You are a CLI, not a library: the backend and the lab each run
+  `python -m sprt_runner run ...` and parse your stdout. The CLI
   flags and the JSON-lines message schema (start / game_result /
   progress / error / interrupted / complete) are a contract with
-  `backend/src/backend/services/sprt_service.py` — never change
-  either unless the task explicitly asks; report the needed contract
-  change instead. stdout is protocol; logs and noise go to stderr.
+  `backend/src/backend/services/sprt_service.py` and with
+  `lab/src/lab/runs.py`, which runs every SPRT and match of
+  `lab attempt` and `lab anchor` — never change either unless the
+  task explicitly asks; report the needed contract change instead.
+  So is where you check commits out: new directories of your own
+  under `.worktrees/` at the repository root, with nothing else
+  there touched. The lab refuses to start a run while `.worktrees`
+  is a symlink, isn't a directory, can't be written in, or holds uv
+  settings, and its README has people keep their own worktrees
+  there.
+  stdout is protocol; logs and noise go to stderr.
+- The lab hands every runner it starts the open file of its lock, as
+  an inherited descriptor, so the lock is held until the runner
+  exits. Leave the descriptors the runner inherits beyond stdin,
+  stdout and stderr open, and don't pass them on to a process that
+  can outlive the runner: a process that kept one would hold the
+  lab's lock after the runner had gone. Today none of the processes
+  the runner starts keeps one. Builds, git, engines and the process
+  that holds a build's process group start through asyncio's
+  subprocesses, whose `close_fds=True` default leaves them out. The
+  forkserver and the resource tracker start with only their own
+  descriptors, and workers fork from the forkserver. The fork start
+  method, Linux's default before Python 3.14, would copy the lock
+  into every worker.
 - Engines are opaque UCI subprocesses driven via
   `shared.uci_client`; never import engine code. Game artifacts
   (PGN + eval JSON) are written only into the `--output-dir` the
@@ -63,5 +84,5 @@ Integration tests (`-m integration`) need the built random-engine
 venv — run them if it exists.
 
 Report back: what changed (files), gate results, and any CLI or
-JSON-lines schema changes made or still needed (backend must follow
-in lockstep).
+JSON-lines schema changes made or still needed (the backend and the
+lab must follow in lockstep).
