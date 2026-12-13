@@ -154,8 +154,8 @@ class Repo(Protocol):
         """Whether git has an identity to commit with."""
         ...
 
-    def changed_paths(self, old: str, new: str) -> list[str]:
-        """Every path that differs between two commits."""
+    def changed_paths(self, old: str, new: str, paths: Sequence[str] = ()) -> list[str]:
+        """Every path that differs between two commits, or only those at or under ``paths``."""
         ...
 
     def tree(self, commit: str, path: str) -> str | None:
@@ -304,7 +304,11 @@ class Git:
         self._timeout_s = timeout_s
 
     def _result(
-        self, args: Sequence[str], stdin: str | None, env: Mapping[str, str] | None
+        self,
+        args: Sequence[str],
+        stdin: str | None,
+        env: Mapping[str, str] | None,
+        errors: str = "strict",
     ) -> subprocess.CompletedProcess[str]:
         environment = clean_environment()
         if env is not None:
@@ -331,7 +335,7 @@ class Git:
             return subprocess.CompletedProcess(
                 result.args,
                 result.returncode,
-                result.stdout.decode("utf-8"),
+                result.stdout.decode("utf-8", errors=errors),
                 result.stderr.decode("utf-8", errors="replace"),
             )
         except (subprocess.TimeoutExpired, OSError, UnicodeError) as e:
@@ -341,7 +345,11 @@ class Git:
             raise GitError(f"git {' '.join(args)} failed: {e}") from e
 
     def run(
-        self, *args: str, stdin: str | None = None, env: Mapping[str, str] | None = None
+        self,
+        *args: str,
+        stdin: str | None = None,
+        env: Mapping[str, str] | None = None,
+        errors: str = "strict",
     ) -> str:
         """Run a git command and return its stdout.
 
@@ -349,15 +357,17 @@ class Git:
             *args: The command and its arguments, after ``git -C <repo>``.
             stdin: Text to write to its stdin.
             env: Environment variables to add.
+            errors: What to do with stdout that isn't UTF-8, as ``bytes.decode``
+                takes it: by default the command fails.
 
         Returns:
             Its stdout.
 
         Raises:
-            GitError: If it exits other than 0. The message names the command
-                and quotes its stderr.
+            GitError: If it exits other than 0, or its stdout can't be decoded.
+                The message names the command and quotes its stderr.
         """
-        result = self._result(args, stdin, env)
+        result = self._result(args, stdin, env, errors)
         if result.returncode != 0:
             raise GitError(
                 f"git {' '.join(args)} failed ({result.returncode}): {result.stderr.strip()}"
@@ -439,15 +449,29 @@ class Git:
             for name in ("GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT")
         )
 
-    def changed_paths(self, old: str, new: str) -> list[str]:
-        """Every path that differs between two commits.
+    def changed_paths(self, old: str, new: str, paths: Sequence[str] = ()) -> list[str]:
+        """Every path that differs between two commits, or only those at or under ``paths``.
 
         Renames aren't detected, so a file moved between directories names
-        both its old and its new path. A submodule counts too, whatever the
-        user's ``diff.ignoreSubmodules`` or a ``.gitmodules`` file says.
+        both its old and its new path, each one that's at or under ``paths``
+        if they're given. A submodule counts too, whatever the user's
+        ``diff.ignoreSubmodules`` or a ``.gitmodules`` file says. A name
+        that isn't UTF-8, as a commit made on Linux can hold, comes back
+        with U+FFFD for each byte that can't be read, and every other
+        character as it is, so a check of its directories or its extension
+        still holds.
         """
         output = self.run(
-            "diff", "--name-only", "--no-renames", "--ignore-submodules=none", "-z", old, new, "--"
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "--ignore-submodules=none",
+            "-z",
+            old,
+            new,
+            "--",
+            *paths,
+            errors="replace",
         )
         return [path for path in output.split("\0") if path]
 

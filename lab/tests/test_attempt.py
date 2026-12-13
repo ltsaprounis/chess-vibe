@@ -1109,6 +1109,26 @@ class TestHarness:
 
         _assert_refused(world, await _attempt(world), "harness", "lab/src/lab/verdict.py")
 
+    # Unlike lab report's comparison of two entries, which leaves them out, the
+    # harness's docs and tests must be clean too.
+    @pytest.mark.parametrize("path", ["lab/README.md", "shared/tests/test_lib.py"])
+    async def test_its_docs_and_tests_are_part_of_the_harness(
+        self, tmp_path: Path, path: str
+    ) -> None:
+        world = make_world(tmp_path)
+        world.git.dirty_paths = [path]
+
+        _assert_refused(world, await _attempt(world), "harness", path)
+
+    @pytest.mark.parametrize(
+        "path", ["lab/README.md", "shared/tests/test_lib.py", "sprt-runner/src/sprt_runner/sprt.py"]
+    )
+    async def test_any_harness_file_git_status_hides(self, tmp_path: Path, path: str) -> None:
+        world = make_world(tmp_path)
+        world.git.unwatched_paths = [path]
+
+        _assert_refused(world, await _attempt(world), "harness", path, "--skip-worktree")
+
     async def test_no_commit_checked_out(self, tmp_path: Path) -> None:
         world = make_world(tmp_path)
         world.git.head_commit = None
@@ -1428,7 +1448,17 @@ class TestFailed:
 
     @pytest.mark.parametrize(
         "path",
-        ["sprt-runner/runner.py", "shared/lib.py", "lab/lab.toml", "engines.json", "uv.toml"],
+        [
+            "sprt-runner/runner.py",
+            "shared/lib.py",
+            "lab/lab.toml",
+            "engines.json",
+            "uv.toml",
+            # Unlike lab report's comparison of two entries, a command's own
+            # check covers everything in the harness, docs and tests included.
+            "lab/README.md",
+            "shared/tests/test_lib.py",
+        ],
     )
     async def test_a_committed_harness_change_between_the_sprts(
         self, tmp_path: Path, path: str

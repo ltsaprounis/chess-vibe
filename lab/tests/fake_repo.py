@@ -93,9 +93,10 @@ class FakeRepo:
     def can_commit(self) -> bool:
         return self.identity
 
-    def changed_paths(self, old: str, new: str) -> list[str]:
+    def changed_paths(self, old: str, new: str, paths: Sequence[str] = ()) -> list[str]:
         before, after = self._get(old).files, self._get(new).files
-        return sorted(p for p in before.keys() | after.keys() if before.get(p) != after.get(p))
+        changed = sorted(p for p in before.keys() | after.keys() if before.get(p) != after.get(p))
+        return _under(changed, paths) if paths else changed
 
     def tree(self, commit: str, path: str) -> str | None:
         prefix = f"{path}/"

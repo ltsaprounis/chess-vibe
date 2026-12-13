@@ -23,7 +23,7 @@ from lab.preflight import (
 )
 from lab.refusal import Refused
 
-from tests.repos import commit_files, git, init_repo
+from tests.repos import commit_files, commit_on, git, init_repo
 
 pytestmark = pytest.mark.integration
 
@@ -194,6 +194,23 @@ class TestTreesAndPaths:
         candidate = commit_files(repo, {})
 
         assert Git(repo).changed_paths(base, candidate) == []
+
+    def test_changed_paths_limited_to_some_paths(self, repo: Path) -> None:
+        base = git(repo, "rev-parse", "HEAD").strip()
+        candidate = commit_on(repo, base, {"shared/lib.py": "y\n", "frontend/app.tsx": "x\n"})
+
+        paths = Git(repo).changed_paths(base, candidate, ["shared", "uv.toml"])
+
+        assert paths == ["shared/lib.py"]
+
+    def test_changed_paths_gives_a_name_that_isnt_utf_8(self, repo: Path) -> None:
+        # As a commit made on Linux can hold. Each byte that can't be read
+        # becomes U+FFFD, and the rest of the path stays as it is.
+        base = git(repo, "rev-parse", "HEAD").strip()
+        latin_1 = os.fsdecode(b"shared/caf\xe9.md")
+        candidate = commit_on(repo, base, {latin_1: "x\n"})
+
+        assert Git(repo).changed_paths(base, candidate) == ["shared/caf�.md"]
 
     def test_tree_is_content_addressed(self, repo: Path) -> None:
         first = git(repo, "rev-parse", "HEAD").strip()
