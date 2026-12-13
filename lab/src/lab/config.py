@@ -6,9 +6,9 @@ required and unknown keys are refused, so a misspelt key can't quietly fall
 back to a default. Values are checked as the runner checks its flags, so the
 runner doesn't refuse a run the lab starts after an hour of other work.
 
-The values in the repository's ``lab/lab.toml`` are provisional until they're
-calibrated on this machine. Every ledger entry records the settings that
-decide its verdict, and the config file's SHA-256.
+The values in the repository's ``lab/lab.toml`` come from the checks in
+``lab/CALIBRATION.md``. Every ledger entry records the settings that decide
+its verdict, and the config file's SHA-256.
 """
 
 from __future__ import annotations

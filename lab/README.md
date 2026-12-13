@@ -404,8 +404,10 @@ checks its flags. Every ledger entry records the settings that decide its
 verdict (time controls, bounds, game and time-loss limits, and for an attempt
 the correctness commands) and the config file's SHA-256.
 
-**The time controls, bounds and limits are provisional,** until they're
-calibrated on this machine at the lab engine's real draw rates.
+The values come from the checks in [CALIBRATION.md](CALIBRATION.md), which
+names the machine they were measured on. Rerun them after changing the
+machine, the worker count, a time control, the runner, or how the lab engine
+spends its clock.
 
 ## Tests
 
