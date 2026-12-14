@@ -326,7 +326,18 @@ It ends with warnings, or `Warnings: none`:
   runs or reads, and `lab/lab.toml`, since each entry records the SHA-256 of
   the config file it ran with, that one or the one `--config` names. So a new
   harness commit that changes only those, or nothing in the harness, doesn't
-  count, as long as the repository still has both commits.
+  count, as long as the repository still has both commits;
+- random-engine changed between two anchor runs that scored games against it,
+  so results against it on either side may not be comparable. Each anchor run
+  builds it at its harness commit, but it isn't part of the harness, so the
+  warning above misses a change to `engines/random-engine/` alone. This one
+  names the two anchor runs that scored games against it on either side of
+  the change. Attempts don't play it, and a run recorded without its matches,
+  or whose match against it scored no games, as when random-engine didn't
+  build, has nothing against it to compare. As for the harness, its tests,
+  under `engines/random-engine/tests/`, and its docs, the `.md` files outside
+  its `src/`, don't count. Nor does a harness commit missing from the
+  repository, which the warning above counts as a harness change.
 
 ## Output and exit codes
 

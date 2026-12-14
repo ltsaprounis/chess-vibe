@@ -232,9 +232,18 @@ DOCS_AND_TESTS = (
     "lab/tests/test_verdict.py",
 )
 
+# random-engine, which every anchor run plays first, built at the run's
+# harness commit. It's laid out as each harness component is.
+RANDOM_ENGINE_SOURCE = "engines/random-engine/src/random_engine/engine.py"
+RANDOM_ENGINE_CODE = (RANDOM_ENGINE_SOURCE, "engines/random-engine/pyproject.toml")
+RANDOM_ENGINE_DOCS_AND_TESTS = (
+    "engines/random-engine/README.md",
+    "engines/random-engine/tests/test_engine.py",
+)
+
 
 def _lab_repo() -> tuple[FakeRepo, str, str]:
-    """main with the engine and the harness, and lab/main as ``lab init`` starts it from main.
+    """main with the engines and the harness, and lab/main as ``lab init`` starts it from main.
 
     Returns the repository, the checkout's commit, and lab/main's first commit.
     """
@@ -242,7 +251,15 @@ def _lab_repo() -> tuple[FakeRepo, str, str]:
     head = git.add_commit(
         {
             f"{ENGINE_DIR}/engine.py": "v1\n",
-            **{path: f"{path}\n" for path in (*CODE_AND_BUILD_SETTINGS, *DOCS_AND_TESTS)},
+            **{
+                path: f"{path}\n"
+                for path in (
+                    *CODE_AND_BUILD_SETTINGS,
+                    *DOCS_AND_TESTS,
+                    *RANDOM_ENGINE_CODE,
+                    *RANDOM_ENGINE_DOCS_AND_TESTS,
+                )
+            },
             "lab/lab.toml": "[fast]\n",
             "frontend/app.tsx": "ui\n",
         }
@@ -271,6 +288,47 @@ def _warnings(git: FakeRepo) -> list[str]:
 
 
 JUDGED = ", so results on either side weren't judged the same way."
+NOT_COMPARABLE = ", so results against it on either side may not be comparable."
+
+
+# The ways an anchor run ends without a game scored against random-engine:
+# recorded without its matches, as when the lab died after it wrote
+# refs/lab/pending, or with a match against it that scored no games, as when
+# random-engine didn't build.
+NO_GAMES = ("unrecorded", "no_games")
+
+
+def _without_games(entry_id: int, harness: str, how: str) -> AnchorEntry:
+    """A failed anchor run that scored no games against random-engine, ``how`` from NO_GAMES."""
+    if how == "unrecorded":
+        return anchor(
+            entry_id,
+            milestone=None,
+            outcome="failed",
+            reasons=["unrecorded"],
+            matches=[],
+            harness=harness,
+        )
+    no_games = match(
+        games=0,
+        wins=0,
+        losses=0,
+        draws=0,
+        terminations=None,
+        elo=None,
+        elo_lower=None,
+        elo_upper=None,
+        outcome="fail",
+        reasons=["runner"],
+    )
+    return anchor(
+        entry_id,
+        milestone=None,
+        outcome="failed",
+        reasons=["runner"],
+        matches=[no_games],
+        harness=harness,
+    )
 
 
 class TestWarnings:
@@ -702,6 +760,216 @@ class TestWarnings:
         _record(git, attempt(1, harness=harnesses[0]), attempt(2, harness=harnesses[1]))
 
         assert _warnings(git) == [f"The harness changed between entry 1 and entry 2{JUDGED}"]
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            *RANDOM_ENGINE_CODE,
+            "engines/random-engine/src/random_engine/new.py",
+            "engines/random-engine/src/random_engine/notes.md",
+            "engines/random-engine/src/random_engine/tests/test_rules.py",
+            # Anything else counts too, as for the harness.
+            "engines/random-engine/.python-version",
+            "engines/random-engine/tests.py",
+        ],
+    )
+    def test_random_engine_changing_between_anchor_runs(self, path: str) -> None:
+        # Each anchor run builds it at its harness commit, but it isn't part
+        # of the harness: no copy of it in the working tree reaches a build.
+        git, head, _ = _lab_repo()
+        later = git.add_commit({path: "changed\n"}, [head])
+        _record(git, anchor(1, harness=head), anchor(2, harness=later, milestone=None))
+
+        assert _warnings(git) == [
+            f"random-engine changed between anchor run 1 and anchor run 2{NOT_COMPARABLE}"
+        ]
+
+    @pytest.mark.parametrize(
+        "path", [*RANDOM_ENGINE_DOCS_AND_TESTS, "engines/random-engine/docs/notes.md"]
+    )
+    def test_a_change_to_random_engines_docs_or_tests_alone(self, path: str) -> None:
+        # Building and running it doesn't read them.
+        git, head, _ = _lab_repo()
+        later = git.add_commit({path: "changed\n"}, [head])
+        _record(git, anchor(1, harness=head), anchor(2, harness=later, milestone=None))
+
+        assert _warnings(git) == []
+
+    def test_random_engines_directory_git_lists_as_one_path(self) -> None:
+        git, head, _ = _lab_repo()
+        inside = [path for path in git.files(head) if path.startswith("engines/random-engine/")]
+        first = git.add_commit(
+            {**dict.fromkeys(inside), "engines/random-engine": "a commit\n"}, [head]
+        )
+        later = git.add_commit({"engines/random-engine": "another commit\n"}, [first])
+        _record(git, anchor(1, harness=first), anchor(2, harness=later, milestone=None))
+
+        assert _warnings(git) == [
+            f"random-engine changed between anchor run 1 and anchor run 2{NOT_COMPARABLE}"
+        ]
+
+    def test_random_engine_changing_between_attempts_alone(self) -> None:
+        # Attempts don't play it.
+        git, head, _ = _lab_repo()
+        later = git.add_commit({RANDOM_ENGINE_SOURCE: "changed\n"}, [head])
+        _record(git, attempt(1, harness=head), attempt(2, harness=later))
+
+        assert _warnings(git) == []
+
+    def test_the_warning_names_the_anchor_runs_on_either_side(self) -> None:
+        git, head, _ = _lab_repo()
+        later = git.add_commit({RANDOM_ENGINE_SOURCE: "changed\n"}, [head])
+        _record(
+            git,
+            anchor(1, harness=head),
+            attempt(2, harness=head),
+            attempt(3, harness=later),
+            anchor(4, harness=later, milestone=None),
+        )
+
+        assert _warnings(git) == [
+            f"random-engine changed between anchor run 1 and anchor run 4{NOT_COMPARABLE}"
+        ]
+
+    @pytest.mark.parametrize("how", NO_GAMES)
+    def test_an_anchor_run_without_games_against_it_is_skipped(self, how: str) -> None:
+        # It has nothing against random-engine to compare.
+        git, head, _ = _lab_repo()
+        later = git.add_commit({RANDOM_ENGINE_SOURCE: "changed\n"}, [head])
+        _record(
+            git,
+            anchor(1, harness=head),
+            _without_games(2, later, how),
+            anchor(3, harness=later, milestone=None),
+        )
+
+        assert _warnings(git) == [
+            f"random-engine changed between anchor run 1 and anchor run 3{NOT_COMPARABLE}"
+        ]
+
+    @pytest.mark.parametrize("how", NO_GAMES)
+    def test_random_engine_back_as_it_was_after_a_run_without_games(self, how: str) -> None:
+        # As when a change broke random-engine's build and was reverted: runs
+        # 1 and 3 played the same random-engine, so their results compare.
+        git, head, _ = _lab_repo()
+        later = git.add_commit({RANDOM_ENGINE_SOURCE: "changed\n"}, [head])
+        _record(
+            git,
+            anchor(1, harness=head),
+            _without_games(2, later, how),
+            anchor(3, harness=head, milestone=None),
+        )
+
+        assert _warnings(git) == []
+
+    def test_a_failed_match_that_scored_a_game_counts(self) -> None:
+        failed = match(
+            games=1,
+            wins=1,
+            losses=0,
+            draws=0,
+            terminations=None,
+            elo=None,
+            elo_lower=None,
+            elo_upper=None,
+            outcome="fail",
+            reasons=["runner"],
+        )
+        git, head, _ = _lab_repo()
+        later = git.add_commit({RANDOM_ENGINE_SOURCE: "changed\n"}, [head])
+        _record(
+            git,
+            anchor(1, harness=head),
+            anchor(
+                2,
+                harness=later,
+                milestone=None,
+                outcome="failed",
+                reasons=["runner"],
+                matches=[failed],
+            ),
+        )
+
+        assert _warnings(git) == [
+            f"random-engine changed between anchor run 1 and anchor run 2{NOT_COMPARABLE}"
+        ]
+
+    def test_each_anchor_run_is_compared_with_the_one_before(self) -> None:
+        git, head, _ = _lab_repo()
+        later = git.add_commit({RANDOM_ENGINE_SOURCE: "changed\n"}, [head])
+        _record(
+            git,
+            anchor(1, harness=head),
+            anchor(2, harness=later, milestone=None),
+            anchor(3, harness=later, milestone=None),
+        )
+
+        assert _warnings(git) == [
+            f"random-engine changed between anchor run 1 and anchor run 2{NOT_COMPARABLE}"
+        ]
+
+    @pytest.mark.parametrize(
+        "path",
+        ["frontend/app.tsx", f"{ENGINE_DIR}/engine.py", "engines/random-engine-v2/engine.py"],
+    )
+    def test_new_commits_that_leave_random_engine_alone(self, path: str) -> None:
+        git, head, _ = _lab_repo()
+        later = git.add_commit({path: "changed\n"}, [head])
+        _record(git, anchor(1, harness=head), anchor(2, harness=later, milestone=None))
+
+        assert _warnings(git) == []
+
+    def test_a_harness_change_alone_between_anchor_runs(self) -> None:
+        git, head, _ = _lab_repo()
+        later = git.add_commit({"shared/src/shared/lib.py": "changed\n"}, [head])
+        _record(git, anchor(1, harness=head), anchor(2, harness=later, milestone=None))
+
+        assert _warnings(git) == [f"The harness changed between entry 1 and entry 2{JUDGED}"]
+
+    def test_the_harness_and_random_engine_changing_at_once(self) -> None:
+        git, head, _ = _lab_repo()
+        later = git.add_commit(
+            {"shared/src/shared/lib.py": "changed\n", RANDOM_ENGINE_SOURCE: "changed\n"}, [head]
+        )
+        _record(git, anchor(1, harness=head), anchor(2, harness=later, milestone=None))
+
+        assert _warnings(git) == [
+            f"The harness changed between entry 1 and entry 2{JUDGED}",
+            f"random-engine changed between anchor run 1 and anchor run 2{NOT_COMPARABLE}",
+        ]
+
+    @pytest.mark.parametrize("missing", ["before", "after"])
+    def test_a_harness_commit_missing_leaves_random_engine_to_the_harness_warning(
+        self, missing: str
+    ) -> None:
+        # The report can't tell whether random-engine changed, and the harness
+        # warning already says results on either side weren't judged the same way.
+        git, head, _ = _lab_repo()
+        harnesses = ("0" * 40, head) if missing == "before" else (head, "0" * 40)
+        _record(
+            git,
+            anchor(1, harness=harnesses[0]),
+            anchor(2, harness=harnesses[1], milestone=None),
+        )
+
+        assert _warnings(git) == [f"The harness changed between entry 1 and entry 2{JUDGED}"]
+
+    def test_a_git_failure_comparing_random_engines_isnt_taken_for_a_change(self) -> None:
+        # The warning would be false if nothing that counts had changed.
+        git, head, _ = _lab_repo()
+        later = git.add_commit({"engines/random-engine/README.md": "changed\n"}, [head])
+        _record(git, anchor(1, harness=head), anchor(2, harness=later, milestone=None))
+        real = git.changed_paths
+
+        def diff_fails(old: str, new: str, paths: Sequence[str] = ()) -> list[str]:
+            if "engines/random-engine" in paths:
+                raise GitError("git diff failed (128): fatal: unable to read tree")
+            return real(old, new, paths)
+
+        git.changed_paths = diff_fails  # type: ignore[method-assign]
+
+        with pytest.raises(GitError):
+            report_text(git)
 
 
 class TestReportText:
