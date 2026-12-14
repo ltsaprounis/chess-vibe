@@ -63,10 +63,10 @@ empty, by a runner killed before git checked anything out there, isn't a
 worktree git has: remove it with `rmdir`.
 
 And don't change or commit anything under `sprt-runner/`, `shared/` or `lab/`,
-or `engines.json` or `uv.toml`, in that checkout while a command runs: the
-harness is checked again before every SPRT and match. A change found before
-the first one fails the command and records nothing. After that, it fails the
-run, which is recorded.
+their docs and tests included, or `engines.json` or `uv.toml`, in that checkout
+while a command runs: the harness is checked again before every SPRT and
+match. A change found before the first one fails the command and records
+nothing. After that, it fails the run, which is recorded.
 
 ## lab/main, the ledger and the rejected refs
 
@@ -319,9 +319,14 @@ It ends with warnings, or `Warnings: none`:
 - the checkout's `engines/lab-engine/` has never been on lab/main, so the lab
   hasn't accepted it, even if it tested it;
 - the harness, the book or the config changed between two entries, so results
-  on either side weren't judged the same way. A new harness commit that leaves
-  `sprt-runner/`, `shared/`, `lab/`, `engines.json` and `uv.toml` as they were
-  doesn't count.
+  on either side weren't judged the same way. Everything in the harness counts
+  as the harness, even code that judges nothing, such as a docstring, except
+  the tests, under the top-level `tests/` of `sprt-runner/`, `shared/` and
+  `lab/`, and the docs, the `.md` files outside their `src/`, which no command
+  runs or reads, and `lab/lab.toml`, since each entry records the SHA-256 of
+  the config file it ran with, that one or the one `--config` names. So a new
+  harness commit that changes only those, or nothing in the harness, doesn't
+  count, as long as the repository still has both commits.
 
 ## Output and exit codes
 

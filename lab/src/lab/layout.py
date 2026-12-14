@@ -17,10 +17,22 @@ UV_CONFIG = "uv.toml"
 # tree: the runner, the shared library, the lab itself, its config included,
 # and the build settings every engine is built with, lab/main's versions
 # included: the engine registry and uv's config. It must be clean while the
-# lab runs, and its commit is recorded.
+# lab runs, docs and tests included, and its commit is recorded.
 HARNESS_DIRS = ("sprt-runner", "shared", "lab")
 HARNESS_FILES = ("engines.json", UV_CONFIG)
 HARNESS_PATHS = (*HARNESS_DIRS, *HARNESS_FILES)
+
+# What `lab report` leaves out when it compares two entries' harness commits,
+# as no command runs or reads it: each harness directory's tests, under its
+# top-level tests/, and its docs, the .md files outside its src/. Anything
+# else in the harness counts, code that judges nothing included, as a list of
+# what a command reads could miss something: the runner, run from the
+# repository root, would import a committed shared/__init__.py instead of
+# shared/src/. lab/lab.toml, the default config, doesn't count either: each
+# entry records the SHA-256 of the config file it ran with.
+HARNESS_TESTS_DIR = "tests"
+HARNESS_SOURCE_DIR = "src"
+DOCS_SUFFIX = ".md"
 
 # The branch of accepted engine changes, which carries the ledger. It holds
 # the engine and the ledger and nothing else, and only `lab init` creates it.

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import pytest
+from lab.git import GitError
 from lab.layout import ENGINE_DIR, LAB_MAIN
 from lab.ledger import LEDGER_PATH, AnchorEntry, AttemptEntry, Ledger
 from lab.refusal import Refused
@@ -208,6 +211,28 @@ def test_warnings_are_listed_last() -> None:
     )
 
 
+# The harness as the repository lays it out. Each component is a package
+# built from its src/, with the dependencies its pyproject.toml pins.
+CODE_AND_BUILD_SETTINGS = (
+    "sprt-runner/src/sprt_runner/sprt.py",
+    "sprt-runner/pyproject.toml",
+    "shared/src/shared/lib.py",
+    "shared/pyproject.toml",
+    "lab/src/lab/verdict.py",
+    "lab/pyproject.toml",
+    "engines.json",
+    "uv.toml",
+)
+DOCS_AND_TESTS = (
+    "sprt-runner/README.md",
+    "sprt-runner/tests/test_sprt.py",
+    "shared/README.md",
+    "shared/tests/test_lib.py",
+    "lab/README.md",
+    "lab/tests/test_verdict.py",
+)
+
+
 def _lab_repo() -> tuple[FakeRepo, str, str]:
     """main with the engine and the harness, and lab/main as ``lab init`` starts it from main.
 
@@ -217,8 +242,8 @@ def _lab_repo() -> tuple[FakeRepo, str, str]:
     head = git.add_commit(
         {
             f"{ENGINE_DIR}/engine.py": "v1\n",
-            "engines.json": "[]\n",
-            "shared/lib.py": "s\n",
+            **{path: f"{path}\n" for path in (*CODE_AND_BUILD_SETTINGS, *DOCS_AND_TESTS)},
+            "lab/lab.toml": "[fast]\n",
             "frontend/app.tsx": "ui\n",
         }
     )
@@ -540,24 +565,96 @@ class TestWarnings:
 
         assert _warnings(git) == []
 
-    def test_a_harness_change_between_entries(self) -> None:
-        git, head, _ = _lab_repo()
-        later = git.add_commit({"shared/lib.py": "changed\n"}, [head])
-        _record(git, attempt(1, harness=head), attempt(2, harness=later))
-
-        assert _warnings(git) == [f"The harness changed between entry 1 and entry 2{JUDGED}"]
-
-    @pytest.mark.parametrize("path", ["engines.json", "uv.toml"])
-    def test_a_build_settings_change_is_a_harness_change(self, path: str) -> None:
+    @pytest.mark.parametrize(
+        "path",
+        [
+            *CODE_AND_BUILD_SETTINGS,
+            "lab/src/lab/new.py",
+            "lab/src/lab/notes.md",
+            "lab/src/lab/tests/test_rules.py",
+            # Anything else counts too, as a list of what a command reads
+            # could miss something: the runner, run from the repository
+            # root, would import a shared/__init__.py instead of shared/src/.
+            "shared/__init__.py",
+            "sprt-runner/.python-version",
+            "lab/scripts/calibrate.py",
+            "lab/tests.py",
+            "sprt-runner/lab.toml",
+            # A name that isn't UTF-8, as git gives it.
+            "lab/src/lab/caf�.py",
+        ],
+    )
+    def test_a_harness_change_between_entries(self, path: str) -> None:
         git, head, _ = _lab_repo()
         later = git.add_commit({path: "changed\n"}, [head])
         _record(git, anchor(1, harness=head), attempt(2, harness=later))
 
         assert _warnings(git) == [f"The harness changed between entry 1 and entry 2{JUDGED}"]
 
-    def test_new_commits_that_leave_the_harness_alone(self) -> None:
+    @pytest.mark.parametrize(
+        "path", [*DOCS_AND_TESTS, "lab/CALIBRATION.md", "lab/docs/notes.md", "lab/caf�.md"]
+    )
+    def test_a_change_to_docs_or_tests_alone_is_not_a_harness_change(self, path: str) -> None:
+        # No command runs or reads them, so results on either side were judged the same way.
         git, head, _ = _lab_repo()
-        later = git.add_commit({"frontend/app.tsx": "new ui\n"}, [head])
+        later = git.add_commit({path: "changed\n"}, [head])
+        _record(git, anchor(1, harness=head), attempt(2, harness=later))
+
+        assert _warnings(git) == []
+
+    def test_a_harness_directory_git_lists_as_one_path(self) -> None:
+        # A submodule or a symlink where the directory was: a new commit of it,
+        # or a new target, changes only its own path.
+        git, head, _ = _lab_repo()
+        inside = [path for path in git.files(head) if path.startswith("shared/")]
+        first = git.add_commit({**dict.fromkeys(inside), "shared": "a commit\n"}, [head])
+        later = git.add_commit({"shared": "another commit\n"}, [first])
+        _record(git, attempt(1, harness=first), attempt(2, harness=later))
+
+        assert _warnings(git) == [f"The harness changed between entry 1 and entry 2{JUDGED}"]
+
+    def test_a_git_failure_comparing_harnesses_isnt_taken_for_a_change(self) -> None:
+        # The warning would be false if nothing that counts had changed.
+        git, head, _ = _lab_repo()
+        later = git.add_commit({"lab/README.md": "changed\n"}, [head])
+        _record(git, attempt(1, harness=head), attempt(2, harness=later))
+        real = git.changed_paths
+
+        def diff_fails(old: str, new: str, paths: Sequence[str] = ()) -> list[str]:
+            if (old, new) == (head, later):
+                raise GitError("git diff failed (128): fatal: unable to read tree")
+            return real(old, new, paths)
+
+        git.changed_paths = diff_fails  # type: ignore[method-assign]
+
+        with pytest.raises(GitError):
+            report_text(git)
+
+    def test_docs_changed_with_anything_else_is_a_harness_change(self) -> None:
+        git, head, _ = _lab_repo()
+        later = git.add_commit(
+            {"lab/README.md": "changed\n", "lab/src/lab/verdict.py": "changed\n"}, [head]
+        )
+        _record(git, attempt(1, harness=head), attempt(2, harness=later))
+
+        assert _warnings(git) == [f"The harness changed between entry 1 and entry 2{JUDGED}"]
+
+    def test_lab_toml_counts_as_the_config_alone(self) -> None:
+        # Each entry records the SHA-256 of the config it ran with, which
+        # --config can take from elsewhere.
+        git, head, _ = _lab_repo()
+        later = git.add_commit({"lab/lab.toml": "[confirm]\n"}, [head])
+        _record(git, attempt(1, harness=head), attempt(2, harness=later, config_sha256="c1" * 32))
+
+        assert _warnings(git) == [f"The config changed between entry 1 and entry 2{JUDGED}"]
+
+    # The book is compared by the SHA-256 each entry records instead.
+    @pytest.mark.parametrize(
+        "path", ["frontend/app.tsx", "books/test.epd", "README.md", "Makefile"]
+    )
+    def test_new_commits_that_leave_the_harness_alone(self, path: str) -> None:
+        git, head, _ = _lab_repo()
+        later = git.add_commit({path: "changed\n"}, [head])
         _record(git, attempt(1, harness=head), attempt(2, harness=later), anchor(3, harness=later))
 
         assert _warnings(git) == []
@@ -578,7 +675,7 @@ class TestWarnings:
 
     def test_everything_changing_at_once(self) -> None:
         git, head, _ = _lab_repo()
-        later = git.add_commit({"shared/lib.py": "changed\n"}, [head])
+        later = git.add_commit({"shared/src/shared/lib.py": "changed\n"}, [head])
         _record(
             git,
             attempt(1, harness=head),
@@ -596,9 +693,13 @@ class TestWarnings:
 
         assert _warnings(git) == [f"The harness changed between entry 1 and entry 2{JUDGED}"]
 
-    def test_a_harness_commit_missing_from_the_repository_counts_as_a_change(self) -> None:
+    @pytest.mark.parametrize("missing", ["before", "after"])
+    def test_a_harness_commit_missing_from_the_repository_counts_as_a_change(
+        self, missing: str
+    ) -> None:
         git, head, _ = _lab_repo()
-        _record(git, attempt(1, harness=head), attempt(2, harness="0" * 40))
+        harnesses = ("0" * 40, head) if missing == "before" else (head, "0" * 40)
+        _record(git, attempt(1, harness=harnesses[0]), attempt(2, harness=harnesses[1]))
 
         assert _warnings(git) == [f"The harness changed between entry 1 and entry 2{JUDGED}"]
 

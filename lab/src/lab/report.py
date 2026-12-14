@@ -24,9 +24,19 @@ from collections import Counter
 from collections.abc import Sequence
 from itertools import pairwise
 
+from lab.config import DEFAULT_CONFIG_PATH
 from lab.elo import describe_elo
 from lab.git import Repo
-from lab.layout import ENGINE_DIR, HARNESS_PATHS, LAB_MAIN_BRANCH, RECORDED_REF, REJECTED_PREFIX
+from lab.layout import (
+    DOCS_SUFFIX,
+    ENGINE_DIR,
+    HARNESS_PATHS,
+    HARNESS_SOURCE_DIR,
+    HARNESS_TESTS_DIR,
+    LAB_MAIN_BRANCH,
+    RECORDED_REF,
+    REJECTED_PREFIX,
+)
 from lab.ledger import LEDGER_PATH, AnchorEntry, AttemptEntry, Ledger, StageRecord
 from lab.pending import last_record, look_at_pending, moved_onto_pending, pending_warning
 from lab.preflight import (
@@ -207,30 +217,50 @@ def _unaccepted_engine(git: Repo, tip: str, ledger: Ledger) -> str | None:
     )
 
 
+def _counts_as_harness(path: str) -> bool:
+    """Whether a path git listed under the harness paths counts as a harness change.
+
+    Each counts but lab/lab.toml, the default config, as each entry records
+    the SHA-256 of the config file it ran with, and the tests and docs that
+    no command runs or reads: anything under the tests/ just below a harness
+    path, and the .md files not under the src/ just below one. The comment
+    above :data:`lab.layout.HARNESS_TESTS_DIR` says why.
+    """
+    if path == DEFAULT_CONFIG_PATH.as_posix():
+        return False
+    inside = path.partition("/")[2]
+    if inside.startswith(f"{HARNESS_TESTS_DIR}/"):
+        return False
+    return inside.startswith(f"{HARNESS_SOURCE_DIR}/") or not inside.endswith(DOCS_SUFFIX)
+
+
+def _harness_changed(git: Repo, old: str, new: str) -> bool:
+    """Whether two harness commits differ in a path that counts.
+
+    A commit missing from the repository counts as a change: the report
+    can't tell, so it says so. A git failure isn't taken for one, since the
+    warning would be false if nothing that counts had changed.
+    """
+    if git.commit(old) is None or git.commit(new) is None:
+        return True
+    changed = git.changed_paths(old, new, HARNESS_PATHS)
+    return any(_counts_as_harness(path) for path in changed)
+
+
 def _judging_changes(git: Repo, ledger: Ledger) -> list[str]:
     """A warning for each pair of entries the harness, the book or the config changed between.
 
-    Two harness commits count as the same harness when every harness path
-    holds the same object at both, so commits elsewhere on main don't count.
-    A harness commit missing from the repository counts as a change.
+    Two harness commits count as the same harness unless they differ in a
+    path that counts (see :func:`_counts_as_harness`), so commits elsewhere
+    on main don't count, and nor do commits that change only the harness's
+    tests or docs. A harness commit missing from the repository counts as a
+    change.
     """
-    objects: dict[str, tuple[str | None, ...] | None] = {}
-
-    def harness_objects(commit: str) -> tuple[str | None, ...] | None:
-        if commit not in objects:
-            known = git.commit(commit) is not None
-            objects[commit] = (
-                tuple(git.object_at(commit, path) for path in HARNESS_PATHS) if known else None
-            )
-        return objects[commit]
-
     found: list[str] = []
     for before, after in pairwise(ledger.entries):
         changed: list[str] = []
-        if before.harness != after.harness:
-            old, new = harness_objects(before.harness), harness_objects(after.harness)
-            if old is None or new is None or old != new:
-                changed.append("the harness")
+        if before.harness != after.harness and _harness_changed(git, before.harness, after.harness):
+            changed.append("the harness")
         if before.book_sha256 != after.book_sha256:
             changed.append("the book")
         if before.config_sha256 != after.config_sha256:

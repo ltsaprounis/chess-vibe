@@ -726,7 +726,7 @@ class Harness:
     book_sha256: str
 
     def same_code(self, other: Harness) -> bool:
-        """Whether the harness's code and the book are unchanged."""
+        """Whether the book and every committed harness file, docs and tests too, are unchanged."""
         return (self.objects, self.book_sha256) == (other.objects, other.book_sha256)
 
 
