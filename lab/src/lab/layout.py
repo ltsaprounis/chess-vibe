@@ -31,9 +31,9 @@ HARNESS_PATHS = (*HARNESS_DIRS, *HARNESS_FILES)
 # entries, as no command runs or reads it: in each harness directory, and in
 # random-engine's, the tests, under its top-level tests/, and the docs, the
 # .md files outside its src/. Anything else counts, code that judges nothing
-# included, as a list of what a command reads could miss something: the
-# runner, run from the repository root, would import a committed
-# shared/__init__.py instead of shared/src/. lab/lab.toml, the default
+# included, as a list of what a command reads could miss something, and then
+# two entries judged by different code would be compared without a warning,
+# which costs more than a needless one. lab/lab.toml, the default
 # config, doesn't count either: each entry records the SHA-256 of the config
 # file it ran with.
 TESTS_DIR = "tests"

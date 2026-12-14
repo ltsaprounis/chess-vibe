@@ -6,8 +6,17 @@ The keep-or-reject half of the autoresearch loop: `lab init`, `lab attempt`,
 decides its fate, so the agent never judges its own results.
 
 It drives the runner only as a CLI subprocess, with the runner's own
-interpreter, from the repository root, and reads the runner's JSON lines. It
-never imports the runner or any engine.
+interpreter, `sprt-runner/.venv/bin/python -I -m sprt_runner run`, from the
+repository root, and reads the runner's JSON lines. `-m` alone would put that
+root first on the runner's import path, ahead of what the runner's venv
+installs, and a `PYTHONPATH` holding `.` or an empty entry would put it back.
+A module there named like one the runner imports could then run in its place:
+a `sprt_runner.py` or `sprt_runner/__init__.py`, which the lab's harness
+checks don't look for, or a `shared/__init__.py` that git ignores, which they
+can't see. `-I` stops both: the runner's interpreter ignores `PYTHON*`
+variables, `PYTHONPATH` included, and doesn't put the root on its path. Those
+variables stay in the environment that the engines and builds it starts
+inherit. The lab never imports the runner or any engine.
 
 ## Running it
 

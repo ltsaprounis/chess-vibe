@@ -137,9 +137,10 @@ jobs:
           uv venv .venv --python 3.13
           uv pip install --python .venv/bin/python -e .
 
-      # The lab's end-to-end tests drive the real runner CLI through its venv.
+      # The lab's end-to-end tests, and the backend's SPRT integration test,
+      # drive the real runner CLI through its venv.
       - name: Install the runner's venv
-        if: matrix.component == 'lab'
+        if: matrix.component == 'lab' || matrix.component == 'backend'
         run: cd sprt-runner && uv sync
 
       - name: Install dependencies

@@ -31,12 +31,13 @@ Scope and boundaries:
   lockstep. API responses never expose filesystem paths or shell
   commands; resolve ids server-side (books resolve via the
   repository, engines via the registry).
-- The SPRT runner is invoked as a subprocess
-  (`sprt-runner/.venv/bin/python -m sprt_runner run ...`) and its
-  JSON-lines stdout is parsed and relayed — never import
-  sprt_runner. Engines are UCI subprocesses via the engine pool /
-  `shared.uci_client` — never import engine code. Storage goes
-  through the shared repository ABC only.
+- The SPRT runner is invoked as a subprocess from the repository
+  root (`sprt-runner/.venv/bin/python -I -m sprt_runner run ...`,
+  `-I` isolating the runner's imports from that root and from
+  `PYTHON*` variables) and its JSON-lines stdout is parsed and
+  relayed — never import sprt_runner. Engines are UCI subprocesses
+  via the engine pool / `shared.uci_client` — never import engine
+  code. Storage goes through the shared repository ABC only.
 - Every spawned subprocess and asyncio task is tracked and
   terminated/cancelled on shutdown and on every failure path — the
   engine pool's partial-init termination and the SPRT service's

@@ -631,8 +631,7 @@ class TestWarnings:
             "lab/src/lab/notes.md",
             "lab/src/lab/tests/test_rules.py",
             # Anything else counts too, as a list of what a command reads
-            # could miss something: the runner, run from the repository
-            # root, would import a shared/__init__.py instead of shared/src/.
+            # could miss something.
             "shared/__init__.py",
             "sprt-runner/.python-version",
             "lab/scripts/calibrate.py",

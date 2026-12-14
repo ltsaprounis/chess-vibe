@@ -1,11 +1,19 @@
 """Runs of the SPRT runner: its command line, its JSON lines and its process.
 
 The lab drives the runner only as a CLI subprocess, as the backend does: the
-runner's own interpreter, ``sprt-runner/.venv/bin/python -m sprt_runner run``,
-started from the repository root, whose working tree it plays from. It never
-imports the runner. The runner writes JSON lines to stdout (its module
-docstring lists them), and this module reads the ones the lab uses into typed
-messages.
+runner's own interpreter, ``sprt-runner/.venv/bin/python -I -m sprt_runner
+run``, started from the repository root, whose working tree it plays from.
+``-m`` alone would put that root first on the runner's import path, ahead of
+what its venv installs, and a ``PYTHONPATH`` holding ``.`` or an empty entry
+would put it back. So a module there named like one the runner imports could
+run in its place: a ``sprt_runner.py`` or ``sprt_runner/__init__.py``, which
+the harness checks don't look for, or a ``shared/__init__.py`` that git
+ignores, which they can't see. ``-I`` is ``-E -P -s``: the runner's
+interpreter ignores ``PYTHON*`` variables, ``PYTHONPATH`` included, and
+doesn't put the root on its path. Those variables stay in the environment
+that the engines and builds it starts inherit. The lab never imports the
+runner. The runner writes JSON lines to stdout (its module docstring lists
+them), and this module reads the ones the lab uses into typed messages.
 
 A run counts only if the runner exits 0 after a ``complete`` line. Anything
 else is a harness failure: another exit code, a run with no ``complete``, or
@@ -236,10 +244,12 @@ class RunRequest:
 def runner_command(repo: Path, request: RunRequest) -> list[str]:
     """Build the runner's command line, to run from the repository root.
 
-    The seed is left to the runner, which picks one at random and reports it
-    on its ``start`` line. Each value goes in the same argument as its flag,
-    so the runner's argparse can't take a value starting with ``-``, such as
-    ``-5e-05``, for a flag of its own.
+    ``-I`` keeps the repository root off the runner's import path, whatever
+    ``PYTHONPATH`` says (see the module docstring). The seed is left to the
+    runner, which picks one at random and reports it on its ``start`` line.
+    Each value goes in the same argument as its flag, so the runner's
+    argparse can't take a value starting with ``-``, such as ``-5e-05``, for
+    a flag of its own.
 
     Args:
         repo: The repository root.
@@ -262,6 +272,7 @@ def runner_command(repo: Path, request: RunRequest) -> list[str]:
     }
     argv = [
         str(repo / RUNNER_PYTHON),
+        "-I",
         "-m",
         "sprt_runner",
         "run",

@@ -53,10 +53,15 @@ def _request(**changes: object) -> RunRequest:
     return RunRequest(**values)  # type: ignore[arg-type]
 
 
+def _after_run(argv: list[str]) -> list[str]:
+    """The arguments after the runner's ``run`` command."""
+    return argv[argv.index("run") + 1 :]
+
+
 def _flags(argv: list[str]) -> dict[str, str]:
     """The ``--flag=value`` arguments after ``run``."""
     flags: dict[str, str] = {}
-    for argument in argv[4:]:
+    for argument in _after_run(argv):
         flag, equals, value = argument.partition("=")
         assert equals, f"{argument} isn't --flag=value"
         flags[flag] = value
@@ -64,11 +69,22 @@ def _flags(argv: list[str]) -> dict[str, str]:
 
 
 class TestRunnerCommand:
-    def test_runs_the_runner_with_its_own_interpreter(self, tmp_path: Path) -> None:
-        argv = runner_command(tmp_path, _request())
+    @pytest.mark.parametrize(
+        "early_stop", [pytest.param(True, id="sprt"), pytest.param(False, id="fixed-match")]
+    )
+    def test_runs_the_runner_with_its_own_interpreter(
+        self, tmp_path: Path, early_stop: bool
+    ) -> None:
+        argv = runner_command(tmp_path, _request(early_stop=early_stop))
 
-        assert argv[:4] == [
+        # -I: -m would put the repository root, where the runner starts, first
+        # on its import path, and a PYTHONPATH such as "." could put it back,
+        # so a module there named like one the runner imports, such as a
+        # sprt_runner.py or an ignored shared/__init__.py, could be imported in
+        # its place. -I is -E -P -s: no -m prepend, and no PYTHON* variables.
+        assert argv[:5] == [
             str(tmp_path / "sprt-runner" / ".venv" / "bin" / "python"),
+            "-I",
             "-m",
             "sprt_runner",
             "run",
@@ -129,7 +145,7 @@ def _parse_like_the_runner(argv: list[str]) -> argparse.Namespace:
     for flag in ("--concurrency", "--max-games"):
         parser.add_argument(flag, type=int)
     parser.add_argument("--no-early-stop", action="store_true")
-    return parser.parse_args(argv[4:])
+    return parser.parse_args(_after_run(argv))
 
 
 class TestFailure:
@@ -598,6 +614,19 @@ class TestDriver:
         (env,) = spawn.envs
         assert not {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"} & env.keys()
         assert env["LAB_TEST_KEPT"] == "yes"
+
+    async def test_the_runner_still_gets_the_python_variables_its_interpreter_ignores(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # -I keeps PYTHONPATH off the runner's own import path, but the
+        # engines and builds it starts inherit its environment, so the lab
+        # leaves it there.
+        monkeypatch.setenv("PYTHONPATH", "/kept")
+
+        _, spawn = await _drive(tmp_path, FakeProcess([fakes.start(), fakes.complete()]))
+
+        (env,) = spawn.envs
+        assert env["PYTHONPATH"] == "/kept"
 
     async def test_a_line_over_the_limit_is_skipped(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
