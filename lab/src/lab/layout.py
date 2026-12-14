@@ -7,8 +7,13 @@ from __future__ import annotations
 ENGINE_ID = "lab-engine"
 ENGINE_DIR = "engines/lab-engine"
 
-# The engine every anchor run plays first: the floor any version must clear.
+# The engine every anchor run plays first, the floor any version must clear,
+# and its directory. Each run builds it at the run's harness commit, so no
+# copy of it in the working tree reaches a build, and it isn't part of the
+# harness. `lab report` compares its directory between consecutive anchor
+# runs that scored games against it instead.
 RANDOM_ENGINE_ID = "random-engine"
+RANDOM_ENGINE_DIR = "engines/random-engine"
 
 # uv's config, which says which Python every venv is built on.
 UV_CONFIG = "uv.toml"
@@ -22,16 +27,17 @@ HARNESS_DIRS = ("sprt-runner", "shared", "lab")
 HARNESS_FILES = ("engines.json", UV_CONFIG)
 HARNESS_PATHS = (*HARNESS_DIRS, *HARNESS_FILES)
 
-# What `lab report` leaves out when it compares two entries' harness commits,
-# as no command runs or reads it: each harness directory's tests, under its
-# top-level tests/, and its docs, the .md files outside its src/. Anything
-# else in the harness counts, code that judges nothing included, as a list of
-# what a command reads could miss something: the runner, run from the
-# repository root, would import a committed shared/__init__.py instead of
-# shared/src/. lab/lab.toml, the default config, doesn't count either: each
-# entry records the SHA-256 of the config file it ran with.
-HARNESS_TESTS_DIR = "tests"
-HARNESS_SOURCE_DIR = "src"
+# What `lab report` leaves out when it compares the harness commits of two
+# entries, as no command runs or reads it: in each harness directory, and in
+# random-engine's, the tests, under its top-level tests/, and the docs, the
+# .md files outside its src/. Anything else counts, code that judges nothing
+# included, as a list of what a command reads could miss something: the
+# runner, run from the repository root, would import a committed
+# shared/__init__.py instead of shared/src/. lab/lab.toml, the default
+# config, doesn't count either: each entry records the SHA-256 of the config
+# file it ran with.
+TESTS_DIR = "tests"
+SOURCE_DIR = "src"
 DOCS_SUFFIX = ".md"
 
 # The branch of accepted engine changes, which carries the ledger. It holds
