@@ -39,6 +39,8 @@ from lab.layout import (
     REJECTED_PREFIX,
     SOURCE_DIR,
     TESTS_DIR,
+    fold,
+    place_in,
 )
 from lab.ledger import LEDGER_PATH, AnchorEntry, AttemptEntry, Ledger, StageRecord
 from lab.pending import last_record, look_at_pending, moved_onto_pending, pending_warning
@@ -227,23 +229,40 @@ def _counts_inside(inside: str) -> bool:
     directory, or a harness file, as one path. Each counts but the tests and
     docs that no command runs or reads: anything under the directory's
     top-level tests/, and the .md files not under its top-level src/. The
-    comment above :data:`lab.layout.TESTS_DIR` says why.
+    comment above :data:`lab.layout.TESTS_DIR` says why. Only tests/ and .md
+    spelt as they are leave a path out, while src/ spelt another way that a
+    Mac takes for it (see :func:`lab.layout.fold`) is src/.
     """
     if inside.startswith(f"{TESTS_DIR}/"):
         return False
-    return inside.startswith(f"{SOURCE_DIR}/") or not inside.endswith(DOCS_SUFFIX)
+    return fold(inside.partition("/")[0]) == SOURCE_DIR or not inside.endswith(DOCS_SUFFIX)
+
+
+def _counts_in(path: str, directory: str) -> bool:
+    """Whether a path git listed counts as a change of ``directory``, a harness path or not.
+
+    A path that spells the directory another way, which a Mac checks out
+    into it (see :func:`lab.layout.place_in`), counts whatever it holds, its
+    tests and docs too, since the lab can't tell what it's checked out over.
+    Under the directory's own name, :func:`_counts_inside` decides.
+    """
+    place = place_in(path, directory)
+    if place is None:
+        return False
+    return not place.exact or _counts_inside(place.inside)
 
 
 def _counts_as_harness(path: str) -> bool:
-    """Whether a path git listed under the harness paths counts as a harness change.
+    """Whether a path git listed counts as a harness change.
 
-    Each counts but lab/lab.toml, the default config, as each entry records
-    the SHA-256 of the config file it ran with, and the tests and docs
-    :func:`_counts_inside` leaves out of each harness directory.
+    Each path in the harness counts, however it spells a harness path (see
+    :func:`_counts_in`), but lab/lab.toml, the default config, as each entry
+    records the SHA-256 of the config file it ran with, and the tests and
+    docs :func:`_counts_inside` leaves out of each harness directory.
     """
     if path == DEFAULT_CONFIG_PATH.as_posix():
         return False
-    return _counts_inside(path.partition("/")[2])
+    return any(_counts_in(path, harness) for harness in HARNESS_PATHS)
 
 
 def _harness_changed(git: Repo, old: str, new: str) -> bool:
@@ -255,8 +274,7 @@ def _harness_changed(git: Repo, old: str, new: str) -> bool:
     """
     if git.commit(old) is None or git.commit(new) is None:
         return True
-    changed = git.changed_paths(old, new, HARNESS_PATHS)
-    return any(_counts_as_harness(path) for path in changed)
+    return any(_counts_as_harness(path) for path in git.changed_paths(old, new))
 
 
 def _judging_changes(git: Repo, ledger: Ledger) -> list[str]:
@@ -289,15 +307,16 @@ def _judging_changes(git: Repo, ledger: Ledger) -> list[str]:
 def _random_engine_changed(git: Repo, old: str, new: str) -> bool:
     """Whether random-engine differs between two harness commits in a path that counts.
 
-    The tests and docs :func:`_counts_inside` leaves out don't count. Nor,
-    unlike for the harness, does a commit missing from the repository: the
-    report can't tell, and :func:`_random_engine_changes` says why the
-    harness warning covers it. A git failure isn't taken for a change.
+    As for the harness, a path that spells its directory another way counts
+    whatever it holds, and the tests and docs :func:`_counts_inside` leaves
+    out don't count (see :func:`_counts_in`). Nor, unlike for the harness,
+    does a commit missing from the repository: the report can't tell, and
+    :func:`_random_engine_changes` says why the harness warning covers it. A
+    git failure isn't taken for a change.
     """
     if git.commit(old) is None or git.commit(new) is None:
         return False
-    changed = git.changed_paths(old, new, (RANDOM_ENGINE_DIR,))
-    return any(_counts_inside(path.partition(f"{RANDOM_ENGINE_DIR}/")[2]) for path in changed)
+    return any(_counts_in(path, RANDOM_ENGINE_DIR) for path in git.changed_paths(old, new))
 
 
 def _random_engine_changes(git: Repo, ledger: Ledger) -> list[str]:

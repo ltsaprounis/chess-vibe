@@ -1,6 +1,9 @@
-"""Names in the repository that the lab relies on."""
+"""Names in the repository that the lab relies on, and where a Mac puts a path."""
 
 from __future__ import annotations
+
+import unicodedata
+from dataclasses import dataclass
 
 # The engine the lab improves, as engines.json registers it, and its directory.
 # A candidate may change nothing outside that directory.
@@ -22,7 +25,9 @@ UV_CONFIG = "uv.toml"
 # tree: the runner, the shared library, the lab itself, its config included,
 # and the build settings every engine is built with, lab/main's versions
 # included: the engine registry and uv's config. It must be clean while the
-# lab runs, docs and tests included, and its commit is recorded.
+# lab runs, docs and tests included, and its commit is recorded. A path
+# committed under one of these spelt another way, such as Shared/__init__.py,
+# is the harness's too: a Mac checks it out into shared/ (see in_harness).
 HARNESS_DIRS = ("sprt-runner", "shared", "lab")
 HARNESS_FILES = ("engines.json", UV_CONFIG)
 HARNESS_PATHS = (*HARNESS_DIRS, *HARNESS_FILES)
@@ -35,7 +40,9 @@ HARNESS_PATHS = (*HARNESS_DIRS, *HARNESS_FILES)
 # runner, run from the repository root, would import a committed
 # shared/__init__.py instead of shared/src/. lab/lab.toml, the default
 # config, doesn't count either: each entry records the SHA-256 of the config
-# file it ran with.
+# file it ran with. Only tests/ and .md spelt as they are here leave a path
+# out, and a path under the directory spelt another way counts whatever it
+# holds, as the lab can't tell what a Mac checks it out over.
 TESTS_DIR = "tests"
 SOURCE_DIR = "src"
 DOCS_SUFFIX = ".md"
@@ -66,3 +73,67 @@ PENDING_REF = "refs/lab/pending"
 # of the run's own under ``.worktrees`` at the repository root, which it
 # removes when the run ends. It never uses or touches anything else there.
 RUNNER_WORKTREES = ".worktrees"
+
+
+# The invisible characters HFS+, the Mac's file system before APFS, skips in
+# a name, as git's own check for names that open .git lists them: the zero
+# width non-joiner and joiner, the directional marks, embeddings and
+# overrides, the deprecated format characters and the byte order mark.
+_HFS_SKIPPED = frozenset(
+    map(chr, (*range(0x200C, 0x2010), *range(0x202A, 0x202F), *range(0x206A, 0x2070), 0xFEFF))
+)
+
+
+def fold(name: str) -> str:
+    """A name as a Mac's file systems compare it, where letter case doesn't matter.
+
+    APFS takes two names for one when they're the same in Unicode's canonical
+    decomposition, case-folded, so ``Shared``, and ``shared`` spelt with a
+    long s (U+017F) in place of its s, both open ``shared``. HFS+ also skips
+    the invisible characters above, wherever they are in a name. git tells
+    names apart byte for byte, so it can commit ``Shared/__init__.py``
+    beside ``shared/``, and a Mac then checks it out into ``shared/``.
+    """
+    shown = "".join(c for c in name if c not in _HFS_SKIPPED)
+    return unicodedata.normalize("NFD", shown).casefold()
+
+
+@dataclass(frozen=True)
+class Place:
+    """Where a path is below a directory, as a Mac's file systems see it.
+
+    Attributes:
+        inside: The rest of the path below the directory, or empty for the
+            directory itself.
+        exact: Whether the path spells the directory as the lab does, byte
+            for byte, rather than another way a Mac takes for it (see
+            :func:`fold`).
+    """
+
+    inside: str
+    exact: bool
+
+
+def place_in(path: str, directory: str) -> Place | None:
+    """Where ``path``, from the repository root, is below ``directory`` on a Mac, or None.
+
+    Each of the directory's components is compared as a Mac's file systems
+    compare names (see :func:`fold`), so ``Shared/__init__.py`` is in
+    ``shared``, as a Mac checks it out there.
+    """
+    parts = path.split("/")
+    names = directory.split("/")
+    if [fold(part) for part in parts[: len(names)]] != [fold(name) for name in names]:
+        return None
+    return Place("/".join(parts[len(names) :]), parts[: len(names)] == names)
+
+
+def in_harness(path: str) -> bool:
+    """Whether a path from the repository root is at or under a harness path on a Mac.
+
+    However it spells it: a Mac checks ``Shared/__init__.py`` out into
+    ``shared/``, and the same path spelt with a long s (U+017F) in place of
+    the s too, or, on HFS+, with an invisible character in it (see
+    :func:`fold`).
+    """
+    return any(place_in(path, harness) is not None for harness in HARNESS_PATHS)

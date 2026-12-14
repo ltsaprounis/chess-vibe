@@ -9,6 +9,15 @@ import os
 from pathlib import Path
 from typing import Any
 
+# A long s, which Unicode's case folding makes an s, so a Mac's APFS opens
+# a directory committed as shared/ with a long s in place of its s as shared/.
+LONG_S = "\u017f"
+
+# A zero width non-joiner, one of the invisible characters HFS+, the Mac's
+# file system before APFS, skips in a name, as git's own check for .git
+# lists them: it opens a directory committed as sha<ZWNJ>red/ as shared/.
+ZWNJ = "\u200c"
+
 # A complete, valid configuration, as the TOML file's tables.
 VALID_CONFIG: dict[str, Any] = {
     "concurrency": 2,
