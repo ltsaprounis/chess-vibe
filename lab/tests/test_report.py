@@ -845,6 +845,78 @@ class TestWarnings:
             f"random-engine changed between anchor run 1 and anchor run 2{NOT_COMPARABLE}"
         ]
 
+    @pytest.mark.parametrize(
+        "path",
+        [
+            # While random-engine is a uv workspace of its own, as it is, uv
+            # reads a uv.toml, or a pyproject.toml with a [tool.uv] table, in
+            # engines/ instead of the root's uv.toml when it builds it, so
+            # even an empty one can change its Python.
+            "engines/uv.toml",
+            "engines/pyproject.toml",
+            # A pyproject.toml there, or at the root, whose [tool.uv.workspace]
+            # takes random-engine in has uv pick its Python by the nearest
+            # .python-version or .python-versions up to that directory.
+            "engines/.python-version",
+            "engines/.python-versions",
+            "pyproject.toml",
+            ".python-version",
+            ".python-versions",
+            # However a Mac spells them, as uv opens them there too.
+            "Engines/UV.toml",
+            f"engine{LONG_S}/uv.toml",
+            f"engines/uv{ZWNJ}.toml",
+            "engines/PyProject.toml",
+            "ENGINES/.Python-Version",
+            "PyProject.toml",
+            ".Python-Versions",
+            # Under them too, as under the harness's uv.toml, whatever uv
+            # makes of a directory in a file's place.
+            "engines/uv.toml/settings",
+            ".python-version/settings",
+        ],
+    )
+    def test_uv_settings_above_random_engines_directory(self, path: str) -> None:
+        git, head, _ = _lab_repo()
+        later = git.add_commit({path: "changed\n"}, [head])
+        _record(git, anchor(1, harness=head), anchor(2, harness=later, milestone=None))
+
+        assert _warnings(git) == [
+            f"random-engine changed between anchor run 1 and anchor run 2{NOT_COMPARABLE}"
+        ]
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            # uv doesn't read these when it builds random-engine: they're
+            # neither in its directory nor in one above it.
+            f"{ENGINE_DIR}/uv.toml",
+            f"{ENGINE_DIR}/pyproject.toml",
+            "engines/random-engine-v2/.python-version",
+            "frontend/pyproject.toml",
+            "docs/.python-version",
+            # Nor these, which aren't names uv looks for.
+            "engines/uv.toml.bak",
+            "engines/README.md",
+        ],
+    )
+    def test_uv_settings_random_engines_build_doesnt_read(self, path: str) -> None:
+        git, head, _ = _lab_repo()
+        later = git.add_commit({path: "changed\n"}, [head])
+        _record(git, anchor(1, harness=head), anchor(2, harness=later, milestone=None))
+
+        assert _warnings(git) == []
+
+    @pytest.mark.parametrize("path", ["uv.toml", "UV.toml"])
+    def test_the_roots_uv_toml_is_left_to_the_harness_warning(self, path: str) -> None:
+        # It's the harness's, so the harness warning already says results on
+        # either side weren't judged the same way.
+        git, head, _ = _lab_repo()
+        later = git.add_commit({path: "changed\n"}, [head])
+        _record(git, anchor(1, harness=head), anchor(2, harness=later, milestone=None))
+
+        assert _warnings(git) == [f"The harness changed between entry 1 and entry 2{JUDGED}"]
+
     def test_random_engine_changing_between_attempts_alone(self) -> None:
         # Attempts don't play it.
         git, head, _ = _lab_repo()
@@ -1088,6 +1160,18 @@ class TestPathsSpeltAnotherWayInARealRepository:
         ],
     )
     def test_random_engine(self, tmp_path: Path, path: str) -> None:
+        root, main = _real_lab_repo(tmp_path)
+        later = commit_on(root, main, {path: "changed\n"})
+        _record_anchor_runs(root, main, later)
+
+        assert _warnings(Git(root)) == [
+            f"random-engine changed between anchor run 1 and anchor run 2{NOT_COMPARABLE}"
+        ]
+
+    @pytest.mark.parametrize(
+        "path", ["Engines/UV.toml", f"engine{LONG_S}/uv.toml", ".Python-Version"]
+    )
+    def test_uv_settings_above_random_engines_directory(self, tmp_path: Path, path: str) -> None:
         root, main = _real_lab_repo(tmp_path)
         later = commit_on(root, main, {path: "changed\n"})
         _record_anchor_runs(root, main, later)

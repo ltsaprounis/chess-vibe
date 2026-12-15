@@ -12,8 +12,9 @@ engine and its ledger, a tip the lab didn't make, or one that isn't the
 lab's last record; a ``refs/lab/rejected/<id>`` the ledger hasn't reached; a
 record a command left in ``refs/lab/pending``, not yet on lab/main; an
 engine in the checkout that has never been on lab/main; the harness, the book
-or the config changing between two entries; and random-engine changing
-between two anchor runs that scored games against it.
+or the config changing between two entries; and random-engine, or the uv
+settings above its directory but the root's uv.toml, changing between two
+anchor runs that scored games against it.
 
 The layout is fixed, so the researcher agent can read it as reliably as a
 person.
@@ -35,6 +36,7 @@ from lab.layout import (
     LAB_MAIN_BRANCH,
     RANDOM_ENGINE_DIR,
     RANDOM_ENGINE_ID,
+    RANDOM_ENGINE_UV_SETTINGS,
     RECORDED_REF,
     REJECTED_PREFIX,
     SOURCE_DIR,
@@ -321,31 +323,46 @@ def _judging_changes(git: Repo, ledger: Ledger) -> list[str]:
     return found
 
 
+def _counts_as_random_engine(path: str) -> bool:
+    """Whether a path git listed counts as a change to random-engine.
+
+    As for the harness, each path in its directory counts but the tests and
+    docs :func:`_counts_inside` leaves out, and a path that spells its
+    directory another way counts whatever it holds (see :func:`_counts_in`).
+    So does a path at or under the uv settings above its directory, the
+    root's uv.toml aside, however a Mac spells it, as uv can read them when
+    it builds random-engine (see :data:`lab.layout.RANDOM_ENGINE_UV_SETTINGS`).
+    """
+    if _counts_in(path, RANDOM_ENGINE_DIR):
+        return True
+    return any(place_in(path, settings) is not None for settings in RANDOM_ENGINE_UV_SETTINGS)
+
+
 def _random_engine_changed(git: Repo, old: str, new: str) -> bool:
     """Whether random-engine differs between two harness commits in a path that counts.
 
-    As for the harness, a path that spells its directory another way counts
-    whatever it holds, and the tests and docs :func:`_counts_inside` leaves
-    out don't count (see :func:`_counts_in`). Nor, unlike for the harness,
-    does a commit missing from the repository: the report can't tell, and
+    :func:`_counts_as_random_engine` says which paths count. Unlike for the
+    harness, a commit missing from the repository doesn't count: the report
+    can't tell, and
     :func:`_random_engine_changes` says why the harness warning covers it. A
     git failure isn't taken for a change.
     """
     if git.commit(old) is None or git.commit(new) is None:
         return False
-    return any(_counts_in(path, RANDOM_ENGINE_DIR) for path in git.changed_paths(old, new))
+    return any(_counts_as_random_engine(path) for path in git.changed_paths(old, new))
 
 
 def _random_engine_changes(git: Repo, ledger: Ledger) -> list[str]:
     """A warning for each pair of anchor runs in turn that random-engine changed between.
 
     Each anchor run plays random-engine first, built at its harness commit,
-    but random-engine isn't part of the harness, so the harness warning
-    misses a change to it alone. The warning names the two anchor runs that
-    scored games against it on either side of the change. Attempts don't
-    play it, and an anchor run recorded without its matches, or whose match
-    against it scored no games, as when random-engine didn't build, has
-    nothing against it to compare.
+    but random-engine isn't part of the harness, and nor are the uv settings
+    above its directory, the root's uv.toml aside, so the harness warning
+    misses a change to them alone. The warning names the two anchor runs
+    that scored games against it on either side of the change. Attempts don't play it, and an anchor
+    run recorded without its matches, or whose match against it scored no
+    games, as when random-engine didn't build, has nothing against it to
+    compare.
 
     A harness commit missing from the repository gives no warning here. The
     two runs' harness commits differ, so the harness warning names two
