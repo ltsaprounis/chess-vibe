@@ -1,4 +1,4 @@
-"""The ``lab`` command line: ``lab init``, ``lab attempt``, ``lab anchor`` and ``lab report``.
+"""The ``lab`` command line: ``lab init``, ``attempt``, ``anchor``, ``report`` and ``log``.
 
 Built with typer, with its rich formatting and pretty tracebacks turned off,
 so every line is plain and stable for the researcher agent.
@@ -9,8 +9,8 @@ message, and the ledger entry recorded (or the one that couldn't be; none for
 ``lab init``). Progress goes to stderr. The exit code says what happened (see
 :mod:`lab.outcome`): 0 lab/main created, accepted or a new milestone, 2 bad
 flags, 3 refused, 4 rejected or flagged, 5 failed, and 1 only for a crash of
-the lab itself. ``lab report`` prints the report, or a refusal's JSON line
-with exit code 3.
+the lab itself. ``lab report`` and ``lab log`` print their text, or a
+refusal's JSON line with exit code 3.
 
 SIGTERM, SIGINT and SIGHUP stop ``lab attempt`` and ``lab anchor`` cleanly:
 the runner is stopped, and an attempt that had reached the SPRT, or an anchor
@@ -51,6 +51,7 @@ from lab.correctness import CorrectnessResult, check_correctness
 from lab.git import Git, GitError, Repo
 from lab.init import run_init
 from lab.lock import HeldLock, exclusive
+from lab.log import log_text
 from lab.outcome import Outcome
 from lab.refusal import Refused
 from lab.report import report_text
@@ -197,6 +198,15 @@ def _finish(outcome: Outcome) -> NoReturn:
     raise typer.Exit(outcome.exit_code)
 
 
+def _print(repo: Path, write: Callable[[Repo], str]) -> None:
+    """Print what ``write`` makes of the repository, or the JSON line of its refusal."""
+    try:
+        text = write(open_repo(repo))
+    except Refused as e:
+        _finish(Outcome("refused", e.message, e.check))
+    typer.echo(text, nl=False)
+
+
 def _hypothesis(value: str) -> str:
     if not value.strip():
         raise typer.BadParameter("must say what the change is meant to do")
@@ -283,11 +293,13 @@ def anchor(repo: RepoOption, config: ConfigOption = None) -> None:
 @app.command()
 def report(repo: RepoOption) -> None:
     """Sum up the ledger: attempts, acceptance rate, Elo against the milestones, machine hours."""
-    try:
-        text = report_text(open_repo(repo))
-    except Refused as e:
-        _finish(Outcome("refused", e.message, e.check))
-    typer.echo(text, nl=False)
+    _print(repo, report_text)
+
+
+@app.command()
+def log(repo: RepoOption) -> None:
+    """Write up every entry in the ledger in Markdown: what was tried, why, and how it ended."""
+    _print(repo, log_text)
 
 
 def main() -> None:

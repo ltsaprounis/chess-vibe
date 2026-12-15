@@ -42,7 +42,14 @@ from lab.layout import (
     fold,
     place_in,
 )
-from lab.ledger import LEDGER_PATH, AnchorEntry, AttemptEntry, Ledger, StageRecord
+from lab.ledger import (
+    LEDGER_PATH,
+    AnchorEntry,
+    AttemptEntry,
+    Ledger,
+    MatchRecord,
+    StageRecord,
+)
 from lab.pending import last_record, look_at_pending, moved_onto_pending, pending_warning
 from lab.preflight import (
     lab_main_extras,
@@ -121,6 +128,25 @@ def _milestones(anchors: list[AnchorEntry]) -> list[str]:
     return lines
 
 
+def describe_match(match: MatchRecord) -> str:
+    """An anchor match's tally and Elo, or that it has no result, and why it wasn't clean.
+
+    Args:
+        match: The match.
+
+    Returns:
+        Its result on one line, such as ``W 19 L 0 D 1, Elo +636.0 [+390.0, +inf]``.
+    """
+    tally = f"W {match.wins} L {match.losses} D {match.draws}"
+    reasons = f"  ({', '.join(match.reasons)})" if match.reasons else ""
+    if match.outcome == "fail":
+        return f"no result after {match.games} games, {tally}{reasons}"
+    elo = describe_elo(
+        match.wins, match.losses, match.draws, match.elo, match.elo_lower, match.elo_upper
+    )
+    return f"{tally}, Elo {elo}{reasons}"
+
+
 def _latest_anchor(anchors: list[AnchorEntry]) -> list[str]:
     if not anchors:
         return ["Latest anchor run: none yet"]
@@ -131,16 +157,7 @@ def _latest_anchor(anchors: list[AnchorEntry]) -> list[str]:
         result = f"{entry.outcome} ({', '.join(entry.reasons)})"
     lines = [f"Latest anchor run, {entry.id}: {LAB_MAIN_BRANCH} at {entry.version[:12]}, {result}"]
     width = max((len(m.opponent) for m in entry.matches), default=0)
-    for m in entry.matches:
-        tally = f"W {m.wins} L {m.losses} D {m.draws}"
-        reasons = f"  ({', '.join(m.reasons)})" if m.reasons else ""
-        if m.outcome == "fail":
-            lines.append(
-                f"  {m.opponent:<{width}}  no result after {m.games} games, {tally}{reasons}"
-            )
-            continue
-        elo = describe_elo(m.wins, m.losses, m.draws, m.elo, m.elo_lower, m.elo_upper)
-        lines.append(f"  {m.opponent:<{width}}  {tally}, Elo {elo}{reasons}")
+    lines.extend(f"  {m.opponent:<{width}}  {describe_match(m)}" for m in entry.matches)
     return lines
 
 

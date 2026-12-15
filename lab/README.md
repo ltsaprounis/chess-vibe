@@ -1,9 +1,9 @@
 # Lab
 
 The keep-or-reject half of the autoresearch loop: `lab init`, `lab attempt`,
-`lab anchor` and `lab report`. The researcher agent proposes changes to
-`engines/lab-engine/`; this CLI tests each one through the SPRT runner and
-decides its fate, so the agent never judges its own results.
+`lab anchor`, `lab report` and `lab log`. The researcher agent proposes
+changes to `engines/lab-engine/`; this CLI tests each one through the SPRT
+runner and decides its fate, so the agent never judges its own results.
 
 It drives the runner only as a CLI subprocess, with the runner's own
 interpreter, `sprt-runner/.venv/bin/python -I -m sprt_runner run`, from the
@@ -27,6 +27,7 @@ lab/.venv/bin/lab init --repo "$PWD"
 lab/.venv/bin/lab attempt --repo "$PWD" --base <lab/main's tip> --candidate <commit> --hypothesis "..."
 lab/.venv/bin/lab anchor --repo "$PWD"
 lab/.venv/bin/lab report --repo "$PWD"
+lab/.venv/bin/lab log --repo "$PWD"
 ```
 
 `lab init` starts lab/main, once; the other commands need it. `--repo` is
@@ -374,6 +375,37 @@ It ends with warnings, or `Warnings: none`:
   counts whatever it holds. Nor does a harness commit missing from the
   repository, which the warning above counts as a harness change.
 
+## `lab log`
+
+Prints the ledger written up in Markdown, for people to read: a table with a
+row for each attempt and anchor run, oldest first, then a section for each.
+An attempt's section has:
+
+- its hypothesis, and its commit message, which should say why it was tried;
+- its result, as the lab recorded it;
+- the files it changed, and the `git show` that shows the change.
+
+The commit message was written before the test: the ledger names the commit
+tested, and a commit's hash covers its message. The results come from the
+ledger, so one claimed in a commit message is only its author's word.
+
+To keep it in a file:
+
+```bash
+mkdir -p local_docs && lab/.venv/bin/lab log --repo "$PWD" > local_docs/lab-log.md
+```
+
+git ignores `local_docs/`. Don't write the file under `sprt-runner/`,
+`shared/` or `lab/`: an uncommitted file there refuses the next `attempt` or
+`anchor` (`harness`), and can fail one that's running.
+
+It leaves out whatever the ledger doesn't have, such as a refusal or a run
+still going, and the totals and warnings, which `lab report` prints. Hours
+count as they do there. The ledger itself,
+`git show lab/main:lab/ledger.jsonl`, also has each SPRT's settings and seed.
+A failed run's result can quote an error that names a path on this machine,
+so read the log before you publish it.
+
 ## Output and exit codes
 
 `init`, `attempt` and `anchor` log progress to stderr and print exactly one
@@ -384,7 +416,7 @@ line on stdout, a JSON object:
 ```
 
 `entry` is the ledger entry recorded, or null; `init` records none. `report`
-prints its text, or a refusal's JSON line.
+and `log` print their text, or a refusal's JSON line.
 
 | Exit | Outcome | Recorded |
 |---:|---|---|

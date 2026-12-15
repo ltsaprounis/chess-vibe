@@ -79,7 +79,7 @@ class TestUsage:
         result = RUNNER.invoke(app, ["--help"])
 
         assert result.exit_code == 0
-        for command in ("init", "attempt", "anchor", "report"):
+        for command in ("init", "attempt", "anchor", "report", "log"):
             assert command in result.stdout
         assert "--install-completion" not in result.stdout
         assert _plain(result.output)
@@ -118,6 +118,7 @@ class TestUsage:
             pytest.param(["init", "--repo", "r", "--surprise"], id="init-unknown-option"),
             pytest.param(["anchor"], id="anchor-without-repo"),
             pytest.param(["report"], id="report-without-repo"),
+            pytest.param(["log"], id="log-without-repo"),
             pytest.param(["report", "--repo", "r", "--surprise"], id="unknown-option"),
             pytest.param(["nonsense"], id="unknown-command"),
         ],
@@ -520,7 +521,7 @@ class TestOpenSession:
         assert handed == [held]
 
 
-class TestReport:
+class TestReportAndLog:
     def test_prints_the_report(self, monkeypatch: pytest.MonkeyPatch) -> None:
         git = FakeRepo()
         git.refs["refs/heads/lab/main"] = git.add_commit({"x": "x"})
@@ -536,13 +537,30 @@ class TestReport:
         assert result.stdout.startswith("lab/main at ")
         assert "Machine hours: 0.0" in result.stdout
 
-    def test_a_refusal_exits_3(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_prints_the_log(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        git = FakeRepo()
+        git.refs["refs/heads/lab/main"] = git.add_commit({"x": "x"})
+
+        def open_repo(repo: Path) -> FakeRepo:
+            assert repo == Path("repo-path")
+            return git
+
+        monkeypatch.setattr(cli, "open_repo", open_repo)
+
+        result = RUNNER.invoke(app, ["log", "--repo", "repo-path"])
+
+        assert result.exit_code == 0
+        assert result.stdout.startswith("# Lab experiments\n\n")
+        assert result.stdout.endswith("\n\nNothing is recorded yet.\n")
+
+    @pytest.mark.parametrize("command", ["report", "log"])
+    def test_a_refusal_exits_3(self, monkeypatch: pytest.MonkeyPatch, command: str) -> None:
         def open_repo(repo: Path) -> FakeRepo:
             return FakeRepo()
 
         monkeypatch.setattr(cli, "open_repo", open_repo)
 
-        result = RUNNER.invoke(app, ["report", "--repo", "repo-path"])
+        result = RUNNER.invoke(app, [command, "--repo", "repo-path"])
 
         assert result.exit_code == 3
         assert json.loads(result.stdout)["check"] == "lab-main"

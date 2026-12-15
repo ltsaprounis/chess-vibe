@@ -77,6 +77,60 @@ class TestLookups:
         assert lab.parents(child) == [root]
         assert lab.parents(merge) == [side, child]
 
+    def test_message(self, repo: Path) -> None:
+        head = git(repo, "rev-parse", "HEAD").strip()
+        lab = Git(repo)
+        text = "\nOrder captures first\n\n  Why it should help.\n\nMore.\n\n"
+
+        commit = lab.commit_subtree(head, "engines/lab-engine", text)
+        without = lab.commit_subtree(head, "engines/lab-engine", "")
+
+        assert lab.message(commit) == "Order captures first\n\n  Why it should help.\n\nMore."
+        assert lab.message(without) == ""
+
+    def test_message_is_utf_8_whatever_the_users_log_encoding(self, repo: Path) -> None:
+        head = git(repo, "rev-parse", "HEAD").strip()
+        lab = Git(repo)
+        commit = lab.commit_subtree(head, "engines/lab-engine", "Pr\u00fcfe zuerst\n")
+        git(repo, "config", "i18n.logOutputEncoding", "ISO-8859-1")
+
+        assert lab.message(commit) == "Pr\u00fcfe zuerst"
+
+    def test_message_of_a_signed_commit(self, repo: Path, tmp_path: Path) -> None:
+        # git log would print what the signature's check says before it.
+        gpg = tmp_path / "gpg"
+        gpg.write_text(
+            "#!/bin/sh\n"
+            'case "$*" in *--verify*) echo checked >&2; exit 0 ;; esac\n'
+            "cat > /dev/null\n"
+            "echo '-----BEGIN PGP SIGNATURE-----'\n"
+            "echo '[GNUPG:] SIG_CREATED ' >&2\n"
+        )
+        gpg.chmod(0o755)
+        git(repo, "config", "gpg.format", "openpgp")
+        git(repo, "config", "gpg.program", str(gpg))
+        git(repo, "config", "log.showSignature", "true")
+        git(repo, "commit", "-q", "--allow-empty", "-S", "-m", "Signed")
+        assert git(repo, "log", "-1", "--format=%B").startswith("checked\n")
+
+        assert Git(repo).message("HEAD") == "Signed"
+
+    def test_message_that_isnt_utf_8(self, repo: Path) -> None:
+        # git commit and commit-tree write UTF-8 or name the encoding, so only
+        # another tool leaves such a commit. One bad byte mustn't fail the log.
+        tree = git(repo, "rev-parse", "HEAD^{tree}").strip()
+        who = "T <t@invalid> 1700000000 +0000"
+        raw = f"tree {tree}\nauthor {who}\ncommitter {who}\n\n".encode() + b"Pr\xfcfe zuerst\n"
+        made = subprocess.run(
+            ["git", "-C", str(repo), "hash-object", "-t", "commit", "-w", "--stdin"],
+            input=raw,
+            capture_output=True,
+            timeout=60,
+            check=True,
+        )
+
+        assert Git(repo).message(made.stdout.decode().strip()) == "Pr\ufffdfe zuerst"
+
     def test_is_ancestor(self, repo: Path) -> None:
         first = git(repo, "rev-parse", "HEAD").strip()
         second = commit_files(repo, {"a.txt": "a\n"})
