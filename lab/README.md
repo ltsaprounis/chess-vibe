@@ -363,16 +363,30 @@ It ends with warnings, or `Warnings: none`:
   they are here leave a path out, while `src/` spelt another way is `src/`;
 - random-engine changed between two anchor runs that scored games against it,
   so results against it on either side may not be comparable. Each anchor run
-  builds it at its harness commit, but it isn't part of the harness, so the
-  warning above misses a change to `engines/random-engine/` alone. This one
+  builds it at its harness commit, but neither `engines/random-engine/` nor
+  the uv settings above it, the root `uv.toml` aside, are part of the
+  harness, so the warning above misses a change to them alone. This one
   names the two anchor runs that scored games against it on either side of
-  the change. Attempts don't play it, and a run recorded without its matches,
-  or whose match against it scored no games, as when random-engine didn't
-  build, has nothing against it to compare. As for the harness, its tests,
-  under `engines/random-engine/tests/`, and its docs, the `.md` files outside
-  its `src/`, don't count, and a path under its directory spelt another way
-  counts whatever it holds. Nor does a harness commit missing from the
-  repository, which the warning above counts as a harness change.
+  the change. Attempts don't play it, and a run recorded without its
+  matches, or whose match against it scored no games, as when random-engine
+  didn't build, has nothing against it to compare. As for the harness, its
+  tests, under `engines/random-engine/tests/`, and its docs, the `.md` files
+  outside its `src/`, don't count, and a path under its directory spelt
+  another way counts whatever it holds. Nor does a harness commit missing
+  from the repository, which the warning above counts as a harness change.
+  The uv settings this warning counts are `uv.toml`, `pyproject.toml`,
+  `.python-version` and `.python-versions` in `engines/`, and the last three
+  at the root, each spelt any way a Mac takes for it (see `lab attempt`'s
+  step 3). While random-engine is a uv workspace of its own, as it is, a
+  `uv.toml`, or a `pyproject.toml` with a `[tool.uv]` table, in `engines/`
+  comes before the root `uv.toml` and replaces it whole, so even an empty
+  one can build random-engine on another Python. A `pyproject.toml` there or
+  at the root whose `[tool.uv.workspace]` takes random-engine in moves its
+  workspace's root up to that directory, where uv then starts looking for
+  settings, and has uv pick the Python by the nearest `.python-version` or
+  `.python-versions` from `engines/random-engine/` up to it. The lab doesn't
+  read them, so any change to one counts, even one that leaves the build as
+  it was.
 
 ## Output and exit codes
 

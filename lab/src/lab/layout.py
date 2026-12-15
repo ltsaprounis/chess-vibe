@@ -13,8 +13,9 @@ ENGINE_DIR = "engines/lab-engine"
 # The engine every anchor run plays first, the floor any version must clear,
 # and its directory. Each run builds it at the run's harness commit, so no
 # copy of it in the working tree reaches a build, and it isn't part of the
-# harness. `lab report` compares its directory between consecutive anchor
-# runs that scored games against it instead.
+# harness. `lab report` compares its directory, and the uv settings above it
+# that aren't the harness's (see RANDOM_ENGINE_UV_SETTINGS), between
+# consecutive anchor runs that scored games against it instead.
 RANDOM_ENGINE_ID = "random-engine"
 RANDOM_ENGINE_DIR = "engines/random-engine"
 
@@ -31,6 +32,27 @@ UV_CONFIG = "uv.toml"
 HARNESS_DIRS = ("sprt-runner", "shared", "lab")
 HARNESS_FILES = ("engines.json", UV_CONFIG)
 HARNESS_PATHS = (*HARNESS_DIRS, *HARNESS_FILES)
+
+# The files above random-engine's directory that uv can read for the settings
+# and the Python it builds random-engine with, but the root's uv.toml, which
+# is the harness's. While random-engine is a uv workspace of its own, as it
+# is, a uv.toml, or a pyproject.toml with a [tool.uv] table, in engines/ comes
+# before the root's uv.toml and replaces it whole, so even an empty one can
+# change the Python. A pyproject.toml there or at the root whose
+# [tool.uv.workspace] takes random-engine in moves its workspace's root up to
+# that directory, where uv then starts looking for settings, and has uv pick
+# the Python by the nearest .python-version or .python-versions from
+# random-engine's directory up to it. `lab report` counts a change at or
+# under any of them as a change to random-engine, however a Mac spells it.
+RANDOM_ENGINE_UV_SETTINGS = (
+    "engines/uv.toml",
+    "engines/pyproject.toml",
+    "engines/.python-version",
+    "engines/.python-versions",
+    "pyproject.toml",
+    ".python-version",
+    ".python-versions",
+)
 
 # What `lab report` leaves out when it compares the harness commits of two
 # entries, as no command runs or reads it: in each harness directory, and in
