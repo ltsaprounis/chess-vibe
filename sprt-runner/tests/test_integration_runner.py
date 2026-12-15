@@ -573,14 +573,15 @@ class TestSignalExit:
         if start_method not in multiprocessing.get_all_start_methods():
             pytest.skip(f"{start_method} isn't available on this platform")
         go_log = hung_repo_root / "go.log"
-        # Runs the module as ``python -m sprt_runner`` does, the way the
-        # backend starts the runner, after choosing the start method.
+        # Runs the module as ``python -I -m sprt_runner`` does, the way the
+        # backend and the lab start the runner, after choosing the start method.
         boot = (
             f"import multiprocessing; multiprocessing.set_start_method({start_method!r}); "
             "import runpy; runpy.run_module('sprt_runner', run_name='__main__', alter_sys=True)"
         )
         cmd = [
             sys.executable,
+            "-I",
             "-c",
             boot,
             "run",
@@ -644,13 +645,13 @@ def _process_table() -> dict[int, tuple[int, str]]:
 
 
 class TestWorkerStartMethod:
-    """Run as the backend runs it, the runner starts workers from a forkserver."""
+    """Run as the backend and the lab run it, the runner starts workers from a forkserver."""
 
     def test_workers_are_children_of_the_forkserver(self, hung_repo_root: Path) -> None:
         """Each engine's worker was started by the forkserver, not by the runner itself.
 
-        The runner is started as ``python -m sprt_runner`` with no start method
-        chosen. Walking up from each engine process, the forkserver must come
+        The runner is started as ``python -I -m sprt_runner`` with no start
+        method chosen. Walking up from each engine process, the forkserver must come
         before the runner. A fork or spawn would make the runner the worker's
         parent. Each worker logs in the runner's format, though it doesn't
         inherit the runner's logging setup. The runner must still exit
@@ -661,6 +662,7 @@ class TestWorkerStartMethod:
         go_log = hung_repo_root / "go.log"
         cmd = [
             sys.executable,
+            "-I",
             "-m",
             "sprt_runner",
             "run",

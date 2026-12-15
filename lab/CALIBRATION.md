@@ -258,7 +258,7 @@ Every run is the runner's CLI, from the repository root, with the flags the
 lab passes it, plus a folder for the game files outside `data/`:
 
 ```bash
-sprt-runner/.venv/bin/python -m sprt_runner run \
+sprt-runner/.venv/bin/python -I -m sprt_runner run \
   --base=lab-engine:<base> --test=lab-engine:<test> --tc=<time control> \
   --elo0=0.0 --elo1=10.0 --alpha=0.05 --beta=0.05 --concurrency=9 \
   --book=books/2moves_v1.epd --max-games=<games> [--no-early-stop] \

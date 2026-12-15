@@ -24,7 +24,11 @@ Before writing code, read in order:
 Scope and boundaries:
 - Edit only `sprt-runner/` (source and `sprt-runner/tests/`).
 - You are a CLI, not a library: the backend and the lab each run
-  `python -m sprt_runner run ...` and parse your stdout. The CLI
+  `python -I -m sprt_runner run ...` from the repository root and
+  parse your stdout. `-I` keeps that root off your import path and
+  makes your interpreter ignore `PYTHON*` variables, so never rely on
+  importing anything from the working directory, or on a `PYTHON*`
+  variable. The CLI
   flags and the JSON-lines message schema (start / game_result /
   progress / error / interrupted / complete) are a contract with
   `backend/src/backend/services/sprt_service.py` and with

@@ -166,6 +166,17 @@ class SPRTService:
     ) -> str:
         """Start a new SPRT test as a background subprocess.
 
+        Runs ``-I -m sprt_runner run`` with the runner's interpreter, in the
+        repository root. ``-m`` alone would put that directory first on the
+        runner's import path, ahead of its own packages, and a ``PYTHONPATH``
+        holding ``.`` or an empty entry would put it back. So a module there
+        named like one the runner imports, such as a ``sprt_runner.py`` or a
+        ``shared/__init__.py``, could be imported in its place, even one git
+        ignores. ``-I`` is ``-E -P -s``: the runner's interpreter ignores
+        ``PYTHON*`` variables, ``PYTHONPATH`` included, and doesn't put the
+        root on its path. Those variables stay in the environment that the
+        engines and builds it starts inherit.
+
         Args:
             engine_a: First engine identifier.
             engine_b: Second engine identifier.
@@ -199,6 +210,7 @@ class SPRTService:
 
         cmd = [
             self._runner_python,
+            "-I",  # isolated: no root on the import path, no PYTHON* variables
             "-m",
             "sprt_runner",
             "run",

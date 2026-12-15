@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -295,6 +296,59 @@ class TestSPRTServiceCancelFlag:
 
         assert await service.cancel_test("test-1") is False
         assert running.cancel_requested is False
+
+
+class TestSPRTServiceRunnerCommand:
+    """The command ``start_test`` starts the runner with."""
+
+    @pytest.mark.asyncio
+    # create_app always gives the service a data directory, and a test names
+    # a book only when the user picks one: each adds arguments of its own.
+    @pytest.mark.parametrize(
+        "book", [pytest.param(None, id="no-book"), pytest.param("books/test.epd", id="a-book")]
+    )
+    @pytest.mark.parametrize(
+        "with_data_dir",
+        [pytest.param(False, id="no-data-dir"), pytest.param(True, id="a-data-dir")],
+    )
+    async def test_starts_the_runner_from_the_repo_root_isolated_before_m(
+        self, tmp_path: Path, with_data_dir: bool, book: str | None
+    ) -> None:
+        """``-I`` keeps the repository root, the working directory, off the runner's import path.
+
+        ``-m`` puts the working directory first on it, and a ``PYTHONPATH``
+        such as ``.`` could put it back, so a module there named like one the
+        runner imports, such as a ``sprt_runner.py`` or a
+        ``shared/__init__.py``, could be imported in its place. ``-I`` is
+        ``-E -P -s``: no ``-m`` prepend, and no ``PYTHON*`` variables. Options
+        after ``-m sprt_runner`` go to the runner, not to Python, so ``-I``
+        must come before ``-m``.
+        """
+        repo_root = tmp_path / "repo"
+        service = SPRTService(
+            MagicMock(),
+            runner_python="/runner/bin/python",
+            repo_root=repo_root,
+            data_dir=tmp_path / "data" if with_data_dir else None,
+        )
+
+        with (
+            patch("asyncio.create_subprocess_exec", new_callable=AsyncMock) as mock_exec,
+            patch("asyncio.create_task") as mock_create_task,
+        ):
+            await service.start_test("engine_a", "engine_b", "movetime=100", book_path=book)
+            # The mocked create_task never runs the monitor and the drain;
+            # close them so they aren't reported as never awaited.
+            for task_call in mock_create_task.call_args_list:
+                task_call.args[0].close()
+
+        argv = mock_exec.call_args.args
+        assert argv[:5] == ("/runner/bin/python", "-I", "-m", "sprt_runner", "run")
+        assert mock_exec.call_args.kwargs["cwd"] == str(repo_root)
+        # The runner inherits the backend's environment, PYTHON* variables
+        # included, for the engines and builds it starts.
+        assert "env" not in mock_exec.call_args.kwargs
+        assert ("--output-dir" in argv, "--book" in argv) == (with_data_dir, book is not None)
 
 
 class TestSPRTServiceStderr:

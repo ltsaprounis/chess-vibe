@@ -314,6 +314,55 @@ class TestAttempt:
         assert lab_repo.lab_main() == lab_repo.base
         _assert_clean(lab_repo)
 
+    @pytest.mark.parametrize(
+        ("planted", "ignored", "pythonpath"),
+        [
+            # Outside the harness paths, which are all the checks look at.
+            pytest.param("sprt_runner/__init__.py", False, None, id="root-sprt_runner"),
+            # In the harness, but ignored, as the repository's .gitignore
+            # ignores an __init__.pyc or a .so there, so git status can't see it.
+            pytest.param("shared/__init__.py", True, None, id="ignored-shared-init"),
+            # A PYTHONPATH the lab runs with, which puts the root back: "." is
+            # the runner's working directory, and so is an empty entry.
+            pytest.param("sprt_runner/__init__.py", False, ".", id="pythonpath-dot"),
+            pytest.param("sprt_runner/__init__.py", False, os.pathsep, id="pythonpath-empty"),
+        ],
+    )
+    def test_the_runner_imports_nothing_from_the_repository_root(
+        self,
+        lab_repo: LabRepo,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        planted: str,
+        ignored: bool,
+        pythonpath: str | None,
+    ) -> None:
+        # The runner starts from the repository root, which python -m puts
+        # first on its import path, ahead of the runner's own packages, and a
+        # PYTHONPATH can put it back. The harness checks pass with either
+        # file, so only -I keeps it out. PYTHONSAFEPATH does what -P does, and
+        # the runner gets the lab's environment, so it would hide a missing
+        # flag where no PYTHONPATH puts the root back.
+        monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
+        if pythonpath is None:
+            monkeypatch.delenv("PYTHONPATH", raising=False)
+        else:
+            monkeypatch.setenv("PYTHONPATH", pythonpath)
+        imported = tmp_path / "imported"
+        path = lab_repo.root / planted
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(f"open({str(imported)!r}, 'a').write(__file__ + '\\n')\n")
+        if ignored:
+            exclude = lab_repo.root / ".git" / "info" / "exclude"
+            exclude.parent.mkdir(exist_ok=True)
+            exclude.write_text(f"/{planted}\n")
+        candidate = lab_repo.commit_mode("fast", lab_repo.base)
+
+        code, printed = _attempt(lab_repo, lab_repo.base, candidate)
+
+        assert not imported.exists(), f"the runner imported {imported.read_text()}"
+        assert (code, printed["outcome"]) == (0, "accepted"), printed
+
 
 class TestAnchorAndReport:
     def test_freezes_a_milestone_then_reports_it(self, lab_repo: LabRepo) -> None:
