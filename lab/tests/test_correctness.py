@@ -441,6 +441,49 @@ async def test_a_workspace_that_cannot_be_removed_is_logged(
             directory.chmod(0o700)
 
 
+@pytest.mark.parametrize(
+    "pythonpath",
+    [
+        pytest.param(None, id="no-pythonpath"),
+        # "." is the watchdog's working directory, and so is an empty entry.
+        pytest.param(".", id="pythonpath-dot"),
+        pytest.param(os.pathsep, id="pythonpath-empty"),
+    ],
+)
+async def test_the_watchdog_is_the_labs_own_not_one_in_its_working_directory(
+    repo: tuple[Path, str],
+    scratch: Path,
+    isolated_cwd: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pythonpath: str | None,
+) -> None:
+    # The watchdog starts from the lab's working directory, which -m puts
+    # first on its import path, and a PYTHONPATH can put back. A lab/ there
+    # with an __init__, even an ignored __init__.pyc, would then be the lab,
+    # and its watchdog.py could say it's ready and watch nothing. Only -I
+    # keeps it out. PYTHONSAFEPATH does what -P does, and the watchdog gets
+    # the lab's environment, so it would hide a missing flag.
+    monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
+    if pythonpath is None:
+        monkeypatch.delenv("PYTHONPATH", raising=False)
+    else:
+        monkeypatch.setenv("PYTHONPATH", pythonpath)
+    imported = tmp_path / "imported"
+    record = f"open({str(imported)!r}, 'a').write(__file__ + '\\n')\n"
+    planted = isolated_cwd / "lab"
+    planted.mkdir()
+    (planted / "__init__.py").write_text(record)
+    (planted / "watchdog.py").write_text(
+        f"{record}import sys\nprint('ready', flush=True)\nsys.stdin.read()\n"
+    )
+
+    result = await _check(repo, scratch, [[PYTHON, "-c", "pass"]])
+
+    assert not imported.exists(), f"the watchdog imported {imported.read_text()}"
+    assert result.passed, result.message
+
+
 class TestTheLabsLock:
     """Each command holds the lab's lock while it runs, and what it leaves in its group is ended."""
 

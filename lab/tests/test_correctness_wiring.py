@@ -196,7 +196,10 @@ async def test_the_watchdog_starts_first_in_a_session_of_its_own_without_the_loc
     await step.run(grace_s=2.5)
 
     argv, kwargs = step.started[0]
-    assert argv == (sys.executable, "-P", "-m", "lab.watchdog", "2.5")
+    # -I: -m would put the lab's working directory first on the watchdog's
+    # import path, and a PYTHONPATH such as "." could put it back, so a lab/
+    # there with an __init__ could be imported in place of the lab.
+    assert argv == (sys.executable, "-I", "-m", "lab.watchdog", "2.5")
     assert kwargs["start_new_session"] is True
     assert not kwargs.get("pass_fds")
     # Pipes of the lab's own: none of the lab's stdin, stdout or stderr,
