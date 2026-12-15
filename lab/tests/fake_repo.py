@@ -36,6 +36,8 @@ class FakeRepo:
     head_commit: str | None = None
     dirty_paths: list[str] = field(default_factory=lambda: list[str]())
     unwatched_paths: list[str] = field(default_factory=lambda: list[str]())
+    # Untracked files git ignores, such as a build's.
+    ignored_paths: list[str] = field(default_factory=lambda: list[str]())
     checked_out: set[str] = field(default_factory=lambda: {"refs/heads/main"})
     identity: bool = True
     ref_messages: list[str] = field(default_factory=lambda: list[str]())
@@ -167,6 +169,9 @@ class FakeRepo:
     def unwatched(self, paths: Sequence[str]) -> list[str]:
         return _under(self.unwatched_paths, paths)
 
+    def ignored(self, paths: Sequence[str]) -> list[str]:
+        return _under(self.ignored_paths, paths)
+
     def index_top_level(self) -> list[str]:
         """The names of every path git could list, as the fake keeps no index of its own.
 
@@ -174,7 +179,7 @@ class FakeRepo:
         in HEAD's tree or on the disk, and the fake's lists stand for all three.
         """
         head = [] if self.head_commit is None else list(self._get(self.head_commit).files)
-        found = (*head, *self.dirty_paths, *self.unwatched_paths)
+        found = (*head, *self.dirty_paths, *self.unwatched_paths, *self.ignored_paths)
         return sorted({path.split("/", 1)[0] for path in found})
 
     def checked_out_branches(self) -> set[str]:

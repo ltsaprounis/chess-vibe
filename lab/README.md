@@ -203,8 +203,19 @@ step stops the attempt if it fails:
 3. **Harness:** `sprt-runner/`, `shared/`, `lab/` (the lab's own code and
    config), `engines.json` and `uv.toml` have no uncommitted or untracked
    files, and no files flagged `--skip-worktree` or `--assume-unchanged`,
-   whose changes `git status` wouldn't show. Their commit and the book's
-   SHA-256 are recorded, and they're checked again before each SPRT. A path
+   whose changes `git status` wouldn't show. Nor does `src/` in
+   `sprt-runner/`, `shared/` or `lab/` hold anything git ignores that Python
+   could import: a `.py`, an extension module (`.so`) or a `.pyc` outside
+   `__pycache__`, such as an in-place build leaves, a package in a folder git
+   doesn't look inside, such as another repository's, or a cache in
+   `__pycache__` that Python runs without checking its source, as
+   `python -m compileall --invalidation-mode unchecked-hash` writes it. The
+   check goes by how the lab's own Python version names these, and `make
+   setup` gives the runner the same one. Python checks its usual caches
+   against their source's size and time, to the second, so one that another
+   version of the file left matching both, or a forged one, isn't caught. The
+   harness's commit and the book's SHA-256 are recorded, and all of this is
+   checked again before each SPRT. A path
    committed under one of them spelt another way, such as
    `Shared/__init__.py`, is part of the harness too: a Mac's file system
    treats two names as one when they differ only in letter case, or only as

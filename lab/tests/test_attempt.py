@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import importlib.machinery
+import importlib.util
 import json
 import os
+import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
@@ -1080,6 +1083,39 @@ class TestNoRetries:
         assert outcome.entry.id == 2
 
 
+def _leave(world: World, path: str, content: bytes = b"x", *, inside: str = "") -> None:
+    """Leave a file git ignores on the disk, for git to list.
+
+    ``inside`` is the file's path below ``path``, for a folder git names
+    without looking inside, such as another repository's.
+    """
+    target = world.repo / path / inside
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(content)
+    world.git.ignored_paths.append(path)
+
+
+def _cache(flags: int, *, magic: bytes = importlib.util.MAGIC_NUMBER) -> bytes:
+    """A .pyc's header: its magic number, then its flags, then 8 bytes about its source."""
+    return magic + flags.to_bytes(4, "little") + bytes(8)
+
+
+# How this Python names what it imports, which differs between systems.
+EXTENSION = importlib.machinery.EXTENSION_SUFFIXES[0]
+TAG = sys.implementation.cache_tag
+CACHE = f"shared/src/shared/__pycache__/uci_client.{TAG}.pyc"
+
+# Root can list and search any folder, so these tests would prove nothing.
+not_as_root = pytest.mark.skipif(os.geteuid() == 0, reason="root can read any folder")
+
+
+def _source(world: World) -> None:
+    """The committed module CACHE is a cache of, which Python needs to read one at all."""
+    module = world.repo / "shared" / "src" / "shared" / "uci_client.py"
+    module.parent.mkdir(parents=True, exist_ok=True)
+    module.write_text("x = 1\n")
+
+
 class TestHarness:
     async def test_a_dirty_harness(self, tmp_path: Path) -> None:
         world = make_world(tmp_path)
@@ -1188,6 +1224,288 @@ class TestHarness:
         world.git.unwatched_paths = [path]
 
         _assert_refused(world, await _attempt(world), "harness", path, "--skip-worktree")
+
+    # Under a harness directory's src/, the runner's and the lab's import
+    # roots: git status leaves out what git ignores there, and Python could
+    # run each of these in place of the committed code, or ahead of it.
+    @pytest.mark.parametrize(
+        "path",
+        [
+            # Tried before the .py beside it, as an in-place build leaves one.
+            f"shared/src/shared/uci_client{EXTENSION}",
+            "sprt-runner/src/sprt_runner/runner.so",
+            # Bytecode with no source beside it.
+            "shared/src/shared/__init__.pyc",
+            # A package folder, tried before the module of the same name.
+            "lab/src/lab/verdict/__init__.py",
+            # Imported when Python starts, from any import root, unless it
+            # ships its own.
+            "sprt-runner/src/sitecustomize.py",
+            # In an ignored folder of its own.
+            "shared/src/shared/build/lib.so",
+            # Under a src/ a Mac opens for src/, spelt another way on its disk.
+            "shared/Src/shared/uci_client.so",
+            f"shared/{LONG_S}rc/shared/uci_client.so",
+        ],
+    )
+    async def test_an_ignored_file_python_would_import(self, tmp_path: Path, path: str) -> None:
+        world = make_world(tmp_path)
+        _leave(world, path)
+        # Not named: one Python checks against its source, and one elsewhere.
+        _leave(world, CACHE, _cache(0b00))
+        world.git.ignored_paths.append("frontend/node_modules/fsevents.node")
+
+        outcome = await _attempt(world)
+
+        _assert_refused(world, outcome, "harness", path, "git ignores")
+        assert CACHE not in outcome.message
+        assert "frontend" not in outcome.message
+        assert world.check.calls == []
+
+    # A folder git names without looking inside: another repository's, a
+    # worktree's or a link, which git status doesn't show either.
+    @pytest.mark.parametrize(
+        ("folder", "inside"),
+        [
+            # Python takes a package ahead of the module of its name beside it.
+            ("shared/src/shared/uci_client/", "__init__.py"),
+            ("shared/src/shared/uci_client/", f"__init__{EXTENSION}"),
+        ],
+        ids=["another-repository", "with-an-extension"],
+    )
+    async def test_a_folder_git_does_not_look_inside(
+        self, tmp_path: Path, folder: str, inside: str
+    ) -> None:
+        world = make_world(tmp_path)
+        _leave(world, folder, inside=inside)
+
+        _assert_refused(world, await _attempt(world), "harness", folder, "git ignores")
+
+    async def test_a_link_to_a_package(self, tmp_path: Path) -> None:
+        # In an import root, where Python imports a sitecustomize when it
+        # starts, unless it ships its own.
+        world = make_world(tmp_path)
+        package = tmp_path / "elsewhere"
+        package.mkdir()
+        (package / "__init__.py").write_text("x = 1\n")
+        link = world.repo / "sprt-runner" / "src" / "sitecustomize"
+        link.parent.mkdir(parents=True)
+        link.symlink_to(package)
+        world.git.ignored_paths.append("sprt-runner/src/sitecustomize")
+
+        _assert_refused(
+            world, await _attempt(world), "harness", "sprt-runner/src/sitecustomize", "git ignores"
+        )
+
+    async def test_a_link_to_the_cache_folder(self, tmp_path: Path) -> None:
+        # Python reads the caches it leads to, of the modules beside it.
+        world = make_world(tmp_path)
+        _source(world)
+        caches = tmp_path / "caches"
+        caches.mkdir()
+        (caches / Path(CACHE).name).write_bytes(_cache(0b01))
+        link = world.repo / "shared" / "src" / "shared" / "__pycache__"
+        link.symlink_to(caches)
+        world.git.ignored_paths.append("shared/src/shared/__pycache__")
+
+        _assert_refused(
+            world, await _attempt(world), "harness", "shared/src/shared/__pycache__", "git ignores"
+        )
+
+    async def test_a_link_to_a_cache_folder_without_the_caches(self, tmp_path: Path) -> None:
+        # Python finds none there for the modules beside it, so it compiles them.
+        world = make_world(tmp_path, finished("H1"), finished("H1"))
+        _source(world)
+        (tmp_path / "caches").mkdir()
+        link = world.repo / "shared" / "src" / "shared" / "__pycache__"
+        link.symlink_to(tmp_path / "caches")
+        world.git.ignored_paths.append("shared/src/shared/__pycache__")
+
+        outcome = await _attempt(world)
+
+        assert outcome.kind == "accepted", outcome.message
+
+    async def test_a_cache_named_in_another_letter_case(self, tmp_path: Path) -> None:
+        # Python opens a module's cache by its path, so where letter case
+        # doesn't matter, as on a Mac, this one is the cache of uci_client.py.
+        world = make_world(tmp_path, finished("H1"), finished("H1"))
+        _source(world)
+        renamed = CACHE.replace("uci_client.", "UCI_CLIENT.")
+        _leave(world, renamed, _cache(0b01))
+
+        outcome = await _attempt(world)
+
+        if (world.repo / CACHE).exists():
+            assert outcome.check == "harness", outcome.message
+            assert renamed in outcome.message
+        else:
+            assert outcome.kind == "accepted", outcome.message
+
+    @not_as_root
+    async def test_a_folder_outside_src_the_lab_cannot_list(self, tmp_path: Path) -> None:
+        # Nothing the lab starts imports from there.
+        world = make_world(tmp_path, finished("H1"), finished("H1"))
+        (world.repo / "lab" / "src").mkdir(parents=True)
+        locked = world.repo / "lab" / "tests" / "scratch"
+        locked.mkdir(parents=True)
+        locked.chmod(0)
+
+        try:
+            outcome = await _attempt(world)
+        finally:
+            locked.chmod(0o700)
+
+        assert outcome.kind == "accepted", outcome.message
+
+    @not_as_root
+    @pytest.mark.parametrize("named", [False, True], ids=["git-names-nothing", "git-names-it"])
+    async def test_a_folder_the_lab_cannot_list(self, tmp_path: Path, named: bool) -> None:
+        # git names nothing inside it, without failing, but Python, which
+        # looks for a package's __init__ by name, could still import it.
+        world = make_world(tmp_path)
+        folder = world.repo / "shared" / "src" / "shared" / "uci_client"
+        folder.mkdir(parents=True)
+        (folder / "__init__.py").write_text("x = 1\n")
+        if named:
+            world.git.ignored_paths.append("shared/src/shared/uci_client/")
+        folder.chmod(0o311)
+
+        try:
+            outcome = await _attempt(world)
+        finally:
+            folder.chmod(0o700)
+
+        _assert_refused(world, outcome, "harness", "couldn't list shared/src/shared/uci_client")
+
+    async def test_a_cache_python_runs_without_checking_its_source(self, tmp_path: Path) -> None:
+        # As compileall --invalidation-mode unchecked-hash writes them: once
+        # the source moves on, it would still run the old code.
+        world = make_world(tmp_path)
+        _source(world)
+        _leave(world, CACHE, _cache(0b01))
+
+        outcome = await _attempt(world)
+
+        _assert_refused(world, outcome, "harness", CACHE)
+
+    @pytest.mark.parametrize(
+        ("path", "content"),
+        [
+            # Python checks these caches against their source, and writes them.
+            pytest.param(CACHE, _cache(0b00), id="timestamp-cache"),
+            pytest.param(CACHE, _cache(0b11), id="checked-hash-cache"),
+            # Shorter than its own header, so Python compiles the source.
+            pytest.param(CACHE, _cache(0b01)[:-1], id="truncated-cache"),
+            # Of a module that's gone, which Python never reads.
+            pytest.param(CACHE.replace("uci_client", "gone"), _cache(0b01), id="cache-of-nothing"),
+            # For another Python, which this one doesn't read.
+            pytest.param(CACHE, _cache(0b01, magic=b"old\n"), id="cache-of-another-magic"),
+            pytest.param(
+                CACHE.replace(TAG, "cpython-312"), _cache(0b01), id="cache-of-another-tag"
+            ),
+            pytest.param(
+                "shared/src/shared/uci_client.cpython-312-darwin.so", b"x", id="build-312"
+            ),
+            # Python never imports a module from __pycache__.
+            pytest.param("shared/src/shared/__pycache__/uci_client.so", b"x", id="not-a-cache"),
+            # Outside every src/: the runner's virtualenv, the tests.
+            pytest.param("sprt-runner/.venv/lib/python3.13/site-packages/x.so", b"x", id="venv"),
+            pytest.param("shared/tests/helpers.so", b"x", id="tests"),
+            # Nothing Python imports: no module has such a name, or no suffix.
+            pytest.param("shared/src/shared/notes.txt", b"x", id="data"),
+            pytest.param("shared/src/shared/core", b"x", id="core-dump"),
+            pytest.param("shared/src/shared/.#uci_client.py", b"x", id="emacs-lock"),
+            pytest.param("shared/src/shared/._uci_client.py", b"x", id="apple-double"),
+            pytest.param(
+                "shared/src/shared/.ipynb_checkpoints/uci_client.py", b"x", id="jupyter-copy"
+            ),
+        ],
+    )
+    async def test_an_ignored_file_python_would_not_run(
+        self, tmp_path: Path, path: str, content: bytes
+    ) -> None:
+        world = make_world(tmp_path, finished("H1"), finished("H1"))
+        _source(world)
+        _leave(world, path, content)
+
+        outcome = await _attempt(world)
+
+        assert outcome.kind == "accepted", outcome.message
+
+    @not_as_root
+    @pytest.mark.parametrize("name", ["uci_client", "uci_client.so"], ids=["folder", "file"])
+    async def test_a_link_into_a_folder_the_lab_cannot_search(
+        self, tmp_path: Path, name: str
+    ) -> None:
+        # Nor can Python, so it imports nothing there.
+        world = make_world(tmp_path, finished("H1"), finished("H1"))
+        locked = tmp_path / "locked"
+        (locked / "uci_client").mkdir(parents=True)
+        (locked / "uci_client.so").write_bytes(b"x")
+        link = world.repo / "shared" / "src" / "shared" / name
+        link.parent.mkdir(parents=True)
+        link.symlink_to(locked / name)
+        world.git.ignored_paths.append(f"shared/src/shared/{name}")
+        locked.chmod(0)
+
+        try:
+            outcome = await _attempt(world)
+        finally:
+            locked.chmod(0o700)
+
+        assert outcome.kind == "accepted", outcome.message
+
+    @pytest.mark.parametrize(
+        "path",
+        [f"shared/src/shared/uci_client{EXTENSION}", "shared/src/shared/uci_client/", CACHE],
+        ids=["file", "folder", "cache"],
+    )
+    async def test_what_is_gone_since_git_named_it_is_left_alone(
+        self, tmp_path: Path, path: str
+    ) -> None:
+        world = make_world(tmp_path, finished("H1"), finished("H1"))
+        (world.repo / "shared" / "src").mkdir(parents=True)
+        world.git.ignored_paths.append(path)
+
+        outcome = await _attempt(world)
+
+        assert outcome.kind == "accepted", outcome.message
+
+    @pytest.mark.parametrize("path", [CACHE, f"shared/src/shared/uci_client{EXTENSION}"])
+    async def test_a_link_that_leads_nowhere_is_left_alone(self, tmp_path: Path, path: str) -> None:
+        # git names a link it ignores wherever it leads, but Python, which
+        # can't read this one, imports the source.
+        world = make_world(tmp_path, finished("H1"), finished("H1"))
+        _source(world)
+        link = world.repo / path
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(tmp_path / "gone")
+        world.git.ignored_paths.append(path)
+
+        outcome = await _attempt(world)
+
+        assert outcome.kind == "accepted", outcome.message
+
+    @pytest.mark.parametrize(
+        ("folder", "inside"),
+        [
+            # A module of its name beside it still comes first, as Python
+            # takes a folder without an __init__ for a namespace only.
+            ("shared/src/shared/uci_client/", "engine.py"),
+            # No module has such a name.
+            ("shared/src/shared/uci-client/", "__init__.py"),
+        ],
+        ids=["no-package", "no-module-name"],
+    )
+    async def test_a_folder_python_could_not_import_is_left_alone(
+        self, tmp_path: Path, folder: str, inside: str
+    ) -> None:
+        world = make_world(tmp_path, finished("H1"), finished("H1"))
+        _leave(world, folder, inside=inside)
+
+        outcome = await _attempt(world)
+
+        assert outcome.kind == "accepted", outcome.message
 
     async def test_no_commit_checked_out(self, tmp_path: Path) -> None:
         world = make_world(tmp_path)
@@ -1499,6 +1817,23 @@ class TestFailed:
             world.git.dirty_paths = ["shared/lib.py"]
 
         world.runner.on_run = edit_harness
+
+        outcome = await _attempt(world)
+
+        assert outcome.kind == "failed"
+        assert _only_entry(world.git).reasons == ["harness_changed"]
+        assert len(world.runner.requests) == 1
+
+    async def test_a_file_git_ignores_left_in_the_harness_between_the_sprts(
+        self, tmp_path: Path
+    ) -> None:
+        # Built in place while the fast SPRT played, it would run in the next.
+        world = make_world(tmp_path, finished("H1"), finished("H1"))
+
+        def build(request: RunRequest, stop: asyncio.Event) -> None:
+            _leave(world, "shared/src/shared/uci_client.so")
+
+        world.runner.on_run = build
 
         outcome = await _attempt(world)
 

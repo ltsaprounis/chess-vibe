@@ -28,6 +28,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
+from importlib.machinery import EXTENSION_SUFFIXES
 from pathlib import Path
 from typing import Any
 
@@ -362,6 +363,24 @@ class TestAttempt:
 
         assert not imported.exists(), f"the runner imported {imported.read_text()}"
         assert (code, printed["outcome"]) == (0, "accepted"), printed
+
+    def test_refuses_a_compiled_file_git_ignores_in_the_harness(self, lab_repo: LabRepo) -> None:
+        # As a build in place leaves one: Python would import it ahead of the
+        # uci_client.py beside it, and git status doesn't show it, as the
+        # repository's .gitignore ignores *.so.
+        exclude = lab_repo.root / ".git" / "info" / "exclude"
+        exclude.parent.mkdir(exist_ok=True)
+        exclude.write_text("*.so\n")
+        compiled = f"shared/src/shared/uci_client{EXTENSION_SUFFIXES[0]}"
+        (lab_repo.root / compiled).parent.mkdir(parents=True)
+        (lab_repo.root / compiled).write_bytes(b"compiled")
+        candidate = lab_repo.commit_mode("fast", lab_repo.base)
+
+        code, printed = _attempt(lab_repo, lab_repo.base, candidate)
+
+        assert (code, printed.get("check")) == (3, "harness"), printed
+        assert compiled in printed["message"]
+        assert lab_repo.lab_main() == lab_repo.base
 
 
 class TestAnchorAndReport:
