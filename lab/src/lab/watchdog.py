@@ -1,6 +1,6 @@
 """Step 4's watchdog: it ends the check that's running if the lab dies.
 
-``python -P -m lab.watchdog GRACE``
+``python -I -m lab.watchdog GRACE``
 
 Step 4 starts one watchdog before its first command, in a session of its own,
 so that nothing sent to the lab's terminal or process group reaches it, and

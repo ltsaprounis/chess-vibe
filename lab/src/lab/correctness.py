@@ -157,12 +157,20 @@ class _Watchdog:
         stdin, stdout or stderr, which it would hold open after the lab had
         gone: each is a pipe of the lab's own.
 
+        It starts from the lab's working directory, which ``-m`` alone would
+        put first on its import path, and a ``PYTHONPATH`` holding ``.`` or
+        an empty entry would put back. A ``lab/`` there with an ``__init__``,
+        even an ignored ``__init__.pyc``, could then be imported in place of
+        the lab, and its ``watchdog`` could say it's ready and watch nothing.
+        ``-I`` is ``-E -P -s``: the watchdog's interpreter ignores ``PYTHON*``
+        variables and doesn't put the directory on its path.
+
         Raises:
             _WatchdogError: If it didn't say it was ready.
         """
         process = await asyncio.create_subprocess_exec(
             sys.executable,
-            "-P",
+            "-I",
             "-m",
             "lab.watchdog",
             str(grace_s),

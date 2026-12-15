@@ -10,7 +10,11 @@ RUFF_VERSION      := 0.16.1
 
 # Prints "<dir><TAB><build command>" for each engine in engines.json that has
 # a build command. shared's registry loader stops on invalid JSON, or an entry
-# with a missing, empty or mistyped field.
+# with a missing, empty or mistyped field. It runs from the repository root
+# with -I: -c alone would put the root first on the import path, and a
+# PYTHONPATH holding "." or an empty entry would put it back, so a shared.py
+# or shared/__init__.py there, even an ignored one, could list builds of its
+# own. -I ignores PYTHON* variables and keeps the root off the path.
 LIST_ENGINE_BUILDS := from pathlib import Path; from shared.engine_registry import load_registry; \
 	print("\n".join(f"{e.dir}\t{e.build}" for e in load_registry(Path("engines.json")) if e.build))
 
@@ -37,7 +41,7 @@ setup: ## Install all dependencies (Python venvs + npm)
 
 build-engines: ## Build every engine in engines.json with its build command (needs shared's venv)
 	@echo "==> Building engines (engines.json) ..."
-	@cd $(CURDIR) && builds="$$(shared/.venv/bin/python -c '$(LIST_ENGINE_BUILDS)')" || exit $$?; \
+	@cd $(CURDIR) && builds="$$(shared/.venv/bin/python -I -c '$(LIST_ENGINE_BUILDS)')" || exit $$?; \
 	printf '%s\n' "$$builds" | while IFS="$$(printf '\t')" read -r dir build; do \
 		[ -n "$$dir" ] || continue; \
 		echo "    $$dir"; \

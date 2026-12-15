@@ -175,7 +175,7 @@ class TestTheWatchdogProcess:
     @staticmethod
     def _watchdog(grace_s: float) -> subprocess.Popen[bytes]:
         return subprocess.Popen(
-            [sys.executable, "-P", "-m", "lab.watchdog", str(grace_s)],
+            [sys.executable, "-I", "-m", "lab.watchdog", str(grace_s)],
             stdin=subprocess.PIPE,
             start_new_session=True,
         )
