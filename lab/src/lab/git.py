@@ -39,6 +39,17 @@ REPOSITORY_VARIABLES = (
     "GIT_PREFIX",
 )
 
+# Variables that change how git reads the paths it's given. With
+# GIT_LITERAL_PATHSPECS, git takes ":(literal)shared" as a name, so the
+# harness check's questions would match nothing, and ls-tree refuses the
+# glob and icase ones outright, failing every lookup the lab makes.
+PATHSPEC_VARIABLES = (
+    "GIT_LITERAL_PATHSPECS",
+    "GIT_GLOB_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
+)
+
 # How long one git command may take. They all take milliseconds, apart from
 # adding a worktree, which checks out every file.
 DEFAULT_TIMEOUT_S = 120.0
@@ -83,13 +94,14 @@ class NotAFileError(GitError):
 def clean_environment(drop: Iterable[str] = ()) -> dict[str, str]:
     """This process's environment, without the variables that point git elsewhere.
 
-    The lab's git commands run with it, and so do the runner, whose worktree
-    commands run from the repository root without ``-C``, and step 4's checks.
+    Nor those that change how git reads the paths it's given. The lab's git
+    commands run with it, and so do the runner, whose worktree commands run
+    from the repository root without ``-C``, and step 4's checks.
 
     Args:
         drop: More variables to leave out.
     """
-    dropped = {*REPOSITORY_VARIABLES, *drop}
+    dropped = {*REPOSITORY_VARIABLES, *PATHSPEC_VARIABLES, *drop}
     return {k: v for k, v in os.environ.items() if k not in dropped}
 
 
@@ -154,16 +166,20 @@ class Repo(Protocol):
         """Whether git has an identity to commit with."""
         ...
 
-    def changed_paths(self, old: str, new: str, paths: Sequence[str] = ()) -> list[str]:
-        """Every path that differs between two commits, or only those at or under ``paths``."""
+    def changed_paths(self, old: str, new: str) -> list[str]:
+        """Every path that differs between two commits."""
         ...
 
     def tree(self, commit: str, path: str) -> str | None:
         """A directory's tree object at a commit, or None."""
         ...
 
-    def object_at(self, commit: str, path: str) -> str | None:
-        """The tree or blob at a path in a commit, or None."""
+    def top_level(self, commit: str) -> list[tuple[str, str]]:
+        """Each entry at the root of a commit's tree: its name and its object."""
+        ...
+
+    def index_top_level(self) -> list[str]:
+        """Each name at the root of the index: the first component of every path git tracks."""
         ...
 
     def files(self, commit: str) -> list[str]:
@@ -183,11 +199,11 @@ class Repo(Protocol):
         ...
 
     def dirty(self, paths: Sequence[str]) -> list[str]:
-        """Changed or untracked files under the given paths."""
+        """Changed or untracked files at or under the given paths, each taken literally."""
         ...
 
     def unwatched(self, paths: Sequence[str]) -> list[str]:
-        """Tracked files under the given paths whose changes git status doesn't show."""
+        """Tracked files at or under the given paths whose changes git status doesn't show."""
         ...
 
     def checked_out_branches(self) -> set[str]:
@@ -218,7 +234,9 @@ class Repo(Protocol):
 def parse_status(output: str) -> list[str]:
     """Read the paths from ``git status --porcelain=v1 -z``.
 
-    A rename or a copy names two paths, and both are returned.
+    A rename or a copy names two paths, and both are returned, whether git
+    found it in the index or in the working tree, as it does for a file
+    deleted beside one added with ``--intent-to-add``.
     """
     entries = output.split("\0")
     paths: list[str] = []
@@ -230,10 +248,15 @@ def parse_status(output: str) -> list[str]:
             continue
         status, path = entry[:2], entry[3:]
         paths.append(path)
-        if status[0] in "RC" and index < len(entries):
+        if any(column in "RC" for column in status) and index < len(entries):
             paths.append(entries[index])
             index += 1
     return paths
+
+
+def _literally(paths: Sequence[str]) -> list[str]:
+    """Pathspecs that match each path as it's spelt, never as a pattern."""
+    return [f":(literal){path}" for path in paths]
 
 
 def _porcelain_lines(output: str, nul: bool) -> list[str]:
@@ -449,17 +472,24 @@ class Git:
             for name in ("GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT")
         )
 
-    def changed_paths(self, old: str, new: str, paths: Sequence[str] = ()) -> list[str]:
-        """Every path that differs between two commits, or only those at or under ``paths``.
+    def changed_paths(self, old: str, new: str) -> list[str]:
+        """Every path that differs between two commits.
 
         Renames aren't detected, so a file moved between directories names
-        both its old and its new path, each one that's at or under ``paths``
-        if they're given. A submodule counts too, whatever the user's
-        ``diff.ignoreSubmodules`` or a ``.gitmodules`` file says. A name
-        that isn't UTF-8, as a commit made on Linux can hold, comes back
-        with U+FFFD for each byte that can't be read, and every other
+        both its old and its new path. A submodule counts too, whatever the
+        user's ``diff.ignoreSubmodules`` or a ``.gitmodules`` file says. A
+        name that isn't UTF-8, as a commit made on Linux can hold, comes
+        back with U+FFFD for each byte that can't be read, and every other
         character as it is, so a check of its directories or its extension
         still holds.
+
+        Every path, rather than those a pathspec picks: git matches one byte
+        for byte, or ignoring only ASCII letters' case, so a pathspec for
+        ``shared`` misses ``Shared/__init__.py``, and the same path spelt
+        with a long s (U+017F) in place of the s, both of which a Mac checks
+        out into ``shared/``. The lab sorts the paths out itself (see
+        :func:`lab.layout.place_in`). Two commits' trees are compared, so no
+        submodule is opened, and nothing outside them can fail the diff.
         """
         output = self.run(
             "diff",
@@ -470,7 +500,6 @@ class Git:
             old,
             new,
             "--",
-            *paths,
             errors="replace",
         )
         return [path for path in output.split("\0") if path]
@@ -488,13 +517,29 @@ class Git:
             return None
         return entry[1]
 
-    def object_at(self, commit: str, path: str) -> str | None:
-        """The object at a path in a commit: a tree for a directory, a blob for a file.
+    def top_level(self, commit: str) -> list[tuple[str, str]]:
+        """Each entry at the root of a commit's tree, in git's order: its name and its object.
 
-        None if there's nothing at that path.
+        The object is a tree for a directory, a blob for a file, and a commit
+        for a submodule. A name that isn't UTF-8 comes back as
+        :meth:`changed_paths` gives one.
         """
-        entry = self._entry(commit, path)
-        return None if entry is None else entry[1]
+        output = self.run("ls-tree", "-z", commit, "--", errors="replace")
+        found: list[tuple[str, str]] = []
+        for entry in output.split("\0"):
+            if entry:
+                info, name = entry.split("\t", 1)
+                found.append((name, info.split(" ")[2]))
+        return found
+
+    def index_top_level(self) -> list[str]:
+        """Each name at the root of the index, sorted: the first component of every path git tracks.
+
+        It reads only the index, so no submodule is opened. A name that isn't
+        UTF-8 comes back as :meth:`changed_paths` gives one.
+        """
+        output = self.run("ls-files", "-z", errors="replace")
+        return sorted({path.split("/", 1)[0] for path in output.split("\0") if path})
 
     def files(self, commit: str) -> list[str]:
         """Every file in a commit, by its path from the repository root."""
@@ -548,11 +593,17 @@ class Git:
         return self.run("cat-file", "blob", obj)
 
     def dirty(self, paths: Sequence[str]) -> list[str]:
-        """Changed or untracked files under the given paths of the working tree.
+        """Changed or untracked files at or under the given paths of the working tree.
 
-        Ignored files don't count. A changed submodule does, whatever the
-        user's ``diff.ignoreSubmodules`` or a ``.gitmodules`` file says.
+        Each path is taken literally, as it's spelt, never as a pattern, and
+        no paths ask about nothing, rather than the whole tree. Ignored files
+        don't count. A changed submodule does, whatever the user's
+        ``diff.ignoreSubmodules`` or a ``.gitmodules`` file says. git names a
+        tracked file as it was committed, and an untracked one as the disk
+        has it.
         """
+        if not paths:
+            return []
         # Without optional locks, status doesn't refresh and rewrite the
         # index, which a concurrent git command of the user's might hold.
         output = self.run(
@@ -563,18 +614,21 @@ class Git:
             "--untracked-files=all",
             "--ignore-submodules=none",
             "--",
-            *paths,
+            *_literally(paths),
         )
         return parse_status(output)
 
     def unwatched(self, paths: Sequence[str]) -> list[str]:
-        """Tracked files under the given paths whose changes git status doesn't show.
+        """Tracked files at or under the given paths whose changes git status doesn't show.
 
         They're flagged ``--skip-worktree`` (which ``ls-files -v`` tags ``S``)
         or ``--assume-unchanged`` (tagged in lower case), as a local tweak to a
-        tracked file is often kept out of commits.
+        tracked file is often kept out of commits. The paths are taken as
+        :meth:`dirty` takes them.
         """
-        output = self.run("ls-files", "-v", "-z", "--", *paths)
+        if not paths:
+            return []
+        output = self.run("ls-files", "-v", "-z", "--", *_literally(paths))
         return [
             entry[2:]
             for entry in output.split("\0")

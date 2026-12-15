@@ -154,8 +154,9 @@ instead of the checkout's `uv.toml` and could build it on another Python:
 
 - a `uv.toml`, `.python-version` or `.python-versions` in
   `engines/lab-engine/`, in any letter case, as uv opens `Uv.toml` as
-  `uv.toml` where case doesn't matter, as on macOS;
-- a `pyproject.toml` there in another letter case, or one that's a symlink,
+  `uv.toml` where case doesn't matter, as on macOS, or spelt any other way a
+  Mac takes for the name (see `lab attempt`'s step 3);
+- a `pyproject.toml` there spelt another way, or one that's a symlink,
   since uv reads the file it points at;
 - a `[tool.uv]` table in its `pyproject.toml`;
 - a `.gitattributes` there that sets `working-tree-encoding`, `filter` or
@@ -203,7 +204,27 @@ step stops the attempt if it fails:
    config), `engines.json` and `uv.toml` have no uncommitted or untracked
    files, and no files flagged `--skip-worktree` or `--assume-unchanged`,
    whose changes `git status` wouldn't show. Their commit and the book's
-   SHA-256 are recorded, and they're checked again before each SPRT.
+   SHA-256 are recorded, and they're checked again before each SPRT. A path
+   committed under one of them spelt another way, such as
+   `Shared/__init__.py`, is part of the harness too: a Mac's file system
+   treats two names as one when they differ only in letter case, or only as
+   `ſhared`, with a long s, differs from `shared` under Unicode's case
+   folding, or, on HFS+, only by an invisible character such as a zero
+   width non-joiner, so it checks that file out into `shared/`. It counts on
+   Linux too, where it's a directory of its own, since the same commit can
+   be checked out on a Mac. A refusal can then name the plain path rather
+   than the committed one: APFS checks out a path committed with a long s,
+   and HFS+ one with an invisible character, under the plain name, where
+   git lists it as untracked, such as `shared/__init__.py`, and any such
+   path checked out over a tracked file shows as a change to that file.
+   `git -c core.quotePath=true ls-files` lists the committed path, with
+   each byte outside ASCII as an octal escape, which `printf` turns back
+   into the name; the lab's own messages show a name with an invisible
+   character the same way. To take it out of the harness, stop tracking
+   it, as with
+   `git --literal-pathspecs rm -r --cached -- "$(printf '\305\277hared')"`,
+   and commit that with nothing else staged. What `git status` then lists
+   under the plain name is its copy, unless you've changed those files too.
 4. **Correctness:** the `[correctness]` commands pass in `engines/lab-engine/`
    of a temporary worktree at the candidate: the engine's unit tests and its
    deep perft. A copy of the repository's `uv.toml` at the worktree's root
@@ -335,7 +356,11 @@ It ends with warnings, or `Warnings: none`:
   runs or reads, and `lab/lab.toml`, since each entry records the SHA-256 of
   the config file it ran with, that one or the one `--config` names. So a new
   harness commit that changes only those, or nothing in the harness, doesn't
-  count, as long as the repository still has both commits;
+  count, as long as the repository still has both commits. A path committed
+  under a harness path spelt another way, such as `Shared/__init__.py`, which
+  a Mac checks out into `shared/` (see `lab attempt`'s step 3), counts
+  whatever it holds, its tests and docs too. Only `tests/` and `.md` spelt as
+  they are here leave a path out, while `src/` spelt another way is `src/`;
 - random-engine changed between two anchor runs that scored games against it,
   so results against it on either side may not be comparable. Each anchor run
   builds it at its harness commit, but it isn't part of the harness, so the
@@ -345,7 +370,8 @@ It ends with warnings, or `Warnings: none`:
   or whose match against it scored no games, as when random-engine didn't
   build, has nothing against it to compare. As for the harness, its tests,
   under `engines/random-engine/tests/`, and its docs, the `.md` files outside
-  its `src/`, don't count. Nor does a harness commit missing from the
+  its `src/`, don't count, and a path under its directory spelt another way
+  counts whatever it holds. Nor does a harness commit missing from the
   repository, which the warning above counts as a harness change.
 
 ## Output and exit codes
@@ -416,7 +442,8 @@ anything (`failed`, exit 5), and one during the write lets the write finish.
 
 The lab, the runner it starts and step 4's checks all run without `GIT_DIR`
 and the other variables that would point git at another repository, as a git
-hook would set them.
+hook would set them, and without those that change how git reads the paths
+it's given, such as `GIT_LITERAL_PATHSPECS`.
 
 ## Config
 

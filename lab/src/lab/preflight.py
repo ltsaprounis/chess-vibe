@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import hashlib
 import os
-from collections.abc import Collection, Sequence
+import unicodedata
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -21,13 +22,14 @@ from lab.layout import (
     ENGINE_DIR,
     HARNESS_DIRS,
     HARNESS_FILES,
-    HARNESS_PATHS,
     LAB_MAIN,
     LAB_MAIN_BRANCH,
     RECORDED_REF,
     REJECTED_PREFIX,
     RUNNER_WORKTREES,
     UV_CONFIG,
+    fold,
+    in_harness,
 )
 from lab.ledger import LEDGER_PATH, AttemptEntry, Ledger, LedgerError
 from lab.refusal import Check, Refused
@@ -41,9 +43,35 @@ _HARNESS_SHOWN = [f"{p}/" for p in HARNESS_DIRS] + list(HARNESS_FILES)
 HARNESS_NAMES = ", ".join(_HARNESS_SHOWN[:-1]) + f" and {_HARNESS_SHOWN[-1]}"
 
 
+# What printf would read as something else in its format: the quote that
+# would end the argument, the % that starts a conversion, and the backslash
+# that starts an escape.
+_PRINTF_ESCAPES = {"'": "\\047", "%": "%%", "\\": "\\\\"}
+
+
+def _visible(path: str) -> str:
+    """A path as a message shows it, so that an invisible character in it can be seen.
+
+    Printed as it is, a name with a zero width non-joiner in it would read as
+    the name without, which HFS+ takes it for. Such a name is shown as a
+    shell gives it to git, ``"$(printf '...')"``, with each invisible format
+    character as its UTF-8 bytes in octal, as ``git ls-files`` shows them.
+    Any other name is shown as it is.
+    """
+    if all(unicodedata.category(c) != "Cf" for c in path):
+        return path
+    escaped = "".join(
+        "".join(f"\\{byte:03o}" for byte in c.encode())
+        if unicodedata.category(c) == "Cf"
+        else _PRINTF_ESCAPES.get(c, c)
+        for c in path
+    )
+    return f"\"$(printf '{escaped}')\""
+
+
 def list_paths(paths: list[str]) -> str:
-    """List paths for a message, the first few by name."""
-    shown = ", ".join(paths[:SHOWN_PATHS])
+    """List paths for a message, the first few by name, any invisible character shown."""
+    shown = ", ".join(_visible(path) for path in paths[:SHOWN_PATHS])
     rest = len(paths) - SHOWN_PATHS
     return f"{shown} and {rest} more" if rest > 0 else shown
 
@@ -240,11 +268,13 @@ def engine_uv_settings(git: Repo, commit: str) -> list[str]:
     or ``.python-version`` in the engine, or a ``[tool.uv]`` table in its
     ``pyproject.toml``, would replace the checkout's ``uv.toml`` for it, and
     could build it on another Python than the version it's played against.
-    Their names count in any letter case, as uv opens them on a filesystem
-    where case doesn't matter, such as macOS's. A symlinked ``pyproject.toml``
-    counts too: uv reads the file it points at, which the lab can't. So does
-    a ``.gitattributes`` that has git change files as it checks them out,
-    such as by re-encoding them, so uv could read another file than the lab.
+    Their names count however a Mac's file systems take them (see
+    :func:`lab.layout.fold`): in any letter case, as uv opens them where
+    case doesn't matter, such as on macOS, or with an invisible character
+    HFS+ skips. A symlinked ``pyproject.toml`` counts too: uv reads the file
+    it points at, which the lab can't. So does a ``.gitattributes`` that has
+    git change files as it checks them out, such as by re-encoding them, so
+    uv could read another file than the lab.
 
     Raises:
         ProjectFileError: If the lab can't read the engine's pyproject.toml,
@@ -254,12 +284,13 @@ def engine_uv_settings(git: Repo, commit: str) -> list[str]:
     linked = False
     for name, mode in git.entries(commit, ENGINE_DIR):
         path = f"{ENGINE_DIR}/{name}"
-        folded = name.casefold()
+        folded = fold(name)
         if folded in _ENGINE_UV_NAMES:
             found.append(path)
         elif folded == _PYPROJECT and name != _PYPROJECT:
             found.append(
-                f"{path} (which uv opens as {_PYPROJECT} where letter case doesn't matter)"
+                f"{_visible(path)} (which uv opens as {_PYPROJECT} on a Mac, where a file "
+                "system can take the two names for one)"
             )
         elif name == _PYPROJECT and mode == SYMLINK_MODE:
             found.append(f"{path} (a symlink, so uv reads the file it points at)")
@@ -271,8 +302,9 @@ def engine_uv_settings(git: Repo, commit: str) -> list[str]:
                 raise ProjectFileError(f"{path} at {commit[:12]} can't be read: {e}") from e
             if attributes:
                 found.append(
-                    f"{path} (which sets {', '.join(attributes)}, so git changes files as it "
-                    "checks them out, and uv could read other settings than the lab does)"
+                    f"{_visible(path)} (which sets {', '.join(attributes)}, so git changes "
+                    "files as it checks them out, and uv could read other settings than the "
+                    "lab does)"
                 )
     # A symlink's text is only where it points.
     tool = None if linked else _pyproject(git, commit).get("tool")
@@ -716,30 +748,67 @@ class Harness:
 
     Attributes:
         commit: The commit checked out, recorded with every entry.
-        objects: The object at each harness path at that commit: a tree for
-            a directory, a blob for a file.
+        objects: Each entry at the root of that commit that's a harness path,
+            however it spells it (see :func:`lab.layout.in_harness`): its name
+            and its object, a tree for a directory, a blob for a file.
         book_sha256: The book's SHA-256.
     """
 
     commit: str
-    objects: tuple[str | None, ...]
+    objects: tuple[tuple[str, str], ...]
     book_sha256: str
 
     def same_code(self, other: Harness) -> bool:
-        """Whether the book and every committed harness file, docs and tests too, are unchanged."""
+        """Whether the book and every committed harness file, docs and tests too, are unchanged.
+
+        A commit that adds a harness path spelt another way, such as
+        ``Shared/__init__.py``, changes the harness: a Mac checks it out
+        into ``shared/``.
+        """
         return (self.objects, self.book_sha256) == (other.objects, other.book_sha256)
 
 
+def _harness_roots(git: Repo, repo: Path, committed: Iterable[str]) -> list[str]:
+    """Every name at the repository's top that's a harness path, however it spells one.
+
+    git lists a path only under a name in HEAD's tree (``committed``), in
+    the index or on the disk, so asking it about each of these by name finds
+    every change in the harness, and nothing outside the harness, such as a
+    broken submodule elsewhere, can fail the question. A Mac checks a path
+    that spells a harness path another way out into it (see
+    :func:`lab.layout.in_harness`).
+
+    Raises:
+        Refused: If the lab can't list the repository's top-level folder.
+    """
+    try:
+        on_disk = os.listdir(repo)
+    except OSError as e:
+        raise Refused(
+            "harness",
+            f"the lab couldn't list the repository's top-level folder to find the harness: {e}",
+        ) from e
+    names = {*committed, *git.index_top_level(), *on_disk}
+    return sorted(name for name in names if in_harness(name))
+
+
 def harness_state(git: Repo, repo: Path, book: str) -> Harness:
-    """The harness must be clean, so the recorded commit describes the code that runs."""
-    dirty = git.dirty(HARNESS_PATHS)
+    """The harness must be clean, so the recorded commit describes the code that runs.
+
+    A path that spells a harness path another way is part of the harness, as
+    a Mac checks it out there (see :func:`lab.layout.in_harness`).
+    """
+    head = git.head()
+    top = [] if head is None else git.top_level(head)
+    roots = _harness_roots(git, repo, (name for name, _ in top))
+    dirty = git.dirty(roots)
     if dirty:
         raise Refused(
             "harness",
             f"the harness ({HARNESS_NAMES}) has uncommitted changes, so the commit the lab "
             f"records wouldn't be the code that ran: {list_paths(dirty)}",
         )
-    unwatched = git.unwatched(HARNESS_PATHS)
+    unwatched = git.unwatched(roots)
     if unwatched:
         raise Refused(
             "harness",
@@ -750,10 +819,9 @@ def harness_state(git: Repo, repo: Path, book: str) -> Harness:
             "`git update-index --no-skip-worktree -- <file>`, then "
             "`git update-index --no-assume-unchanged -- <file>`",
         )
-    head = git.head()
     if head is None:
         raise Refused("harness", "the repository has no commit checked out")
-    objects = tuple(git.object_at(head, path) for path in HARNESS_PATHS)
+    objects = tuple(entry for entry in top if in_harness(entry[0]))
     return Harness(head, objects, book_sha256(repo, book))
 
 

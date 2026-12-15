@@ -55,6 +55,12 @@ class TestParseStatus:
 
         assert parse_status(output) == ["shared/renamed.py", "shared/lib.py", "shared/x.py"]
 
+    def test_a_rename_in_the_working_tree_lists_both_paths(self) -> None:
+        # As git reports a file deleted beside one added with --intent-to-add.
+        output = " R shared/moved.py\0shared/lib.py\0 M shared/x.py\0"
+
+        assert parse_status(output) == ["shared/moved.py", "shared/lib.py", "shared/x.py"]
+
     def test_a_copy_lists_both_paths(self) -> None:
         assert parse_status("C  shared/copy.py\0shared/lib.py\0") == [
             "shared/copy.py",

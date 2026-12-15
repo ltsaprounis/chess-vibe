@@ -18,11 +18,13 @@ import pytest
 from lab.git import Git, GitError, NotAFileError, RefUpdate
 from lab.preflight import (
     harness_state,
+    list_paths,
     require_creatable,
     require_lockable,
 )
 from lab.refusal import Refused
 
+from tests.helpers import LONG_S, ZWNJ
 from tests.repos import commit_files, commit_on, git, init_repo
 
 pytestmark = pytest.mark.integration
@@ -195,14 +197,6 @@ class TestTreesAndPaths:
 
         assert Git(repo).changed_paths(base, candidate) == []
 
-    def test_changed_paths_limited_to_some_paths(self, repo: Path) -> None:
-        base = git(repo, "rev-parse", "HEAD").strip()
-        candidate = commit_on(repo, base, {"shared/lib.py": "y\n", "frontend/app.tsx": "x\n"})
-
-        paths = Git(repo).changed_paths(base, candidate, ["shared", "uv.toml"])
-
-        assert paths == ["shared/lib.py"]
-
     def test_changed_paths_gives_a_name_that_isnt_utf_8(self, repo: Path) -> None:
         # As a commit made on Linux can hold. Each byte that can't be read
         # becomes U+FFFD, and the rest of the path stays as it is.
@@ -260,15 +254,42 @@ class TestTreesAndPaths:
             "refs/lab/rejected/3",
         ]
 
-    def test_object_at_names_a_directory_or_a_file(self, repo: Path) -> None:
-        lab = Git(repo)
-
-        assert lab.object_at("HEAD", "shared") == git(repo, "rev-parse", "HEAD:shared").strip()
-        assert (
-            lab.object_at("HEAD", "shared/lib.py")
-            == git(repo, "rev-parse", "HEAD:shared/lib.py").strip()
+    def test_top_level_names_each_entry_at_the_root_and_its_object(
+        self, repo: Path, tmp_path: Path
+    ) -> None:
+        # Names spelt as git has them, beside the directories a Mac's file
+        # system would check them out into, one that isn't UTF-8, as a commit
+        # made on Linux can hold, with U+FFFD for the byte that can't be
+        # read, and a submodule, whose object is the commit it records.
+        base = git(repo, "rev-parse", "HEAD").strip()
+        commit = commit_on(
+            repo,
+            base,
+            {
+                "Shared/__init__.py": "a\n",
+                f"{LONG_S}hared/__init__.py": "b\n",
+                "uv.toml": "c\n",
+                os.fsdecode(b"caf\xe9.md"): "d\n",
+            },
         )
-        assert lab.object_at("HEAD", "engines/nothing") is None
+        index = {"GIT_INDEX_FILE": str(tmp_path / "index")}
+        git(repo, "read-tree", commit, env=index)
+        git(repo, "update-index", "--add", "--cacheinfo", f"160000,{base},sub", env=index)
+        tree = git(repo, "write-tree", env=index).strip()
+        commit = git(repo, "commit-tree", tree, "-p", commit, "-m", "a submodule").strip()
+
+        def object_of(name: str) -> str:
+            return git(repo, "rev-parse", f"{commit}:{name}").strip()
+
+        assert Git(repo).top_level(commit) == [
+            ("Shared", object_of("Shared")),
+            ("caf�.md", object_of(os.fsdecode(b"caf\xe9.md"))),
+            ("engines", object_of("engines")),
+            ("shared", object_of("shared")),
+            ("sub", base),
+            ("uv.toml", object_of("uv.toml")),
+            (f"{LONG_S}hared", object_of(f"{LONG_S}hared")),
+        ]
 
     def test_files_lists_every_file_in_a_commit(self, repo: Path) -> None:
         commit = commit_files(repo, {"docs/a b.md": "spaced\n", "shared/lib.py": None})
@@ -393,6 +414,208 @@ class TestDirty:
             git(repo, *shlex.split(command.replace("<file>", "shared/lib.py"))[1:])
 
         assert Git(repo).unwatched(["shared"]) == []
+
+    def test_paths_are_names_not_patterns(self, repo: Path) -> None:
+        (repo / "shared/lib.py").write_text("edited\n")
+        git(repo, "update-index", "--assume-unchanged", "engines/lab-engine/engine.py")
+        lab = Git(repo)
+
+        assert lab.dirty(["s*"]) == []
+        assert lab.dirty(["shared"]) == ["shared/lib.py"]
+        assert lab.unwatched(["e*"]) == []
+        assert lab.unwatched(["engines"]) == ["engines/lab-engine/engine.py"]
+
+    def test_no_paths_ask_about_nothing(self, repo: Path) -> None:
+        # Not the whole tree, as git status with no paths would.
+        (repo / "shared/lib.py").write_text("edited\n")
+        git(repo, "update-index", "--assume-unchanged", "engines/lab-engine/engine.py")
+
+        assert Git(repo).dirty([]) == []
+        assert Git(repo).unwatched([]) == []
+
+    def test_untracked_files_count_whatever_the_settings(self, repo: Path) -> None:
+        git(repo, "config", "status.showUntrackedFiles", "no")
+        (repo / "shared/new.py").write_text("new\n")
+
+        assert Git(repo).dirty(["shared"]) == ["shared/new.py"]
+
+    def test_a_rename_in_the_working_tree_lists_both_paths(self, repo: Path) -> None:
+        # A file moved, and its new path added with --intent-to-add.
+        (repo / "shared/lib.py").rename(repo / "shared/moved.py")
+        git(repo, "add", "--intent-to-add", "--", "shared/moved.py")
+
+        assert sorted(Git(repo).dirty(["shared"])) == ["shared/lib.py", "shared/moved.py"]
+
+    def test_index_top_level_names_the_root_of_each_path_git_tracks(self, repo: Path) -> None:
+        # Added to the index only, and one name that isn't UTF-8, as a commit
+        # made on Linux can hold, with U+FFFD for the byte that can't be read.
+        blob = git(repo, "hash-object", "-w", "--stdin", stdin="x\n").strip()
+        for name in ("Shared/new.py", os.fsdecode(b"caf\xe9.md")):
+            git(repo, "update-index", "--add", "--cacheinfo", f"100644,{blob},{name}")
+
+        assert Git(repo).index_top_level() == ["Shared", "caf\ufffd.md", "engines", "shared"]
+
+
+class TestHarnessSpeltAnotherWay:
+    """The harness's checks on a file committed under a harness path spelt another way.
+
+    Each is committed with git's plumbing, as any machine can commit it, then
+    checked out. A Mac's file system puts it in the harness directory, and
+    one where letter case matters keeps it apart, but git names it as it was
+    committed either way.
+    """
+
+    @pytest.mark.parametrize(
+        ("name", "shown"),
+        [
+            ("Shared/__init__.py", "Shared/__init__.py"),
+            (f"{LONG_S}hared/__init__.py", f"{LONG_S}hared/__init__.py"),
+            (f"sha{ZWNJ}red/__init__.py", "\"$(printf 'sha\\342\\200\\214red/__init__.py')\""),
+        ],
+    )
+    def test_an_uncommitted_change(self, repo: Path, name: str, shown: str) -> None:
+        base = git(repo, "rev-parse", "HEAD").strip()
+        git(repo, "reset", "-q", "--hard", commit_on(repo, base, {name: "print('ran')\n"}))
+        (repo / name).write_text("print('edited')\n")
+
+        with pytest.raises(Refused) as refused:
+            harness_state(Git(repo), repo, "book.epd")
+
+        assert refused.value.check == "harness"
+        assert shown in refused.value.message
+
+    def test_the_advice_clears_a_flag_on_a_name_with_an_invisible_character(
+        self, repo: Path
+    ) -> None:
+        # Run in a shell as the refusal gives them, with the name as it's
+        # listed, its commands clear both flags.
+        name = f"sha{ZWNJ}red/__init__.py"
+        base = git(repo, "rev-parse", "HEAD").strip()
+        git(repo, "reset", "-q", "--hard", commit_on(repo, base, {name: "x\n"}))
+        git(repo, "update-index", "--skip-worktree", "--", name)
+        git(repo, "update-index", "--assume-unchanged", "--", name)
+        with pytest.raises(Refused) as refused:
+            harness_state(Git(repo), repo, "book.epd")
+        message = refused.value.message
+        listed = message.split("the code that ran: ", 1)[1].split(". Clear the flags", 1)[0]
+        commands = re.findall(r"`(git [^`]*)`", message)
+
+        assert ZWNJ not in message
+        assert commands
+        for command in commands:
+            subprocess.run(["sh", "-c", command.replace("<file>", listed)], cwd=repo, check=True)
+
+        assert Git(repo).unwatched([f"sha{ZWNJ}red"]) == []
+
+    @pytest.mark.parametrize("shell", ["/bin/sh", "/bin/bash", "/bin/zsh"])
+    def test_a_name_listed_as_printf_gives_a_shell_the_name(self, shell: str) -> None:
+        # The characters printf would read otherwise, a quote, %, and a
+        # backslash, come back too.
+        if not Path(shell).exists():
+            pytest.skip(f"no {shell} here")
+        name = f"sha{ZWNJ}red/a'b%c\\d"
+
+        printed = subprocess.run(
+            [shell, "-c", f"printf %s {list_paths([name])}"], capture_output=True, check=True
+        )
+
+        assert printed.stdout == name.encode()
+
+    def test_a_file_whose_changes_git_status_hides(self, repo: Path) -> None:
+        base = git(repo, "rev-parse", "HEAD").strip()
+        git(repo, "reset", "-q", "--hard", commit_on(repo, base, {"Shared/__init__.py": "x\n"}))
+        git(repo, "update-index", "--skip-worktree", "Shared/__init__.py")
+
+        with pytest.raises(Refused) as refused:
+            harness_state(Git(repo), repo, "book.epd")
+
+        assert "--skip-worktree" in refused.value.message
+        assert "Shared/__init__.py" in refused.value.message
+
+    def test_a_commit_that_adds_one(self, repo: Path, tmp_path: Path) -> None:
+        # As between two runs of one command.
+        book = tmp_path / "book.epd"
+        book.write_text("book\n")
+        lab = Git(repo)
+        before = harness_state(lab, repo, str(book))
+        base = git(repo, "rev-parse", "HEAD").strip()
+        git(repo, "reset", "-q", "--hard", commit_on(repo, base, {"Shared/__init__.py": "x\n"}))
+
+        assert not harness_state(lab, repo, str(book)).same_code(before)
+
+    def test_one_deleted_from_the_index_and_the_disk(self, repo: Path) -> None:
+        # Only HEAD still has it, so the commit the lab records isn't the code
+        # that would run.
+        base = git(repo, "rev-parse", "HEAD").strip()
+        git(repo, "reset", "-q", "--hard", commit_on(repo, base, {"Shared/__init__.py": "x\n"}))
+        git(repo, "rm", "-q", "--", "Shared/__init__.py")
+
+        with pytest.raises(Refused) as refused:
+            harness_state(Git(repo), repo, "book.epd")
+
+        assert "Shared/__init__.py" in refused.value.message
+
+    def test_one_only_in_the_index(self, repo: Path) -> None:
+        blob = git(repo, "hash-object", "-w", "--stdin", stdin="x\n").strip()
+        git(repo, "update-index", "--add", "--cacheinfo", f"100644,{blob},Shared/new.py")
+
+        with pytest.raises(Refused) as refused:
+            harness_state(Git(repo), repo, "book.epd")
+
+        assert "Shared/new.py" in refused.value.message
+
+    def test_one_only_on_the_disk(self, repo: Path) -> None:
+        # Nothing here is called uv.toml, so a Mac opens this one as uv.toml.
+        (repo / "UV.toml").write_text('python-preference = "only-managed"\n')
+
+        with pytest.raises(Refused) as refused:
+            harness_state(Git(repo), repo, "book.epd")
+
+        assert "UV.toml" in refused.value.message
+
+    def test_a_harness_file_moved_out_beside_a_copy_added_with_intent_to_add(
+        self, repo: Path
+    ) -> None:
+        # Asked about the whole tree, git would report the pair as a rename in
+        # the working tree, from shared/lib.py to the copy.
+        (repo / "shared/lib.py").rename(repo / "lib.py.bak")
+        git(repo, "add", "--intent-to-add", "--", "lib.py.bak")
+
+        with pytest.raises(Refused) as refused:
+            harness_state(Git(repo), repo, "book.epd")
+
+        assert "shared/lib.py" in refused.value.message
+
+    def test_a_broken_submodule_outside_the_harness(self, repo: Path, tmp_path: Path) -> None:
+        # Its git directory is gone, which fails git status over the whole tree.
+        book = tmp_path / "book.epd"
+        book.write_text("book\n")
+        head = git(repo, "rev-parse", "HEAD").strip()
+        git(repo, "update-index", "--add", "--cacheinfo", f"160000,{head},engines/external/sub")
+        commit_files(repo, {}, "add a submodule")
+        sub = repo / "engines/external/sub"
+        sub.mkdir(parents=True)
+        (sub / ".git").write_text("gitdir: ../../../.git/modules/missing\n")
+
+        assert (
+            harness_state(Git(repo), repo, str(book)).commit
+            == git(repo, "rev-parse", "HEAD").strip()
+        )
+
+    def test_a_name_that_isnt_utf_8_outside_the_harness(self, repo: Path, tmp_path: Path) -> None:
+        # As a commit made on Linux can hold.
+        book = tmp_path / "book.epd"
+        book.write_text("book\n")
+        blob = git(repo, "hash-object", "-w", "--stdin", stdin="x\n").strip()
+        name = os.fsdecode(b"frontend/caf\xe9.tsx")
+        git(repo, "update-index", "--add", "--cacheinfo", f"100644,{blob},{name}")
+        commit_files(repo, {}, "add it")
+        git(repo, "rm", "-q", "--cached", "--", name)
+
+        assert (
+            harness_state(Git(repo), repo, str(book)).commit
+            == git(repo, "rev-parse", "HEAD").strip()
+        )
 
 
 class TestLeavesTheIndexAlone:
@@ -612,6 +835,29 @@ class TestEnvironment:
 
         assert lab.read_file("HEAD", "shared/lib.py") == "x\n"
         assert lab.toplevel() == repo.resolve()
+
+    @pytest.mark.parametrize(
+        "variable",
+        [
+            "GIT_LITERAL_PATHSPECS",
+            "GIT_GLOB_PATHSPECS",
+            "GIT_NOGLOB_PATHSPECS",
+            "GIT_ICASE_PATHSPECS",
+        ],
+    )
+    def test_ignores_the_users_pathspec_settings(
+        self, repo: Path, monkeypatch: pytest.MonkeyPatch, variable: str
+    ) -> None:
+        # Each changes how git reads the paths it's given: with
+        # GIT_LITERAL_PATHSPECS, :(literal)shared is a name, which matches
+        # nothing, and ls-tree refuses the glob and icase ones outright.
+        engine = git(repo, "rev-parse", "HEAD:engines/lab-engine").strip()
+        (repo / "shared/lib.py").write_text("edited\n")
+        monkeypatch.setenv(variable, "1")
+        lab = Git(repo)
+
+        assert lab.dirty(["shared"]) == ["shared/lib.py"]
+        assert lab.tree("HEAD", "engines/lab-engine") == engine
 
     def test_a_failure_names_the_command(self, repo: Path) -> None:
         with pytest.raises(GitError, match="git cat-file"):

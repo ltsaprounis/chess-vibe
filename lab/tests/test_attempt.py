@@ -29,6 +29,7 @@ from tests.doubles import (
 )
 from tests.entries import attempt as attempt_entry
 from tests.fake_repo import FakeRepo
+from tests.helpers import LONG_S, ZWNJ
 from tests.history import record_attempt
 
 pytestmark = pytest.mark.asyncio
@@ -873,6 +874,25 @@ class TestScope:
                 id="pin-with-a-long-s",
             ),
             pytest.param(
+                # HFS+ skips the zero width non-joiner, so it opens this as uv.toml.
+                {"uv\u200c.toml": ""},
+                # Shown as a shell can give it to git, as printed it would read as uv.toml.
+                "\"$(printf 'engines/lab-engine/uv\\342\\200\\214.toml')\"",
+                id="uv.toml-with-a-character-hfs-plus-skips",
+            ),
+            pytest.param(
+                {"pyproject.toml": None, "pyproject\u200c.toml": PYPROJECT + "\n[tool.uv]\n"},
+                "\"$(printf 'engines/lab-engine/pyproject\\342\\200\\214.toml')\" "
+                "(which uv opens as pyproject.toml",
+                id="pyproject.toml-with-a-character-hfs-plus-skips",
+            ),
+            pytest.param(
+                {".git\u200cattributes": "*.toml filter=lfs\n"},
+                "\"$(printf 'engines/lab-engine/.git\\342\\200\\214attributes')\" "
+                "(which sets filter",
+                id="gitattributes-with-a-character-hfs-plus-skips",
+            ),
+            pytest.param(
                 {"pyproject.toml": None, "PyProject.toml": PYPROJECT + "\n[tool.uv]\n"},
                 "engines/lab-engine/PyProject.toml (which uv opens as pyproject.toml",
                 id="pyproject.toml-in-another-case",
@@ -1120,8 +1140,48 @@ class TestHarness:
 
         _assert_refused(world, await _attempt(world), "harness", path)
 
+    # Committed spelling a harness path another way, a file a Mac's file
+    # system checks out into the harness is part of it.
     @pytest.mark.parametrize(
-        "path", ["lab/README.md", "shared/tests/test_lib.py", "sprt-runner/src/sprt_runner/sprt.py"]
+        "path",
+        [
+            "Shared/__init__.py",
+            f"{LONG_S}hared/__init__.py",
+            "Engines.json",
+        ],
+    )
+    async def test_a_harness_path_spelt_another_way(self, tmp_path: Path, path: str) -> None:
+        world = make_world(tmp_path)
+        world.git.dirty_paths = [path, "frontend/app.tsx"]
+
+        outcome = await _attempt(world)
+
+        _assert_refused(world, outcome, "harness", path)
+        assert "frontend" not in outcome.message
+
+    async def test_one_spelt_with_an_invisible_character_is_shown(self, tmp_path: Path) -> None:
+        # HFS+ checks it out into shared/, and printed as it is, it would read
+        # as shared/__init__.py.
+        world = make_world(tmp_path)
+        world.git.dirty_paths = [f"sha{ZWNJ}red/__init__.py"]
+
+        outcome = await _attempt(world)
+
+        _assert_refused(
+            world, outcome, "harness", "\"$(printf 'sha\\342\\200\\214red/__init__.py')\""
+        )
+        assert ZWNJ not in outcome.message
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "lab/README.md",
+            "shared/tests/test_lib.py",
+            "sprt-runner/src/sprt_runner/sprt.py",
+            "Shared/__init__.py",
+            f"{LONG_S}hared/__init__.py",
+            "Engines.json",
+        ],
     )
     async def test_any_harness_file_git_status_hides(self, tmp_path: Path, path: str) -> None:
         world = make_world(tmp_path)
@@ -1458,6 +1518,10 @@ class TestFailed:
             # check covers everything in the harness, docs and tests included.
             "lab/README.md",
             "shared/tests/test_lib.py",
+            # And what a Mac's file system checks out into it, spelt another way.
+            "Shared/__init__.py",
+            f"{LONG_S}hared/__init__.py",
+            "Engines.json",
         ],
     )
     async def test_a_committed_harness_change_between_the_sprts(

@@ -2,18 +2,20 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from pathlib import Path
 
 import pytest
-from lab.git import GitError
-from lab.layout import ENGINE_DIR, LAB_MAIN
+from lab.git import Git, GitError, RefUpdate, Repo
+from lab.layout import ENGINE_DIR, LAB_MAIN, RECORDED_REF
 from lab.ledger import LEDGER_PATH, AnchorEntry, AttemptEntry, Ledger
 from lab.refusal import Refused
 from lab.report import render_report, report_text
 
 from tests.entries import anchor, attempt, match, stage
 from tests.fake_repo import FakeRepo
+from tests.helpers import LONG_S, ZWNJ
 from tests.history import record_anchor, record_attempt
+from tests.repos import commit_files, commit_on, init_repo
 
 TIP = "a" * 40
 
@@ -279,7 +281,7 @@ def _record(git: FakeRepo, *entries: AttemptEntry | AnchorEntry) -> None:
             record_anchor(git, entry)
 
 
-def _warnings(git: FakeRepo) -> list[str]:
+def _warnings(git: Repo) -> list[str]:
     section = report_text(git).split("\n\n")[-1]
     if section == "Warnings: none\n":
         return []
@@ -639,6 +641,26 @@ class TestWarnings:
             "sprt-runner/lab.toml",
             # A name that isn't UTF-8, as git gives it.
             "lab/src/lab/caf�.py",
+            # Committed spelling a harness path another way, which a Mac's
+            # file system checks out into it: whatever it holds counts, tests
+            # and docs too, as shared/__init__.py would.
+            "Shared/__init__.py",
+            f"{LONG_S}hared/__init__.py",
+            "Sprt-Runner/src/sprt_runner/sprt.py",
+            "LAB/src/lab/verdict.py",
+            "Engines.json",
+            f"engine{LONG_S}.json",
+            "UV.toml",
+            "Shared/tests/test_lib.py",
+            "Shared/README.md",
+            "Lab/lab.toml",
+            f"sha{ZWNJ}red/__init__.py",
+            # Under a harness directory, src/ spelt another way is src/, but
+            # only tests/ and .md spelt as they are leave a path out.
+            "shared/SRC/shared/notes.md",
+            f"shared/{LONG_S}rc/shared/notes.md",
+            "shared/Tests/test_lib.py",
+            "shared/README.MD",
         ],
     )
     def test_a_harness_change_between_entries(self, path: str) -> None:
@@ -649,7 +671,14 @@ class TestWarnings:
         assert _warnings(git) == [f"The harness changed between entry 1 and entry 2{JUDGED}"]
 
     @pytest.mark.parametrize(
-        "path", [*DOCS_AND_TESTS, "lab/CALIBRATION.md", "lab/docs/notes.md", "lab/caf�.md"]
+        "path",
+        [
+            *DOCS_AND_TESTS,
+            "lab/CALIBRATION.md",
+            "lab/docs/notes.md",
+            "shared/srcs/notes.md",
+            "lab/caf�.md",
+        ],
     )
     def test_a_change_to_docs_or_tests_alone_is_not_a_harness_change(self, path: str) -> None:
         # No command runs or reads them, so results on either side were judged the same way.
@@ -677,10 +706,10 @@ class TestWarnings:
         _record(git, attempt(1, harness=head), attempt(2, harness=later))
         real = git.changed_paths
 
-        def diff_fails(old: str, new: str, paths: Sequence[str] = ()) -> list[str]:
+        def diff_fails(old: str, new: str) -> list[str]:
             if (old, new) == (head, later):
                 raise GitError("git diff failed (128): fatal: unable to read tree")
-            return real(old, new, paths)
+            return real(old, new)
 
         git.changed_paths = diff_fails  # type: ignore[method-assign]
 
@@ -770,6 +799,15 @@ class TestWarnings:
             # Anything else counts too, as for the harness.
             "engines/random-engine/.python-version",
             "engines/random-engine/tests.py",
+            # And as for the harness, spelt another way.
+            "Engines/random-engine/src/random_engine/engine.py",
+            "engines/Random-Engine/src/random_engine/engine.py",
+            f"engine{LONG_S}/random-engine/src/random_engine/engine.py",
+            "Engines/random-engine/tests/test_engine.py",
+            "engines/Random-Engine/README.md",
+            "engines/random-engine/SRC/random_engine/notes.md",
+            "engines/random-engine/Tests/test_engine.py",
+            "engines/random-engine/README.MD",
         ],
     )
     def test_random_engine_changing_between_anchor_runs(self, path: str) -> None:
@@ -954,21 +992,109 @@ class TestWarnings:
         assert _warnings(git) == [f"The harness changed between entry 1 and entry 2{JUDGED}"]
 
     def test_a_git_failure_comparing_random_engines_isnt_taken_for_a_change(self) -> None:
-        # The warning would be false if nothing that counts had changed.
+        # The warning would be false if nothing that counts had changed. The
+        # attempt between the anchor runs leaves the harness check comparing
+        # other pairs of commits.
         git, head, _ = _lab_repo()
-        later = git.add_commit({"engines/random-engine/README.md": "changed\n"}, [head])
-        _record(git, anchor(1, harness=head), anchor(2, harness=later, milestone=None))
+        middle = git.add_commit({"frontend/app.tsx": "changed\n"}, [head])
+        later = git.add_commit({"engines/random-engine/README.md": "changed\n"}, [middle])
+        _record(
+            git,
+            anchor(1, harness=head),
+            attempt(2, harness=middle),
+            anchor(3, harness=later, milestone=None),
+        )
         real = git.changed_paths
 
-        def diff_fails(old: str, new: str, paths: Sequence[str] = ()) -> list[str]:
-            if "engines/random-engine" in paths:
+        def diff_fails(old: str, new: str) -> list[str]:
+            if (old, new) == (head, later):
                 raise GitError("git diff failed (128): fatal: unable to read tree")
-            return real(old, new, paths)
+            return real(old, new)
 
         git.changed_paths = diff_fails  # type: ignore[method-assign]
 
         with pytest.raises(GitError):
             report_text(git)
+
+
+def _real_lab_repo(tmp_path: Path) -> tuple[Path, str]:
+    """A repository holding the engines and the harness, and lab/main as ``lab init`` starts it.
+
+    Returns its top-level directory, checked out on main, and main's commit.
+    """
+    root = init_repo(tmp_path / "repo")
+    main = commit_files(
+        root,
+        {
+            f"{ENGINE_DIR}/engine.py": "v1\n",
+            "shared/src/shared/lib.py": "lib\n",
+            "engines.json": "[]\n",
+            RANDOM_ENGINE_SOURCE: "random\n",
+        },
+        "main",
+    )
+    lab = Git(root)
+    start = lab.commit_subtree(main, ENGINE_DIR, "start lab/main")
+    lab.update_refs(
+        [RefUpdate(LAB_MAIN, start, None), RefUpdate(RECORDED_REF, start, None)], "lab init"
+    )
+    return root, main
+
+
+def _record_anchor_runs(root: Path, *harnesses: str) -> None:
+    """Record an anchor run of lab/main's tip at each harness commit in turn, as the lab would."""
+    lab = Git(root)
+    for harness in harnesses:
+        tip = lab.ref(LAB_MAIN)
+        assert tip is not None
+        ledger = Ledger.parse(lab.read_file(tip, LEDGER_PATH) or "")
+        entry = anchor(
+            ledger.next_id(),
+            milestone=None,
+            harness=harness,
+            version=tip,
+            engine_tree=lab.tree(tip, ENGINE_DIR),
+        )
+        record = lab.commit_file(tip, LEDGER_PATH, ledger.append(entry), "record it")
+        lab.update_refs(
+            [RefUpdate(LAB_MAIN, record, tip), RefUpdate(RECORDED_REF, record, tip)], "lab: record"
+        )
+
+
+@pytest.mark.integration
+class TestPathsSpeltAnotherWayInARealRepository:
+    """The report on commits made with git's plumbing, as any machine can make them.
+
+    A Mac's file system checks each path out into the harness, or into
+    random-engine, but these tests don't depend on how the disk they run on
+    folds names.
+    """
+
+    @pytest.mark.parametrize(
+        "path", ["Shared/__init__.py", f"{LONG_S}hared/__init__.py", "Engines.json"]
+    )
+    def test_the_harness(self, tmp_path: Path, path: str) -> None:
+        root, main = _real_lab_repo(tmp_path)
+        later = commit_on(root, main, {path: "print('shadow')\n"})
+        _record_anchor_runs(root, main, later)
+
+        assert _warnings(Git(root)) == [f"The harness changed between entry 1 and entry 2{JUDGED}"]
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "Engines/random-engine/src/random_engine/engine.py",
+            f"engine{LONG_S}/random-engine/src/random_engine/engine.py",
+        ],
+    )
+    def test_random_engine(self, tmp_path: Path, path: str) -> None:
+        root, main = _real_lab_repo(tmp_path)
+        later = commit_on(root, main, {path: "changed\n"})
+        _record_anchor_runs(root, main, later)
+
+        assert _warnings(Git(root)) == [
+            f"random-engine changed between anchor run 1 and anchor run 2{NOT_COMPARABLE}"
+        ]
 
 
 class TestReportText:

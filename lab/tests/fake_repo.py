@@ -16,7 +16,7 @@ from lab.git import GitError, NotAFileError, RefUpdate
 
 
 def _under(found: Sequence[str], paths: Sequence[str]) -> list[str]:
-    """The paths in ``found`` at or below any of ``paths``."""
+    """The paths in ``found`` at or below any of ``paths``, each taken literally, as git does."""
     return [p for p in found if any(p == x or p.startswith(f"{x}/") for x in paths)]
 
 
@@ -93,10 +93,9 @@ class FakeRepo:
     def can_commit(self) -> bool:
         return self.identity
 
-    def changed_paths(self, old: str, new: str, paths: Sequence[str] = ()) -> list[str]:
+    def changed_paths(self, old: str, new: str) -> list[str]:
         before, after = self._get(old).files, self._get(new).files
-        changed = sorted(p for p in before.keys() | after.keys() if before.get(p) != after.get(p))
-        return _under(changed, paths) if paths else changed
+        return sorted(p for p in before.keys() | after.keys() if before.get(p) != after.get(p))
 
     def tree(self, commit: str, path: str) -> str | None:
         prefix = f"{path}/"
@@ -105,11 +104,15 @@ class FakeRepo:
             return None
         return hashlib.sha1(repr(inside).encode()).hexdigest()
 
-    def object_at(self, commit: str, path: str) -> str | None:
+    def top_level(self, commit: str) -> list[tuple[str, str]]:
         files = self._get(commit).files
-        if path in files:
-            return hashlib.sha1(f"blob {files[path]}".encode()).hexdigest()
-        return self.tree(commit, path)
+        found: list[tuple[str, str]] = []
+        for name in sorted({path.split("/", 1)[0] for path in files}):
+            if name in files:
+                found.append((name, hashlib.sha1(f"blob {files[name]}".encode()).hexdigest()))
+            else:
+                found.append((name, self.tree(commit, name) or ""))
+        return found
 
     def entries(self, commit: str, path: str) -> list[tuple[str, str]]:
         prefix = f"{path}/"
@@ -163,6 +166,16 @@ class FakeRepo:
 
     def unwatched(self, paths: Sequence[str]) -> list[str]:
         return _under(self.unwatched_paths, paths)
+
+    def index_top_level(self) -> list[str]:
+        """The names of every path git could list, as the fake keeps no index of its own.
+
+        git status and ls-files list a path only under a name in the index,
+        in HEAD's tree or on the disk, and the fake's lists stand for all three.
+        """
+        head = [] if self.head_commit is None else list(self._get(self.head_commit).files)
+        found = (*head, *self.dirty_paths, *self.unwatched_paths)
+        return sorted({path.split("/", 1)[0] for path in found})
 
     def checked_out_branches(self) -> set[str]:
         return set(self.checked_out)
