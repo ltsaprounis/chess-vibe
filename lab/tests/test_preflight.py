@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -23,6 +24,36 @@ def test_a_top_level_the_lab_cannot_list(tmp_path: Path) -> None:
 
     assert refused.value.check == "harness"
     assert "missing" in refused.value.message
+
+
+def test_a_harness_file_on_the_disk(tmp_path: Path) -> None:
+    # engines.json is a harness path with no src/ to look for.
+    git = FakeRepo()
+    git.head_commit = git.add_commit({"shared/lib.py": "x\n", "engines.json": "[]\n"})
+    (tmp_path / "shared").mkdir()
+    (tmp_path / "engines.json").write_text("[]\n")
+    (tmp_path / "book.epd").write_text("x\n")
+
+    assert harness_state(git, tmp_path, "book.epd").commit == git.head_commit
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can list any directory")
+def test_a_harness_directory_the_lab_cannot_list(tmp_path: Path) -> None:
+    # It can't tell what git ignores under its src/ there either.
+    git = FakeRepo()
+    git.head_commit = git.add_commit({"shared/lib.py": "x\n"})
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0)
+
+    try:
+        with pytest.raises(Refused) as refused:
+            harness_state(git, tmp_path, "book.epd")
+    finally:
+        shared.chmod(0o700)
+
+    assert refused.value.check == "harness"
+    assert "couldn't list shared" in refused.value.message
 
 
 def test_paths_are_listed_as_they_are() -> None:

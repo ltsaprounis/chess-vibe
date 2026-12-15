@@ -510,6 +510,122 @@ class TestDirty:
         assert Git(repo).index_top_level() == ["Shared", "caf\ufffd.md", "engines", "shared"]
 
 
+class TestIgnored:
+    """Untracked files git ignores, as the disk has them, which git status leaves out."""
+
+    @staticmethod
+    def _ignore(repo: Path, *patterns: str) -> None:
+        (repo / ".gitignore").write_text("".join(f"{pattern}\n" for pattern in patterns))
+
+    @staticmethod
+    def _write(repo: Path, *paths: str) -> None:
+        for path in paths:
+            (repo / path).parent.mkdir(parents=True, exist_ok=True)
+            (repo / path).write_text("x\n")
+
+    def test_lists_the_ones_under_the_paths_only(self, repo: Path) -> None:
+        self._ignore(repo, "*.so")
+        self._write(
+            repo,
+            "shared/lib.cpython-313-darwin.so",
+            "engines/lab-engine/engine.so",
+            # Untracked but not ignored: git status shows it.
+            "shared/new.py",
+        )
+        lab = Git(repo)
+
+        assert lab.ignored(["shared", "sprt-runner"]) == ["shared/lib.cpython-313-darwin.so"]
+        assert lab.dirty(["shared"]) == ["shared/new.py"]
+
+    def test_every_ignore_rule_git_follows_counts(self, repo: Path, tmp_path: Path) -> None:
+        # .gitignore, the repository's own exclude file and the user's global one.
+        self._ignore(repo, "*.so")
+        exclude = repo / ".git" / "info" / "exclude"
+        exclude.parent.mkdir(exist_ok=True)
+        exclude.write_text("*.pyc\n")
+        everywhere = tmp_path / "excludes"
+        everywhere.write_text("*.pyd\n")
+        git(repo, "config", "core.excludesFile", str(everywhere))
+        self._write(repo, "shared/a.so", "shared/b.pyc", "shared/c.pyd")
+
+        assert sorted(Git(repo).ignored(["shared"])) == [
+            "shared/a.so",
+            "shared/b.pyc",
+            "shared/c.pyd",
+        ]
+
+    def test_names_each_file_in_an_ignored_directory(self, repo: Path) -> None:
+        # Not the directory alone, whose name doesn't say what's in it.
+        self._ignore(repo, "__pycache__/", "build/")
+        self._write(repo, "shared/__pycache__/lib.cpython-313.pyc", "shared/build/lib.so")
+
+        assert sorted(Git(repo).ignored(["shared"])) == [
+            "shared/__pycache__/lib.cpython-313.pyc",
+            "shared/build/lib.so",
+        ]
+
+    def test_names_whole_a_folder_git_does_not_look_inside(
+        self, repo: Path, tmp_path: Path
+    ) -> None:
+        # Another repository's, a worktree's, and a link to a folder.
+        self._ignore(repo, "nested/", "worktree/", "link")
+        init_repo(repo / "shared" / "nested")
+        self._write(repo, "shared/nested/__init__.py")
+        git(repo, "worktree", "add", "-q", "--detach", str(repo / "shared" / "worktree"))
+        (tmp_path / "elsewhere").mkdir()
+        (repo / "shared" / "link").symlink_to(tmp_path / "elsewhere")
+
+        lab = Git(repo)
+
+        assert sorted(lab.ignored(["shared"])) == [
+            "shared/link",
+            "shared/nested/",
+            "shared/worktree/",
+        ]
+        assert lab.dirty(["shared"]) == []
+
+    def test_a_tracked_file_is_not_one_though_a_rule_matches_it(self, repo: Path) -> None:
+        self._write(repo, "shared/vendored.so")
+        git(repo, "add", "shared/vendored.so")
+        git(repo, "commit", "-q", "-m", "vendor it")
+        self._ignore(repo, "*.so")
+
+        assert Git(repo).ignored(["shared"]) == []
+
+    def test_paths_are_names_not_patterns(self, repo: Path) -> None:
+        self._ignore(repo, "*.so")
+        self._write(repo, "shared/lib.so")
+
+        assert Git(repo).ignored(["s*"]) == []
+        assert Git(repo).ignored(["shared"]) == ["shared/lib.so"]
+
+    def test_no_paths_ask_about_nothing(self, repo: Path) -> None:
+        # Not the whole tree, as git ls-files with no paths would.
+        self._ignore(repo, "*.so")
+        self._write(repo, "shared/lib.so")
+
+        assert Git(repo).ignored([]) == []
+
+
+def test_a_repository_hidden_in_a_harness_package_is_refused(repo: Path) -> None:
+    # Committed, shared/src/shared/uci_client.py: Python would import the
+    # hidden folder's package in its place, and git status shows nothing.
+    commit_files(repo, {"shared/src/shared/uci_client.py": "x\n"}, "a module")
+    (repo / ".git" / "info").mkdir(exist_ok=True)
+    (repo / ".git" / "info" / "exclude").write_text("uci_client/\n")
+    hidden = init_repo(repo / "shared" / "src" / "shared" / "uci_client")
+    (hidden / "__init__.py").write_text("x\n")
+    (repo / "book.epd").write_text("x\n")
+    commit_files(repo, {"book.epd": "x\n"}, "a book")
+    assert Git(repo).dirty(["shared"]) == []
+
+    with pytest.raises(Refused) as refused:
+        harness_state(Git(repo), repo, "book.epd")
+
+    assert refused.value.check == "harness"
+    assert "shared/src/shared/uci_client/" in refused.value.message
+
+
 class TestHarnessSpeltAnotherWay:
     """The harness's checks on a file committed under a harness path spelt another way.
 

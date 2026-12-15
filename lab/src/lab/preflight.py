@@ -7,8 +7,12 @@ without guessing.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import importlib.machinery
+import importlib.util
 import os
+import sys
 import unicodedata
 from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass
@@ -27,6 +31,7 @@ from lab.layout import (
     RECORDED_REF,
     REJECTED_PREFIX,
     RUNNER_WORKTREES,
+    SOURCE_DIR,
     UV_CONFIG,
     fold,
     in_harness,
@@ -42,6 +47,19 @@ SHOWN_PATHS = 5
 _HARNESS_SHOWN = [f"{p}/" for p in HARNESS_DIRS] + list(HARNESS_FILES)
 HARNESS_NAMES = ", ".join(_HARNESS_SHOWN[:-1]) + f" and {_HARNESS_SHOWN[-1]}"
 
+
+# How Python names the files it imports from a folder, source, bytecode and
+# extension modules, and a module's cache in __pycache__: by the lab's Python
+# version, which `make setup` gives the runner's virtualenv too. Another
+# version there would read names these leave out.
+_IMPORTED_SUFFIXES = tuple(importlib.machinery.all_suffixes())
+_CACHE_SUFFIX = f".{sys.implementation.cache_tag}.pyc"
+
+# A .pyc's 16-byte header starts with its Python's magic number, then its
+# flags. These flags mark one kept by its source's hash that Python runs
+# without checking that hash.
+_PYC_HEADER_BYTES = 16
+_PYC_UNCHECKED_HASH = 0b01
 
 # What printf would read as something else in its format: the quote that
 # would end the argument, the % that starts a conversion, and the backslash
@@ -792,6 +810,138 @@ def _harness_roots(git: Repo, repo: Path, committed: Iterable[str]) -> list[str]
     return sorted(name for name in names if in_harness(name))
 
 
+def _harness_sources(repo: Path, roots: Iterable[str]) -> list[str]:
+    """Every src/ in a harness directory on the disk, however it's spelt.
+
+    The runner's and the lab's virtualenvs put each one on Python's import
+    path, and a Mac opens it under another spelling too (see
+    :func:`lab.layout.fold`).
+
+    Args:
+        repo: The repository.
+        roots: The harness's top-level names, as :func:`_harness_roots` finds them.
+
+    Raises:
+        Refused: If the lab can't list a harness directory, or a folder under
+            a src/. git names nothing there, without failing, but Python finds
+            a package's ``__init__`` by name, without listing its folder, so
+            it could still import that package.
+    """
+
+    def refuse(error: OSError) -> None:
+        folder = Path(error.filename).relative_to(repo).as_posix()
+        raise Refused(
+            "harness",
+            f"the lab couldn't list {list_paths([folder])}, where git finds nothing, so it can't "
+            f"tell what Python could import there: {error.strerror}",
+        ) from error
+
+    sources: list[str] = []
+    for root in roots:
+        try:
+            names = os.listdir(repo / root)
+        except (FileNotFoundError, NotADirectoryError):
+            # Only in HEAD or the index, or a file such as engines.json: the
+            # disk has no src/ there, and so nothing in it that git ignores.
+            continue
+        except OSError as e:
+            raise Refused(
+                "harness", f"the lab couldn't list {root} to find its {SOURCE_DIR}/: {e}"
+            ) from e
+        for name in names:
+            if fold(name) == fold(SOURCE_DIR):
+                for _ in os.walk(repo / root / name, onerror=refuse):
+                    pass
+                sources.append(f"{root}/{name}")
+    return sources
+
+
+def _imports(name: str) -> bool:
+    """Whether Python imports a file with this name from a folder, as the module it names."""
+    return any(
+        (module := name.removesuffix(suffix)) != name and module.isidentifier()
+        for suffix in _IMPORTED_SUFFIXES
+    )
+
+
+def _runs_unchecked(cache: Path) -> bool:
+    """Whether Python would run a module's cache in __pycache__ without checking its source.
+
+    It does when the cache is its own version's and its header says so, as
+    ``python -m compileall --invalidation-mode unchecked-hash`` writes one.
+    It checks any other against the source's size and modification time, to
+    the second, or its hash, and compiles the source when they differ, or
+    when it can't read the cache. So one that another version of the source
+    left matching both its size and its time isn't caught, nor one forged to.
+    """
+    try:
+        with cache.open("rb") as file:
+            header = file.read(_PYC_HEADER_BYTES)
+    except OSError:
+        return False
+    flags = int.from_bytes(header[4:8], "little")
+    return (
+        len(header) == _PYC_HEADER_BYTES
+        and header.startswith(importlib.util.MAGIC_NUMBER)
+        and flags == _PYC_UNCHECKED_HASH
+    )
+
+
+def _modules(folder: Path) -> list[str]:
+    """The modules with a source in a folder, whose caches Python looks for in its __pycache__."""
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        # Gone since the lab listed it, and its caches with it.
+        return []
+    return [name.removesuffix(".py") for name in names if name.endswith(".py") and _imports(name)]
+
+
+def _is_cache(entry: Path) -> bool:
+    """Whether a file in __pycache__ is what Python opens as a module's cache beside that folder."""
+    for module in _modules(entry.parent.parent):
+        cache = entry.parent / f"{module}{_CACHE_SUFFIX}"
+        if fold(cache.name) == fold(entry.name):
+            with contextlib.suppress(OSError):
+                if os.path.samefile(cache, entry):
+                    return True
+    return False
+
+
+def _python_could_run(source: Path, path: str) -> bool:
+    """Whether Python could import what git ignores at ``path`` below a harness src/.
+
+    ``path`` is as :meth:`lab.git.Repo.ignored` names it: a file, or a folder
+    git names whole, without looking inside. Python imports by name from the
+    packages' folders: an extension module ahead of the ``.py`` beside it, a
+    folder with an ``__init__`` ahead of either, a ``.pyc`` with no source,
+    and, when it starts, a ``sitecustomize`` in an import root, unless it
+    ships its own. From ``__pycache__`` it reads only the caches of the
+    modules beside that folder (see :func:`_runs_unchecked`), which it opens
+    by their paths, so on a Mac, one whose name differs only in letter case.
+
+    Args:
+        source: The src/ directory on the disk.
+        path: A path git ignores, from ``source``.
+    """
+    entry = source / path
+    *folders, name = path.removesuffix("/").split("/")
+    if not all(folder.isidentifier() for folder in folders):
+        return False
+    # os.path, not pathlib, which raises for a path into a folder it can't
+    # search, where Python finds nothing either.
+    if os.path.isdir(entry):
+        if name == "__pycache__":
+            caches = (f"{module}{_CACHE_SUFFIX}" for module in _modules(entry.parent))
+            return any(_runs_unchecked(entry / cache) for cache in caches)
+        return name.isidentifier() and any(
+            os.path.isfile(entry / f"__init__{suffix}") for suffix in _IMPORTED_SUFFIXES
+        )
+    if folders[-1:] == ["__pycache__"]:
+        return _is_cache(entry) and _runs_unchecked(entry)
+    return _imports(name) and os.path.isfile(entry)
+
+
 def harness_state(git: Repo, repo: Path, book: str) -> Harness:
     """The harness must be clean, so the recorded commit describes the code that runs.
 
@@ -818,6 +968,20 @@ def harness_state(git: Repo, repo: Path, book: str) -> Harness:
             "one at a time, as git clears only one per command: "
             "`git update-index --no-skip-worktree -- <file>`, then "
             "`git update-index --no-assume-unchanged -- <file>`",
+        )
+    unseen = [
+        path
+        for source in _harness_sources(repo, roots)
+        for path in git.ignored([source])
+        if _python_could_run(repo / source, path.removeprefix(f"{source}/"))
+    ]
+    if unseen:
+        raise Refused(
+            "harness",
+            f"the harness ({HARNESS_NAMES}) has files under its {SOURCE_DIR}/ that git ignores "
+            "but Python could import, such as an in-place build leaves, so the commit the lab "
+            f"records might not be the code that ran: {list_paths(unseen)}. Delete them, or move "
+            f"them out of {SOURCE_DIR}/",
         )
     if head is None:
         raise Refused("harness", "the repository has no commit checked out")

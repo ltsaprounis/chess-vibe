@@ -210,6 +210,13 @@ class Repo(Protocol):
         """Tracked files at or under the given paths whose changes git status doesn't show."""
         ...
 
+    def ignored(self, paths: Sequence[str]) -> list[str]:
+        """Untracked files git ignores at or under the given paths, each taken literally.
+
+        git names a folder it doesn't look inside whole: see :meth:`Git.ignored`.
+        """
+        ...
+
     def checked_out_branches(self) -> set[str]:
         """Every branch checked out in a worktree."""
         ...
@@ -660,6 +667,29 @@ class Git:
             for entry in output.split("\0")
             if entry and (entry[0] == "S" or entry[0].islower())
         ]
+
+    def ignored(self, paths: Sequence[str]) -> list[str]:
+        """Untracked files git ignores at or under the given paths, which git status leaves out.
+
+        Each is named as the disk has it, the ones in an ignored folder too,
+        whatever rule ignores it: a ``.gitignore``, the repository's exclude
+        file or the user's. A folder git doesn't look inside, another
+        repository's or a worktree's, is named whole, ending in a slash, and
+        a link to any folder is named as the link, without one. The paths are
+        taken as :meth:`dirty` takes them.
+        """
+        if not paths:
+            return []
+        output = self.run(
+            "ls-files",
+            "-z",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--",
+            *_literally(paths),
+        )
+        return [path for path in output.split("\0") if path]
 
     def _worktree_list(self) -> tuple[str, bool]:
         """``git worktree list --porcelain``'s output, and whether its lines end with NULs.
