@@ -21,6 +21,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import select
 import shutil
 import signal
@@ -388,6 +389,18 @@ class TestAnchorAndReport:
         assert "Milestones:\n  1  " in result.stdout
         assert "Latest anchor run, 2: lab/main at " in result.stdout
         assert result.stdout.endswith("\n\nWarnings: none\n")
+
+    def test_logs_an_attempt_and_how_to_see_its_change(self, lab_repo: LabRepo) -> None:
+        tip = lab_repo.accept("fast")
+
+        result = CliRunner().invoke(app, ["log", "--repo", str(lab_repo.root)])
+
+        assert result.exit_code == 0
+        assert f" from the ledger on lab/main at `{tip[:12]}`" in result.stdout
+        assert "\n| 1 | engines/lab-engine fast | accepted | +70.4 " in result.stdout
+        assert "\n## 1. engines/lab-engine fast: accepted\n" in result.stdout
+        (changed,) = re.findall(r"^- \*\*Changed:\*\* mode \(`git (.*)`\)$", result.stdout, re.M)
+        assert "\n-slow\n+fast\n" in git(lab_repo.root, *changed.split())
 
     def test_plays_past_a_worktree_an_older_runner_left_where_it_built(
         self, lab_repo: LabRepo

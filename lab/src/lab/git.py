@@ -154,6 +154,10 @@ class Repo(Protocol):
         """A commit's parents."""
         ...
 
+    def message(self, commit: str) -> str:
+        """A commit's message, without the blank lines around it."""
+        ...
+
     def is_ancestor(self, ancestor: str, commit: str) -> bool:
         """Whether ``ancestor`` is ``commit`` or in its history."""
         ...
@@ -435,6 +439,28 @@ class Git:
     def parents(self, commit: str) -> list[str]:
         """A commit's parents, first parent first."""
         return self.run("rev-list", "--parents", "-n", "1", commit, "--").split()[1:]
+
+    def message(self, commit: str) -> str:
+        """A commit's message, without the blank lines around it.
+
+        It uses ``rev-list``, as :meth:`trees_in_history` does, since ``git
+        log`` can put a signature's check before the message, if the user's
+        ``log.showSignature`` asks for one. git gives a message written in
+        another encoding as UTF-8, and a byte that can't be read comes back
+        as U+FFFD.
+        """
+        output = self.run(
+            "rev-list",
+            "-n",
+            "1",
+            "--format=%B",
+            "--encoding=UTF-8",
+            commit,
+            "--",
+            errors="replace",
+        )
+        # The first line names the commit.
+        return output.partition("\n")[2].strip()
 
     def is_ancestor(self, ancestor: str, commit: str) -> bool:
         """Whether ``ancestor`` is ``commit`` or in its history."""

@@ -111,11 +111,12 @@ chess-vibe/
 │   ├── lab.toml                  # Time controls, bounds, workers, book, limits
 │   ├── CALIBRATION.md            # The checks and measurements lab.toml's values come from
 │   └── src/lab/
-│       ├── cli.py                # typer app: init, attempt, anchor, report
+│       ├── cli.py                # typer app: init, attempt, anchor, report, log
 │       ├── init.py               # Starts lab/main with only the engine
 │       ├── attempt.py            # Steps 1–6 of an attempt, and its record
 │       ├── anchor.py             # Fixed-length matches against the milestones
 │       ├── report.py             # The ledger summed up
+│       ├── log.py                # The ledger written up in Markdown, entry by entry
 │       ├── verdict.py            # The keep-or-reject rules
 │       ├── correctness.py        # Step 4: the candidate's own checks, in a worktree
 │       ├── runs.py               # The runner as a CLI subprocess, and its JSON-lines

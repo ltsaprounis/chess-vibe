@@ -87,6 +87,9 @@ class FakeRepo:
     def parents(self, commit: str) -> list[str]:
         return list(self._get(commit).parents)
 
+    def message(self, commit: str) -> str:
+        return self._get(commit).message.strip()
+
     def head(self) -> str | None:
         return self.head_commit
 

@@ -18,19 +18,19 @@ def _ledger(git: FakeRepo, tip: str) -> Ledger:
 
 
 def record_attempt(
-    git: FakeRepo, entry: AttemptEntry, *, engine: str | None = None
+    git: FakeRepo, entry: AttemptEntry, *, engine: str | None = None, message: str = "a candidate"
 ) -> AttemptEntry:
     """Record an attempt on lab/main as the lab would, and return it as recorded.
 
     Its id is the ledger's next, its base lab/main's tip, and its candidate a
     new commit there whose ``engine.py`` is ``engine`` (by default a text of
-    its own), with that commit's engine tree. Accepted, its ledger line goes
-    on the candidate, and otherwise on the tip.
+    its own), with that commit's engine tree and ``message``. Accepted, its
+    ledger line goes on the candidate, and otherwise on the tip.
     """
     tip = git.refs[LAB_MAIN]
     ledger = _ledger(git, tip)
     text = f"attempt {ledger.next_id()}\n" if engine is None else engine
-    candidate = git.add_commit({f"{ENGINE_DIR}/engine.py": text}, [tip], "a candidate")
+    candidate = git.add_commit({f"{ENGINE_DIR}/engine.py": text}, [tip], message)
     recorded = entry.model_copy(
         update={
             "id": ledger.next_id(),
