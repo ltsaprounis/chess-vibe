@@ -76,12 +76,13 @@ The maintainer reads every change, so clear code comes before clever code.
   already pins them. Any other dependency, or another version of one, needs a
   measured case and the maintainer's approval: make the case in your report
   instead of adding it. Never `python-chess`.
-- pytorch is for training code, which lives in
-  `engines/lab-engine/training/`. It's in the `dev` group, which the tests
-  install and the engine's build doesn't. Using it during a search means
-  adding it to the engine's own dependencies, so that needs approval too.
-  Its types have gaps, so strict `pyright` rejects even `loss.backward()`: end
-  such a line with `# pyright: ignore[reportUnknownMemberType]`.
+- Training code lives in `engines/lab-engine/training/`. You can use pytorch
+  during a search too, with a measured case for it in the commit message: code
+  that numba compiles can't call it, so each call has to leave the compiled
+  search.
+- pytorch's types have gaps, so strict `pyright` rejects even
+  `loss.backward()`. End such a line with
+  `# pyright: ignore[reportUnknownMemberType]`.
 - Nothing from another engine. Don't run, call, embed or copy one, or use its
   numbers: no piece-square tables, tuned values, network weights or positions
   it scored. Well-known techniques, such as null-move pruning, are fine in
