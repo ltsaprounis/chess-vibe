@@ -13,6 +13,7 @@ This project aims to have components that are either 100% AI generated or 100% h
 | Shared lib | Python 3.13+, python-chess |
 | Frontend | React 19, TypeScript, Vite, Tailwind CSS |
 | Lab CLI | Python 3.13+, typer ([lab/README.md](lab/README.md)) |
+| Agent hooks | Python 3.9+, standard library only |
 
 ## Running Tests
 

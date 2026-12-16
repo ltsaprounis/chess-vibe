@@ -16,8 +16,7 @@ or the config changing between two entries; and random-engine, or the uv
 settings above its directory but the root's uv.toml, changing between two
 anchor runs that scored games against it.
 
-The layout is fixed, so the researcher agent can read it as reliably as a
-person.
+The layout is fixed, so an agent can read it as reliably as a person.
 """
 
 from __future__ import annotations

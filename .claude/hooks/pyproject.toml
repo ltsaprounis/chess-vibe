@@ -1,0 +1,29 @@
+[project]
+name = "claude-hooks"
+version = "0.1.0"
+description = "Hooks that limit what the repository's Claude Code agents can do"
+# For the tests. The hooks themselves run on whatever python3 is on PATH,
+# which is 3.9 on a Mac that has only Apple's, so pyright checks against that.
+requires-python = ">=3.13"
+dependencies = []
+
+[tool.pyright]
+include = ["src", "tests"]
+pythonVersion = "3.9"
+typeCheckingMode = "strict"
+venvPath = "."
+venv = ".venv"
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+markers = [
+    "integration: marks tests as integration tests (deselect with '-m \"not integration\"')",
+]
+
+[dependency-groups]
+dev = [
+    "ruff==0.16.1",
+    "pyright==1.1.408",
+    "pytest==9.0.2",
+    "pytest-cov==7.0.0",
+]

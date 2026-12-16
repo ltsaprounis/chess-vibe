@@ -23,8 +23,12 @@ venv = ".venv"
 # numba ships no type information. The stubs here declare the few parts of
 # its API the engine and its tests use.
 stubPath = "typings"
+# scratch/ is the researcher agent's, and can hold a copy of the engine. The
+# other two are from pyright's defaults, which setting this replaces.
+exclude = ["scratch", "**/__pycache__", "**/.*"]
 
 [tool.pytest.ini_options]
+testpaths = ["tests"]
 markers = [
     "integration: marks tests as integration tests (deselect with '-m \"not integration\"')",
 ]

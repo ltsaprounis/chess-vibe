@@ -44,9 +44,9 @@ On purpose, these are for the loop to add, one at a time:
 
 Python 3.13, with `numba==0.68.1` and `numpy==2.5.4`. Both have Python 3.13
 wheels for macOS arm64 and Linux x86_64, and numba 0.68.1 declares
-`numpy<2.6,>=1.22`. Lab engines may also use pytorch; anything else needs a
-measured case and the maintainer's approval, and `python-chess` isn't allowed in
-the engine.
+`numpy<2.6,>=1.22`. Training code may also use pytorch, which needs a measured
+case during a search. Anything else needs a measured case and the maintainer's
+approval, and `python-chess` isn't allowed in the engine.
 
 ## Build and run
 

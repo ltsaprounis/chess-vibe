@@ -15,6 +15,9 @@ infrastructure never imports engine code.
   — binding toolchain, TDD method, style, and testing rules. Written
   for Copilot, applies to Claude identically.
 - [README.md](../README.md) — test and CI quickstart.
+- [lab/RESEARCH.md](../lab/RESEARCH.md) — the autoresearch loop: the
+  rules for a change to the lab engine, and how to run the loop.
+  [lab/README.md](../lab/README.md) covers the lab CLI it uses.
 - [engines.json](../engines.json) /
   [engines.schema.json](../engines.schema.json) — the engine
   registry: id, name, dir, build, run per engine. The only mechanism
@@ -28,6 +31,9 @@ infrastructure never imports engine code.
   lab-engine candidates through the runner and keeps the ledger).
   Tooling: uv, ruff (pinned, see Makefile `RUFF_VERSION`), pyright
   strict, pytest.
+- `.claude/hooks/`: hooks that limit what the agents can do. They run
+  on whatever `python3` is on PATH, so they keep to Python 3.9 and
+  its standard library; their tests run on 3.13 like the rest.
 - Frontend (`frontend/` only): React 19 + TypeScript + Vite +
   Tailwind — npm, ESLint, Prettier, Vitest + React Testing Library.
 - Each component has its own venv; cross-component calls go through
@@ -45,8 +51,8 @@ reason — fastapi's own range is loose).
 
 ## Component sub-agents
 
-`.claude/agents/` defines one sub-agent per component, all set to
-`model: inherit` so they run on the same model as the invoking
+`.claude/agents/` defines one sub-agent per component, each set to
+`model: inherit` so it runs on the same model as the invoking
 session. Each knows its component's scope, boundary rules, and
 verification gates:
 
@@ -58,15 +64,22 @@ verification gates:
 | frontend-dev    | `frontend/` — React UI                                                                                 |
 | engines-dev     | `engines/random-engine/`, `engines/lab-engine/`, `engines/external/`, `engines.json` — never my-engine |
 
-No sub-agent owns `lab/`: work on it in the main session.
+No sub-agent owns `lab/` or `.claude/hooks/`: work on them in the
+main session.
 
-One cross-cutting agent sits apart from the table:
-`boundary-reviewer` (read-only) reviews a diff
-against architecture.md, copilot-instructions.md, and the hard rules
-below — ownership, boundaries, typing, tests, dependency policy.
-Run it before committing, especially after component agents worked
-in parallel. It only reports; fixes go to the owning component agent
-or the main session.
+Two agents sit apart from the table:
+- `boundary-reviewer` (read-only) reviews a diff against
+  architecture.md, copilot-instructions.md, and the hard rules below —
+  ownership, boundaries, typing, tests, dependency policy. Run it
+  before committing, especially after component agents worked in
+  parallel. It only reports; fixes go to the owning component agent or
+  the main session.
+- `lab-researcher` proposes changes to `engines/lab-engine/` in the
+  autoresearch loop, each as one commit on a `lab/<name>` branch. Only
+  a run that follows `lab/RESEARCH.md` starts it; any other work on
+  the lab engine is engines-dev's. Its model and effort are pinned, so
+  a run's results can be put down to them, and a hook holds it to the
+  engine's folder.
 
 When to delegate:
 - A task scoped to a single component goes to its agent. Give it a
@@ -110,3 +123,9 @@ When to delegate:
   pass. `make lint` and `make test` are the pre-commit gates.
 - Commit only when asked — conventional commits, messages explain
   the why. Never `git push` unless explicitly asked.
+- One standing permission: during a run the user started, following
+  `lab/RESEARCH.md`, the session driving it and `lab-researcher` may
+  create local `lab/<name>` branches, commit candidates on them, and
+  tag milestones `lab-v<N>`, without asking each time. It covers
+  nothing else, and no push. Only the lab writes `lab/main` and
+  `refs/lab/*`.

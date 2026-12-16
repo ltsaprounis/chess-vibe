@@ -4,6 +4,8 @@ The keep-or-reject half of the autoresearch loop: `lab init`, `lab attempt`,
 `lab anchor`, `lab report` and `lab log`. The researcher agent proposes
 changes to `engines/lab-engine/`; this CLI tests each one through the SPRT
 runner and decides its fate, so the agent never judges its own results.
+[RESEARCH.md](RESEARCH.md) has the rules for those changes, and how to run the
+loop.
 
 It drives the runner only as a CLI subprocess, with the runner's own
 interpreter, `sprt-runner/.venv/bin/python -I -m sprt_runner run`, from the
@@ -169,9 +171,9 @@ a `pyproject.toml` that isn't TOML, since the lab then can't tell how uv would
 build the engine.
 
 lab/main mustn't be checked out anywhere, since the lab moves it without
-updating a checkout. Build candidates on a detached HEAD instead, for example
-in a worktree, which then holds only the engine and the ledger:
-`git worktree add --detach .worktrees/candidate lab/main`. Inside the
+updating a checkout. Build each candidate on a branch of its own instead, in a
+worktree, which then holds only the engine and the ledger:
+`git worktree add -b lab/<name> .worktrees/candidate lab/main`. Inside the
 repository's ignored `.worktrees/`, uv finds the repository's `uv.toml`, so
 the engine's tests run there on the same Python as the lab's checks.
 
