@@ -8,3 +8,5 @@ __pycache__/
 .venv/
 uv.lock
 .DS_Store
+# The researcher agent's throwaway scripts.
+scratch/

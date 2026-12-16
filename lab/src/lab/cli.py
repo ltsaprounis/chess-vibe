@@ -1,7 +1,7 @@
 """The ``lab`` command line: ``lab init``, ``attempt``, ``anchor``, ``report`` and ``log``.
 
 Built with typer, with its rich formatting and pretty tracebacks turned off,
-so every line is plain and stable for the researcher agent.
+so every line is plain and stable for the session that runs the loop.
 
 ``lab init``, ``lab attempt`` and ``lab anchor`` print exactly one line on
 stdout: a JSON object with the outcome, the check that refused if one did, a

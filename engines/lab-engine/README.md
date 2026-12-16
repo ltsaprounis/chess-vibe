@@ -42,11 +42,20 @@ On purpose, these are for the loop to add, one at a time:
 
 ## Dependencies
 
-Python 3.13, with `numba==0.68.1` and `numpy==2.5.4`. Both have Python 3.13
-wheels for macOS arm64 and Linux x86_64, and numba 0.68.1 declares
-`numpy<2.6,>=1.22`. Lab engines may also use pytorch; anything else needs a
-measured case and the maintainer's approval, and `python-chess` isn't allowed in
-the engine.
+Python 3.13, with `numba==0.68.1`, `numpy==2.5.4` and, on a Mac,
+`torch==2.15.0`. numba and numpy have Python 3.13 wheels for macOS arm64 and
+Linux x86_64, and numba 0.68.1 declares `numpy<2.6,>=1.22`.
+
+pytorch is there for the autoresearch loop, and nothing imports it yet. Using it
+during a search needs a measured case, since code that numba compiles can't call
+it. Its Mac build needs macOS 14 or newer, so building this engine does too.
+Linux goes without: PyPI's build there comes with CUDA, 3 GB in all, and the lab
+refuses the uv setting that would pick a smaller one. So code that imports
+pytorch can't run on Linux, CI included. The first PR that brings some to `main`
+has to run this engine's CI jobs on macOS.
+
+Any other dependency needs a measured case and the maintainer's approval.
+`python-chess` isn't allowed in the engine.
 
 ## Build and run
 
@@ -132,10 +141,11 @@ The SPRT runner allows 30 s for each of `uci` and `isready`
 well inside both. Started nine at once under `/usr/bin/time`, with `uci`,
 `isready` and `quit` sent to each at once, every engine exited 1.00–1.03 s
 after it started, over three rounds, which agrees. The build itself took 6.5 s,
-of which the warm step took 3.7 s. The last two rows deleted only numba's
-cache, while the warm step also paid one-time costs such as writing numpy's and
-numba's bytecode, so an engine built without the warm step would start more
-slowly than they show.
+of which the warm step took 3.7 s. Installing pytorch, added later, takes about
+2 s more once uv has it cached. The last two rows deleted only numba's cache,
+while the warm step also paid one-time costs such as writing numpy's and numba's
+bytecode, so an engine built without the warm step would start more slowly than
+they show.
 
 **Nodes per second**, from the engine's own `info` lines after 10-second
 searches (`go movetime 10000`), at the last completed depth. Every node counts,

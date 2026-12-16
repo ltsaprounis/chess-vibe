@@ -6,6 +6,8 @@ requires-python = ">=3.13"
 dependencies = [
     "numba==0.68.1",
     "numpy==2.5.4",
+    # Only on macOS: PyPI's build for Linux comes with CUDA, 3 GB in all.
+    "torch==2.15.0; sys_platform == 'darwin'",
 ]
 
 [build-system]
@@ -23,8 +25,12 @@ venv = ".venv"
 # numba ships no type information. The stubs here declare the few parts of
 # its API the engine and its tests use.
 stubPath = "typings"
+# scratch/ is the researcher agent's, and can hold a copy of the engine. The
+# other two are from pyright's defaults, which setting this replaces.
+exclude = ["scratch", "**/__pycache__", "**/.*"]
 
 [tool.pytest.ini_options]
+testpaths = ["tests"]
 markers = [
     "integration: marks tests as integration tests (deselect with '-m \"not integration\"')",
 ]

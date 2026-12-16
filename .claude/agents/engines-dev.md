@@ -24,8 +24,9 @@ Before writing code, read in order:
    `engines/random-engine/src/random_engine/{engine.py,uci.py,__main__.py}`
    — `uci.py` is the reusable UCI loop, `engine.py` the swappable
    move picker.
-5. For lab-engine work: `engines/lab-engine/README.md`, and issue #190
-   for the lab's rules.
+5. For lab-engine work: `engines/lab-engine/README.md`, and the rules
+   for a candidate in `lab/RESEARCH.md`. The changes the autoresearch
+   loop proposes there are `lab-researcher`'s, not yours.
 
 Scope and boundaries:
 - `engines/my-engine/` is 100% human-written. Never create, modify,
@@ -52,10 +53,11 @@ Scope and boundaries:
   Makefile's `ENGINE_COMPONENTS` and CI's matrices. Adding code paths
   elsewhere is a design smell to report.
 - `engines/lab-engine/` is Python by the maintainer's decision, so
-  they can read and validate it. Its runtime dependencies are numpy
-  and numba (pytorch is also allowed); anything else needs a measured
-  case and the maintainer's approval, and `python-chess` is never
-  allowed in it. Every compiled function goes through
+  they can read and validate it. Its dependencies are numpy, numba
+  and, on a Mac, pytorch. Using pytorch during a search needs a
+  measured case. Any other dependency needs one too, and the
+  maintainer's approval. `python-chess` is never allowed in it.
+  Every compiled function goes through
   `lab_engine.jit.compiled(signature)`, so nothing compiles after
   import. Thread limits and the numba cache's location are set in
   `lab_engine/__init__.py`, before numpy or numba loads, and the
