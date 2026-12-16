@@ -44,9 +44,19 @@ On purpose, these are for the loop to add, one at a time:
 
 Python 3.13, with `numba==0.68.1` and `numpy==2.5.4`. Both have Python 3.13
 wheels for macOS arm64 and Linux x86_64, and numba 0.68.1 declares
-`numpy<2.6,>=1.22`. Training code may also use pytorch, which needs a measured
-case during a search. Anything else needs a measured case and the maintainer's
-approval, and `python-chess` isn't allowed in the engine.
+`numpy<2.6,>=1.22`.
+
+`torch==2.15.0` is there for training code. It's in the `dev` group, so the
+tests have it and the engine's build doesn't. On a Mac, the tests need macOS 14
+or newer for it. Linux goes without: PyPI's build there comes with CUDA, 3 GB in
+all, and the lab refuses the uv setting that would pick a smaller one. So CI,
+which runs on Linux, can't check code that imports pytorch. None does yet, and
+the first PR that brings some to `main` has to run this engine's CI jobs on
+macOS.
+
+Any other dependency needs a measured case and the maintainer's approval, and
+so does using pytorch during a search. `python-chess` isn't allowed in the
+engine.
 
 ## Build and run
 

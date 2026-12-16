@@ -39,4 +39,7 @@ dev = [
     "pyright==1.1.408",
     "pytest==9.0.2",
     "pytest-cov==7.0.0",
+    # For training code, so it's here and not in the engine's own dependencies.
+    # Only on macOS: PyPI's build for Linux comes with CUDA, 3 GB in all.
+    "torch==2.15.0; sys_platform == 'darwin'",
 ]

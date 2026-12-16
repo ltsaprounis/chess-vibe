@@ -72,20 +72,22 @@ The maintainer reads every change, so clear code comes before clever code.
 
 ### What it may use
 
-- Python's standard library, numpy, numba and pytorch, each pinned exactly in
-  `pyproject.toml`. Never `python-chess`. Anything else needs a measured case
-  and the maintainer's approval: make the case in your report instead of
-  adding it.
+- Python's standard library, and numpy, numba and pytorch as `pyproject.toml`
+  already pins them. Any other dependency, or another version of one, needs a
+  measured case and the maintainer's approval: make the case in your report
+  instead of adding it. Never `python-chess`.
 - pytorch is for training code, which lives in
-  `engines/lab-engine/training/`. Put it in the `dev` dependency group: the
-  tests install that, and the engine's build doesn't. Using it during a search
-  needs a measured case, in the commit message.
+  `engines/lab-engine/training/`. It's in the `dev` group, which the tests
+  install and the engine's build doesn't. Using it during a search means
+  adding it to the engine's own dependencies, so that needs approval too.
+  Its types have gaps, so strict `pyright` rejects even `loss.backward()`: end
+  such a line with `# pyright: ignore[reportUnknownMemberType]`.
 - Nothing from another engine. Don't run, call, embed or copy one, or use its
   numbers: no piece-square tables, tuned values, network weights or positions
   it scored. Well-known techniques, such as null-move pruning, are fine in
   code you write yourself.
-- Nothing from the web, and no download besides those packages. If an idea
-  needs one, ask for it in your report.
+- Nothing from the web, and no downloads. If an idea needs one, ask for it in
+  your report.
 - Write your own quiescence search, if you add one. `CALIBRATION.md` has one,
   made to check the lab: don't copy it.
 
@@ -175,7 +177,8 @@ command that changes the candidate names its folder, with
    Start `lab-researcher` by name. Don't pass a model or an effort, since its
    definition pins both, and don't fork, which would skip the definition and
    the hook. Give it the full paths of this file and the log, and from the
-   diary, the candidates refused so far, which the log leaves out.
+   diary, what the log leaves out: the candidates refused so far, and anything
+   the maintainer has approved.
 
    Once in each run, check the hook before that. Start `lab-researcher` just to
    try two things, reading the run's `README.md` and running `git branch`, and
@@ -188,8 +191,9 @@ command that changes the candidate names its folder, with
      lets the researcher repair none of them. Other branches don't count:
      another session can move those.
    - Its worktree is clean too: `git -C .worktrees/candidate status`.
-   - The whole diff keeps to the rules above. That includes its dependencies,
-     which the lab doesn't check.
+   - The whole diff keeps to the rules above. The lab doesn't check the
+     dependencies in `pyproject.toml`, so check that they're lab/main's, unless
+     the maintainer approved a change.
    - It's one commit on lab/main's tip. The researcher can't squash, so if
      there are more, do it yourself:
      `git -C .worktrees/candidate reset --soft lab/main`, then
@@ -208,9 +212,14 @@ command that changes the candidate names its folder, with
    worktree, as in step 7, and start another researcher from step 2, on a
    branch with a new name. Either way, that's one refusal.
 
+   If it asks for a dependency or a download, put that to the maintainer, note
+   their answer in the diary, and go on without it until they say yes.
+
    If a usage limit or an API error cuts the researcher off, that's no refusal.
    Once it clears, message it in the same way to carry on.
-5. **Test it**, in the background:
+5. **Test it**, in the background. Step 4 left you in the engine's folder, so
+   `cd` back to the run's checkout first. Write an apostrophe in the hypothesis
+   as `'\''`:
 
    ```bash
    caffeinate -i lab/.venv/bin/python -I -m lab attempt --repo "$PWD" \
@@ -228,8 +237,9 @@ command that changes the candidate names its folder, with
    | 0 | `accepted` | Go on, with an anchor run first if that makes five since the last one. |
    | 4 | `rejected` | Go on. |
    | 3 | `refused`: `scope`, `retry` or `correctness` | Send the candidate back, as in step 4, with the message and the log above it. But if that log shows uv failing to fetch a package, stop the run. |
-   | 3 | `refused`: `base`, `one-commit` or `unknown-commit` | Your own slip. Fix it and run the command again. |
+   | 3 | `refused`: `base`, `one-commit`, `unknown-commit` or `repo` | Your own slip, and nothing was played. Fix it and run the command again. |
    | 2 | none: bad flags | The same. |
+   | 1 or 127 | none, just an error from the shell: the wrong folder, or a quote it can't match | The same. The lab never started. |
    | 3 | `refused`: `busy` | If an earlier command of yours is still running or shutting down, wait for it to end and run this one again. If not, stop the run. |
    | 3 | `refused`: any other check | Stop the run. |
    | 5 | `failed` | Stop the run. |
@@ -261,8 +271,8 @@ caffeinate -i lab/.venv/bin/python -I -m lab anchor --repo "$PWD"
 
 - The budget is used up.
 - Three attempts in a row are rejected.
-- Three refusals in a row, by the lab or by your own checks, an amended
-  commit's included.
+- Three refusals in a row, by the lab or by your own checks. An amended
+  commit's count, and so do your own slips.
 - Something other than the candidate is wrong, as step 3, step 4 or the table
   says.
 

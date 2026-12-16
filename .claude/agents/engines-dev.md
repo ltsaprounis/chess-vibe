@@ -54,10 +54,10 @@ Scope and boundaries:
   elsewhere is a design smell to report.
 - `engines/lab-engine/` is Python by the maintainer's decision, so
   they can read and validate it. Its runtime dependencies are numpy
-  and numba. pytorch is allowed for training code, and needs a
-  measured case during a search. Anything else needs a measured case
-  and the maintainer's approval, and `python-chess` is never allowed
-  in it. Every compiled function goes through
+  and numba, and its `dev` group has pytorch for training code. Any
+  other dependency needs a measured case and the maintainer's
+  approval, and so does pytorch during a search. `python-chess` is
+  never allowed in it. Every compiled function goes through
   `lab_engine.jit.compiled(signature)`, so nothing compiles after
   import. Thread limits and the numba cache's location are set in
   `lab_engine/__init__.py`, before numpy or numba loads, and the
