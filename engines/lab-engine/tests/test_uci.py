@@ -132,6 +132,16 @@ class TestPositionAndGo:
         engine.send("position startpos moves e2e4", "ucinewgame", "go depth 1")
         assert engine.bestmoves()[0] in _legal(START_FEN)
 
+    def test_the_engine_remembers_its_searches_until_ucinewgame(self) -> None:
+        engine = _Engine()
+        for commands in (["go depth 4"], ["go depth 4"], ["ucinewgame", "go depth 4"]):
+            engine.send(*commands)
+        first, again, new_game = (
+            int(info["nodes"]) for info in engine.infos() if info["depth"] == "4"
+        )
+        assert again < first / 5
+        assert new_game == first
+
     def test_go_with_no_position_searches_the_start(self) -> None:
         engine = _Engine()
         engine.send("go depth 1")

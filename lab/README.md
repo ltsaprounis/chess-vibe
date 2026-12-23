@@ -179,11 +179,17 @@ the engine's tests run there on the same Python as the lab's checks.
 
 Engine code crosses between the two branches only on purpose:
 
-- **From lab/main to `main`:** on a branch off `main`, run
-  `git restore --source=<commit> --staged --worktree -- engines/lab-engine`,
-  commit, and open a PR. `restore` copies the tree, so the branches don't need
-  shared history. It makes `main`'s engine directory exactly that version's,
-  so it also deletes files the version doesn't have.
+- **From lab/main to `main`:** a milestone, between runs, once the
+  maintainer has reviewed that run's report. On a branch off `main`, run
+  `git restore --source=lab-v<N> --staged --worktree -- engines/lab-engine`
+  with the milestone's tag, commit, and open a PR. A milestone is a version an
+  anchor run measured and froze, and the report lists what the run's changes
+  leave the maintainer to decide, such as a test one of them loosened. Copy it
+  exactly: with any other change, `main`'s engine is one lab/main has never
+  had, and `lab report` warns about it, as the next point says. `restore`
+  copies the tree, so the branches don't need shared history. It makes
+  `main`'s engine directory exactly that version's, so it also deletes files
+  the version doesn't have.
 - **From `main` to lab/main:** a change made to the engine on `main` goes onto
   lab/main like any other, as a candidate that passes `lab attempt`. `lab
   report` warns while the checkout's engine has never been on lab/main. Once

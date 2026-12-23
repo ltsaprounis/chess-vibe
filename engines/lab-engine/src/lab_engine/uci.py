@@ -5,7 +5,7 @@ The engine understands ``uci``, ``isready``, ``ucinewgame``, ``position``,
 ``go`` takes ``wtime``, ``btime``, ``winc``, ``binc``, ``movestogo``,
 ``movetime``, ``depth``, ``nodes``, ``mate`` and ``infinite``. ``go infinite``,
 and ``go`` on its own, search until ``stop`` and hold ``bestmove`` until then.
-``go mate n`` searches 2n plies, the depth at which a mate in n shows.
+``go mate n`` searches 2n plies, the least depth at which a mate in n can show.
 
 The main thread reads commands. ``go`` starts the search in the searcher's
 background thread, which writes an ``info`` line after each completed depth
@@ -239,6 +239,7 @@ class UciSession:
             self._send("readyok")
         elif command == "ucinewgame":
             self._stop_search()
+            self._searcher.forget()
             self._position = Position.start()
         elif command == "position":
             self._stop_search()
