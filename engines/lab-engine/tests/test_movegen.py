@@ -13,6 +13,13 @@ from tests.perft_table import PERFT_POSITIONS
 UNIT_PERFT_MAX_NODES = 1_000_000
 """The largest perft count the unit tests run; deeper ones are integration tests."""
 
+TRICKY_FENS = (
+    *(p.fen for p in PERFT_POSITIONS),
+    "rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR w KQkq f6 0 3",
+    "r3k2r/1P6/8/8/8/8/6p1/R3K2R b KQkq - 0 1",
+)
+"""Positions with every kind of move between them: en passant, castling, promotions."""
+
 
 def _attacked(fen: str, name: str, by_side: int) -> bool:
     position = Position.from_fen(fen)
@@ -122,17 +129,48 @@ class TestInconsistentFen:
         assert not {"d1f1", "d1b1", "e1g1", "e1c1"} & moves
 
 
+class TestGenerateCaptures:
+    """``generate_captures`` writes the moves that change the material, and only those."""
+
+    def _captures(self, position: Position) -> list[int]:
+        moves = np.zeros(movegen.MAX_MOVES, dtype=np.int64)
+        count = movegen.generate_captures(position.board, position.state, moves)
+        return [int(move) for move in moves[:count]]
+
+    def test_captures_and_promotions_but_no_quiet_moves(self) -> None:
+        position = Position.from_fen("3n1k2/2P5/8/1r1q4/p3P3/2N5/8/R3K3 w Q - 0 1")
+        assert {move_to_uci(move) for move in self._captures(position)} == {
+            *("e4d5", "c3d5", "c3b5", "c3a4", "a1a4"),
+            *("c7c8q", "c7c8r", "c7c8b", "c7c8n"),
+            *("c7d8q", "c7d8r", "c7d8b", "c7d8n"),
+        }
+
+    @pytest.mark.parametrize("fen", TRICKY_FENS)
+    def test_agrees_with_generate_moves(self, fen: str) -> None:
+        # In the position and after each move, so that both sides are covered.
+        parent = Position.from_fen(fen)
+        positions = [parent]
+        for move in parent.legal_moves():
+            child = parent.copy()
+            child.push(move)
+            positions.append(child)
+        for position in positions:
+            moves = np.zeros(movegen.MAX_MOVES, dtype=np.int64)
+            count = movegen.generate_moves(position.board, position.state, moves)
+            expected = [
+                int(move)
+                for move in moves[:count]
+                if position.board[movegen.move_to(move)] != b.EMPTY
+                or movegen.move_kind(move) == movegen.EN_PASSANT_CAPTURE
+                or movegen.move_promotion(move) != 0
+            ]
+            assert sorted(self._captures(position)) == sorted(expected), position.fen()
+
+
 class TestMakeAndUnmake:
     """``unmake_move`` restores exactly what ``make_move`` changed."""
 
-    @pytest.mark.parametrize(
-        "fen",
-        [
-            *(p.fen for p in PERFT_POSITIONS),
-            "rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR w KQkq f6 0 3",
-            "r3k2r/1P6/8/8/8/8/6p1/R3K2R b KQkq - 0 1",
-        ],
-    )
+    @pytest.mark.parametrize("fen", TRICKY_FENS)
     def test_every_move_is_undone(self, fen: str) -> None:
         position = Position.from_fen(fen)
         moves = np.zeros(movegen.MAX_MOVES, dtype=np.int64)
@@ -147,6 +185,29 @@ class TestMakeAndUnmake:
             movegen.unmake_move(position.board, position.state, move, undo)
             assert np.array_equal(position.board, board_before)
             assert np.array_equal(position.state, state_before)
+
+
+class TestNullMove:
+    """Passing hands the move to the other side, and taking it back restores the position."""
+
+    # Black's last move was f7f5, so White could take en passant on f6.
+    EN_PASSANT_OPEN = "rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR w KQkq f6 0 3"
+
+    def test_only_the_side_to_move_and_the_en_passant_square_change(self) -> None:
+        position = Position.from_fen(self.EN_PASSANT_OPEN)
+        board_before = position.board.copy()
+        undo = np.zeros(movegen.UNDO_SIZE, dtype=np.int64)
+        movegen.make_null_move(position.state, undo)
+        assert np.array_equal(position.board, board_before)
+        assert position.fen() == "rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR b KQkq - 0 3"
+
+    def test_it_is_taken_back_exactly(self) -> None:
+        position = Position.from_fen(self.EN_PASSANT_OPEN)
+        state_before = position.state.copy()
+        undo = np.zeros(movegen.UNDO_SIZE, dtype=np.int64)
+        movegen.make_null_move(position.state, undo)
+        movegen.unmake_null_move(position.state, undo)
+        assert np.array_equal(position.state, state_before)
 
 
 class TestPerft:

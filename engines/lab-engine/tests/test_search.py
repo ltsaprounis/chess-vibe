@@ -11,9 +11,46 @@ import time
 
 import numpy as np
 import pytest
-from lab_engine.movegen import MAX_MOVES, NO_MOVE, generate_moves
+from lab_engine.board import KING, SIDE
+from lab_engine.evaluate import evaluate
+from lab_engine.movegen import (
+    MAX_MOVES,
+    NO_MOVE,
+    UNDO_SIZE,
+    generate_moves,
+    make_move,
+    move_to,
+)
 from lab_engine.position import START_FEN, Position, move_to_uci
-from lab_engine.search import MATE, MAX_DEPTH, Iteration, Searcher, SearchLimits, order_moves
+from lab_engine.search import (
+    ABORTED,
+    CONTROL_SIZE,
+    FIRST_LATE_MOVE,
+    INFINITY,
+    INTERRUPTIBLE,
+    LATE_MOVE_MIN_DEPTH,
+    MATE,
+    MAX_DEPTH,
+    MAX_PLY,
+    NO_NODE_LIMIT,
+    NODE_LIMIT,
+    NODES,
+    NULL_MOVE_MIN_DEPTH,
+    Iteration,
+    Searcher,
+    SearchLimits,
+    alpha_beta,
+    history_row,
+    late_move_reduction,
+    may_pass,
+    new_history,
+    order_moves,
+    order_quiet_moves,
+    quiescence,
+)
+from lab_engine.table import DEPTH, KEY, new_table, stored_move
+from lab_engine.zobrist import position_key
+from numpy.typing import NDArray
 
 from tests.fen_tools import mirror_fen
 from tests.perft_table import PERFT_POSITIONS
@@ -32,6 +69,23 @@ MATE_OR_STALEMATE = "7k/8/6K1/8/8/8/8/5Q2 w - - 0 1"
 # White can take a queen with a pawn or a knight, a rook or a pawn with the
 # knight, or promote; everything else is quiet.
 CAPTURES = "4k3/2P5/8/1r1q4/p3P3/2N5/8/4K3 w - - 0 1"
+
+# Positions for the quiescence search.
+PROTECTED_PAWN = "4k3/2p5/3p4/8/3Q4/8/8/4K3 w - - 0 1"  # Qxd6 loses the queen to cxd6
+PINNED_KNIGHT = "4r1k1/8/8/8/3q4/8/4N3/4K3 w - - 0 1"  # Nxd4 would be illegal
+ROOKS_AND_KNIGHT = "3rk3/8/8/3n4/8/8/3R4/3RK3 w - - 0 1"  # Rxd5 Rxd5 Rxd5 wins the knight
+PROMOTION = "8/P3k3/8/8/8/8/8/4K3 w - - 0 1"
+# The knight can take the pawn or the queen, and the pawn can take the queen.
+QUEEN_AND_PAWN_HANG = "4k3/8/8/3q4/p3P3/2N5/8/4K3 w - - 0 1"
+
+# For the transposition table: four plies deep, this scores 10 too low if a stored
+# score that says "at most" is taken for the exact one.
+BOUNDS_MATTER = "1r4k1/4P3/6p1/2pNb3/1pP5/5Rp1/3P4/3K1B2 b - - 1 53"
+
+# Positions for null-move pruning.
+QUEEN_UP = "4k3/8/8/8/8/8/3Q4/4K3 w - - 0 1"  # and Black has nothing to take
+SKEWERED_QUEEN = "4r1k1/8/8/8/8/4K3/8/4Q3 w - - 0 1"  # the king must move, then the queen falls
+TREBUCHET = "8/8/8/2Kp4/3Pk3/8/8/8 w - - 0 1"  # whoever is to move loses its pawn
 
 FULL_TREE_TO_DEPTH_4 = 1 + 20 + 400 + 8_902 + 197_281
 """Nodes in the whole tree four plies deep from the start: minimax visits them all."""
@@ -435,8 +489,402 @@ class TestStopping:
         assert recorder.best == []
 
 
+class TestQuiescence:
+    """At the end of a line, captures are played out before the position is scored."""
+
+    def _run(
+        self,
+        position: Position,
+        ply: int = 0,
+        beta: int = INFINITY,
+        node_limit: int = NO_NODE_LIMIT,
+    ) -> tuple[int, NDArray[np.int64]]:
+        """Return ``quiescence``'s score for ``position``, and its control array."""
+        # A spare row, so that a search past the last ply would fail a test
+        # rather than write outside the arrays.
+        rows = MAX_PLY + 2
+        control = np.zeros(CONTROL_SIZE, dtype=np.int64)
+        control[INTERRUPTIBLE] = 1
+        control[NODE_LIMIT] = node_limit
+        score = quiescence(
+            position.board,
+            position.state,
+            ply,
+            -INFINITY,
+            beta,
+            np.zeros((rows, MAX_MOVES), dtype=np.int64),
+            np.zeros((rows, MAX_MOVES), dtype=np.int64),
+            np.zeros((rows, UNDO_SIZE), dtype=np.int64),
+            control,
+        )
+        return score, control
+
+    def _evaluation(self, position: Position) -> int:
+        """Score ``position`` as it stands, for its side to move."""
+        return evaluate(position.board, int(position.state[SIDE]))
+
+    def test_at_depth_one_a_queen_leaves_a_protected_pawn_alone(self) -> None:
+        best, iterations = _search(PROTECTED_PAWN, SearchLimits(depth=1))
+        assert move_to_uci(best) != "d4d6"
+        assert iterations[-1].score > 500  # still a queen for two pawns
+
+    @pytest.mark.parametrize(
+        "fen",
+        [
+            pytest.param(START_FEN, id="nothing to capture"),
+            pytest.param(PROTECTED_PAWN, id="only a losing capture"),
+            pytest.param(PINNED_KNIGHT, id="only an illegal capture"),
+        ],
+    )
+    def test_without_a_good_capture_the_evaluation_stands(self, fen: str) -> None:
+        position = Position.from_fen(fen)
+        score, _ = self._run(position)
+        assert score == self._evaluation(position)
+
+    @pytest.mark.parametrize(
+        ("fen", "gain"),
+        [
+            pytest.param(HANGING_QUEEN, 900, id="a free queen"),
+            pytest.param(ROOKS_AND_KNIGHT, 300, id="a knight, after an exchange of rooks"),
+            pytest.param(PROMOTION, 800, id="a pawn becomes a queen"),
+        ],
+    )
+    def test_what_captures_and_promotions_win_counts(self, fen: str, gain: int) -> None:
+        position = Position.from_fen(fen)
+        score, _ = self._run(position)
+        assert abs(score - self._evaluation(position) - gain) <= 100
+
+    def test_a_position_already_good_enough_is_not_searched(self) -> None:
+        position = Position.from_fen(HANGING_QUEEN)
+        evaluation = self._evaluation(position)
+        score, control = self._run(position, beta=evaluation)
+        assert score == evaluation
+        assert control[NODES] == 1
+
+    def test_the_most_valuable_capture_is_tried_first(self) -> None:
+        position = Position.from_fen(QUEEN_AND_PAWN_HANG)
+        _, control = self._run(position, beta=self._evaluation(position) + 500)
+        assert control[NODES] == 2  # this position, and the one after exd5
+
+    def test_the_last_ply_the_arrays_hold_is_scored_as_it_stands(self) -> None:
+        position = Position.from_fen(HANGING_QUEEN)
+        score, control = self._run(position, ply=MAX_PLY)
+        assert score == self._evaluation(position)
+        assert control[NODES] == 1
+        _, control = self._run(position, ply=MAX_PLY - 1)
+        assert control[NODES] == 2
+
+    def test_a_node_limit_ends_it_and_restores_the_position(self) -> None:
+        position = Position.from_fen(KIWIPETE)
+        _, control = self._run(position, node_limit=10)
+        assert control[ABORTED] == 1
+        assert control[NODES] == 10
+        assert position.fen() == Position.from_fen(KIWIPETE).fen()
+
+
+class _PlainSearch:
+    """``alpha_beta`` written again in Python, as simply as it goes, with no table."""
+
+    def __init__(self) -> None:
+        rows = MAX_PLY + 1
+        self._moves = np.zeros((rows, MAX_MOVES), dtype=np.int64)
+        self._keys = np.zeros((rows, MAX_MOVES), dtype=np.int64)
+        self._undo = np.zeros((rows, UNDO_SIZE), dtype=np.int64)
+        self._control = np.zeros(CONTROL_SIZE, dtype=np.int64)
+
+    def score(self, position: Position, depth: int) -> int:
+        """Score ``position``, searched ``depth`` plies deep."""
+        return self._score(position, depth, 0, -INFINITY, INFINITY)
+
+    def _score(self, position: Position, depth: int, ply: int, alpha: int, beta: int) -> int:
+        if depth == 0:
+            return quiescence(
+                position.board,
+                position.state,
+                ply,
+                alpha,
+                beta,
+                self._moves,
+                self._keys,
+                self._undo,
+                self._control,
+            )
+        legal = position.legal_moves()
+        if not legal:
+            return -MATE + ply if position.in_check() else 0
+        for move in legal:
+            child = position.copy()
+            child.push(move)
+            alpha = max(alpha, -self._score(child, depth - 1, ply + 1, -beta, -alpha))
+            if alpha >= beta:
+                break
+        return alpha
+
+
+class TestRemembering:
+    """The search remembers the positions it has searched, until it's told to forget."""
+
+    @pytest.mark.parametrize(
+        ("fen", "depth"),
+        [
+            *(pytest.param(p.fen, 3, id=p.name) for p in PERFT_POSITIONS),
+            # Few pieces, so that different moves often reach the same position.
+            pytest.param(PERFT_POSITIONS[2].fen, 4, id="position3, deeper"),
+            pytest.param(MATE_IN_TWO, 4, id="mate in two"),
+            pytest.param(MATED_IN_ONE, 4, id="mated in one"),
+            pytest.param(BOUNDS_MATTER, 4, id="bounds matter"),
+        ],
+    )
+    def test_scores_are_those_of_a_search_that_remembers_nothing(
+        self, fen: str, depth: int
+    ) -> None:
+        # Up to depth 4. Deeper than that, a position can turn up again nearer
+        # the end of a line, where its earlier result sees further.
+        _, iterations = _search(fen, SearchLimits(depth=depth))
+        plain = _PlainSearch()
+        position = Position.from_fen(fen)
+        assert [i.score for i in iterations] == [plain.score(position, i.depth) for i in iterations]
+
+    def test_searching_a_position_again_takes_far_fewer_nodes(self) -> None:
+        searcher = Searcher()
+        first, again = (self._last(searcher, KIWIPETE, 6) for _ in range(2))
+        assert again.nodes < first.nodes / 10
+        assert (again.score, again.pv) == (first.score, first.pv)
+
+    def test_the_next_move_starts_from_what_the_last_one_found(self) -> None:
+        # A search eight plies deep has looked six plies past its second move,
+        # a ply more than a search five plies deep there needs: there, the
+        # first search reduced late moves, and the second, at its root, doesn't.
+        searcher = Searcher()
+        line = self._last(searcher, KIWIPETE, 8).pv
+        position = Position.from_fen(KIWIPETE)
+        for move in line[:2]:
+            position.push(move)
+        kept = self._last(searcher, position.fen(), 5)
+        fresh = self._last(Searcher(), position.fen(), 5)
+        assert kept.nodes < fresh.nodes / 5
+
+    def test_forgetting_makes_the_next_search_start_from_nothing(self) -> None:
+        searcher = Searcher()
+        first = self._last(searcher, KIWIPETE, 4)
+        searcher.forget()
+        assert self._last(searcher, KIWIPETE, 4).nodes == first.nodes
+
+    def test_a_remembered_mate_is_counted_from_where_the_game_has_got_to(self) -> None:
+        searcher = Searcher()
+        assert self._last(searcher, MATE_IN_TWO, 4).score == MATE - 3
+        position = Position.from_fen(MATE_IN_TWO)
+        position.push_uci("c6c7")
+        assert self._last(searcher, position.fen(), 4).score == -(MATE - 2)
+        position.push_uci("a8a7")
+        assert self._last(searcher, position.fen(), 4).score == MATE - 1
+
+    def test_a_position_whose_search_is_cut_short_is_not_remembered(self) -> None:
+        # Nothing true is known about it, nor about the others on the way to
+        # where the search was cut short.
+        rows = MAX_PLY + 1
+        position = Position.from_fen(KIWIPETE)
+        table = new_table()
+        control = np.zeros(CONTROL_SIZE, dtype=np.int64)
+        control[INTERRUPTIBLE] = 1
+        control[NODE_LIMIT] = 1_000
+        alpha_beta(
+            position.board,
+            position.state,
+            4,
+            0,
+            -INFINITY,
+            INFINITY,
+            np.zeros((rows, MAX_MOVES), dtype=np.int64),
+            np.zeros((rows, MAX_MOVES), dtype=np.int64),
+            np.zeros((rows, UNDO_SIZE), dtype=np.int64),
+            np.zeros((rows, rows + 1), dtype=np.int64),
+            table,
+            new_history(),
+            control,
+        )
+        assert control[ABORTED] == 1
+        assert stored_move(table, position_key(position.board, position.state)) == NO_MOVE
+        assert table.any(), "the positions whose search was finished should be there"
+
+    def _last(self, searcher: Searcher, fen: str, depth: int) -> Iteration:
+        """Search ``fen`` to ``depth`` with ``searcher``; return the last iteration.
+
+        Its ``nodes`` count the shallower depths too.
+        """
+        iterations: list[Iteration] = []
+        searcher.search(Position.from_fen(fen), SearchLimits(depth=depth), iterations.append)
+        return iterations[-1]
+
+
+class TestNullMove:
+    """A side that's ahead passes first: if it's still ahead after the reply, that's enough."""
+
+    def _run(self, fen: str, depth: int, beta: int) -> tuple[int, int]:
+        """Ask ``alpha_beta`` whether ``fen`` scores ``beta`` or more: its score and nodes."""
+        rows = MAX_PLY + 1
+        position = Position.from_fen(fen)
+        control = np.zeros(CONTROL_SIZE, dtype=np.int64)
+        control[INTERRUPTIBLE] = 1
+        control[NODE_LIMIT] = NO_NODE_LIMIT
+        score = alpha_beta(
+            position.board,
+            position.state,
+            depth,
+            0,
+            beta - 1,
+            beta,
+            np.zeros((rows, MAX_MOVES), dtype=np.int64),
+            np.zeros((rows, MAX_MOVES), dtype=np.int64),
+            np.zeros((rows, UNDO_SIZE), dtype=np.int64),
+            np.zeros((rows, rows + 1), dtype=np.int64),
+            new_table(),
+            new_history(),
+            control,
+        )
+        return int(score), int(control[NODES])
+
+    def _evaluation(self, fen: str) -> int:
+        """Score ``fen`` as it stands, for its side to move."""
+        position = Position.from_fen(fen)
+        return evaluate(position.board, int(position.state[SIDE]))
+
+    def test_a_side_still_ahead_after_passing_searches_no_further(self) -> None:
+        beta = self._evaluation(QUEEN_UP) - 100
+        score, nodes = self._run(QUEEN_UP, NULL_MOVE_MIN_DEPTH, beta)
+        assert score == beta
+        assert nodes == 2  # this position, and the one after the pass, where Black can take nothing
+
+    def test_a_side_does_not_pass_near_the_end_of_a_line(self) -> None:
+        beta = self._evaluation(QUEEN_UP) - 100
+        _, nodes = self._run(QUEEN_UP, NULL_MOVE_MIN_DEPTH - 1, beta)
+        assert nodes > 2  # it searched White's moves instead
+
+    def test_a_side_in_check_does_not_pass(self) -> None:
+        # Every move loses the queen for the rook. Passing would leave the king
+        # to be taken, which the search after the pass doesn't count as a loss.
+        beta = self._evaluation(SKEWERED_QUEEN) - 100
+        score, _ = self._run(SKEWERED_QUEEN, NULL_MOVE_MIN_DEPTH, beta)
+        assert score < beta
+
+    @pytest.mark.parametrize(
+        "fen",
+        [
+            pytest.param(TREBUCHET, id="white to move"),
+            pytest.param(mirror_fen(TREBUCHET), id="black to move"),
+            # The opponent's pieces don't count: the knight can't help White.
+            pytest.param("8/8/8/2Kp4/3Pk3/8/8/n7 w - - 0 1", id="against a knight"),
+        ],
+    )
+    def test_a_side_with_only_pawns_does_not_pass(self, fen: str) -> None:
+        # Zugzwang: every move gives up the pawn, so passing would be the best move.
+        beta = self._evaluation(fen)
+        score, _ = self._run(fen, NULL_MOVE_MIN_DEPTH, beta)
+        assert score < beta
+
+    def test_a_side_below_beta_does_not_pass(self) -> None:
+        position = Position.from_fen(QUEEN_UP)
+        evaluation = self._evaluation(QUEEN_UP)
+        assert may_pass(position.board, position.state, NULL_MOVE_MIN_DEPTH, evaluation)
+        assert not may_pass(position.board, position.state, NULL_MOVE_MIN_DEPTH, evaluation + 1)
+
+
+class TestLateMoveReductions:
+    """Quiet moves late in the order are searched less deep, unless that could hide something."""
+
+    def _reduction(
+        self,
+        fen: str,
+        text: str,
+        depth: int = LATE_MOVE_MIN_DEPTH,
+        ply: int = 1,
+        number: int = FIRST_LATE_MOVE,
+    ) -> int:
+        """``late_move_reduction`` for the move ``text`` in ``fen``, made as the search makes it."""
+        position = Position.from_fen(fen)
+        evading = position.in_check()
+        move = _move(fen, text)
+        undo = np.zeros(UNDO_SIZE, dtype=np.int64)
+        make_move(position.board, position.state, move, undo)
+        return late_move_reduction(
+            position.board, position.state, undo, move, depth, ply, number, evading
+        )
+
+    def test_a_late_quiet_move_is_searched_a_ply_less_deep(self) -> None:
+        assert self._reduction(CAPTURES, "e1f1") == 1
+
+    def test_the_first_moves_tried_are_searched_to_full_depth(self) -> None:
+        assert self._reduction(CAPTURES, "e1f1", number=FIRST_LATE_MOVE - 1) == 0
+
+    def test_nothing_is_reduced_near_the_end_of_a_line(self) -> None:
+        assert self._reduction(CAPTURES, "e1f1", depth=LATE_MOVE_MIN_DEPTH - 1) == 0
+
+    def test_every_move_at_the_root_is_searched_to_full_depth(self) -> None:
+        assert self._reduction(CAPTURES, "e1f1", ply=0) == 0
+
+    @pytest.mark.parametrize(
+        ("fen", "text"),
+        [
+            pytest.param(CAPTURES, "c3a4", id="a capture"),
+            pytest.param("4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1", "e5d6", id="en passant"),
+            pytest.param(CAPTURES, "c7c8n", id="a promotion"),
+            pytest.param(MATE_IN_ONE, "a1a8", id="a check"),
+            pytest.param(SKEWERED_QUEEN, "e3d3", id="a move out of check"),
+        ],
+    )
+    def test_captures_promotions_and_checks_are_searched_to_full_depth(
+        self, fen: str, text: str
+    ) -> None:
+        assert self._reduction(fen, text) == 0
+
+    def test_the_search_goes_a_ply_less_deep_after_a_late_move_that_is_no_better(self) -> None:
+        # Four plies from the start, with nothing known. The table says how
+        # deep each position was searched. At the root, h3 comes late but is
+        # searched in full. After Na3, Black's first moves tried are a6, a5
+        # and b6, in the order they're generated; h6 comes much later, and
+        # isn't better.
+        table = self._search(START_FEN, 4)
+        assert self._depth_searched(table, START_FEN, "h2h3") == 3
+        assert self._depth_searched(table, START_FEN, "b1a3 a7a6") == 2
+        assert self._depth_searched(table, START_FEN, "b1a3 h7h6") == 1
+
+    def _search(self, fen: str, depth: int) -> NDArray[np.int64]:
+        """Run ``alpha_beta`` on ``fen`` with an empty table; return the table."""
+        rows = MAX_PLY + 1
+        position = Position.from_fen(fen)
+        table = new_table()
+        control = np.zeros(CONTROL_SIZE, dtype=np.int64)
+        control[INTERRUPTIBLE] = 1
+        control[NODE_LIMIT] = NO_NODE_LIMIT
+        alpha_beta(
+            position.board,
+            position.state,
+            depth,
+            0,
+            -INFINITY,
+            INFINITY,
+            np.zeros((rows, MAX_MOVES), dtype=np.int64),
+            np.zeros((rows, MAX_MOVES), dtype=np.int64),
+            np.zeros((rows, UNDO_SIZE), dtype=np.int64),
+            np.zeros((rows, rows + 1), dtype=np.int64),
+            table,
+            new_history(),
+            control,
+        )
+        return table
+
+    def _depth_searched(self, table: NDArray[np.int64], fen: str, moves: str) -> int:
+        """How deep the table says the position after ``moves`` was searched."""
+        position = Position.from_fen(fen)
+        for move in moves.split():
+            position.push_uci(move)
+        key = position_key(position.board, position.state)
+        (slot,) = np.flatnonzero(table[:, KEY] == key)
+        return int(table[slot, DEPTH])
+
+
 class TestOrderMoves:
-    """Moves are tried PV move first, then captures and promotions, then the rest."""
+    """The move known to be best is tried first, then captures and promotions, then the rest."""
 
     def _ordered(self, fen: str, pv_move: str | None = None) -> list[str]:
         position = Position.from_fen(fen)
@@ -478,3 +926,111 @@ class TestOrderMoves:
     def test_en_passant_counts_as_taking_a_pawn(self) -> None:
         ordered = self._ordered("4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1")
         assert ordered[0] == "e5d6"
+
+
+class TestHistory:
+    """Quiet moves that caused cutoffs earlier in the search are tried before other quiet moves."""
+
+    CAPTURES_AND_PROMOTIONS = ("e4d5", "c3d5", "c3b5", "c7c8q", "c3a4", "c7c8r", "c7c8b", "c7c8n")
+    """``CAPTURES``' moves that aren't quiet, as ``order_moves`` puts them."""
+
+    def _ordered(
+        self, fen: str, history_of: dict[str, int], pv_move: str | None = None
+    ) -> list[str]:
+        """Order ``fen``'s moves as the search does, with the history given for some moves."""
+        position = Position.from_fen(fen)
+        moves = np.zeros(MAX_MOVES, dtype=np.int64)
+        keys = np.zeros(MAX_MOVES, dtype=np.int64)
+        count = generate_moves(position.board, position.state, moves)
+        by_name = {move_to_uci(int(m)): int(m) for m in moves[:count]}
+        history = new_history()
+        for text, value in history_of.items():
+            move = by_name[text]
+            history[history_row(position.board, move), move_to(move)] = value
+        first = NO_MOVE if pv_move is None else by_name[pv_move]
+        order_moves(position.board, moves, keys, count, first)
+        order_quiet_moves(position.board, moves, keys, count, history)
+        return [move_to_uci(int(m)) for m in moves[:count]]
+
+    def _generated(self, fen: str) -> list[str]:
+        """``fen``'s moves in the order they're generated."""
+        position = Position.from_fen(fen)
+        moves = np.zeros(MAX_MOVES, dtype=np.int64)
+        count = generate_moves(position.board, position.state, moves)
+        return [move_to_uci(int(m)) for m in moves[:count]]
+
+    def test_quiet_moves_that_caused_more_cutoffs_come_first(self) -> None:
+        ordered = self._ordered(CAPTURES, {"c3e2": 50, "e1f1": 100})
+        assert tuple(ordered[:8]) == self.CAPTURES_AND_PROMOTIONS
+        assert ordered[8:10] == ["e1f1", "c3e2"]
+        rest = [m for m in self._generated(CAPTURES) if m not in ordered[:10]]
+        assert ordered[10:] == rest
+
+    def test_the_known_best_move_still_comes_first(self) -> None:
+        ordered = self._ordered(CAPTURES, {"e1f1": 100}, pv_move="e1d1")
+        assert ordered[0] == "e1d1"
+        assert tuple(ordered[1:9]) == self.CAPTURES_AND_PROMOTIONS
+        assert ordered[9] == "e1f1"
+
+    def test_each_piece_has_its_own_history_of_a_square(self) -> None:
+        # The knight's history of going to e2 says nothing about the king's.
+        ordered = self._ordered(CAPTURES, {"c3e2": 50})
+        assert ordered[8] == "c3e2"
+        rest = [m for m in self._generated(CAPTURES) if m not in ordered[:9]]
+        assert ordered[9:] == rest
+
+    def test_a_quiet_move_that_causes_a_cutoff_gains_the_square_of_the_depth(self) -> None:
+        # Two plies deep, Ra8 mates, which reaches beta; the rook moves tried
+        # before it don't. Black's replies one ply down gain history too.
+        history = new_history()
+        score, _ = self._search(MATE_IN_ONE, 2, 500, history)
+        assert score >= 500
+        position = Position.from_fen(MATE_IN_ONE)
+        mate = _move(MATE_IN_ONE, "a1a8")
+        assert history[history_row(position.board, mate), move_to(mate)] == 2 * 2
+        white_rows = history[KING + 1 :]
+        assert np.count_nonzero(white_rows) == 1
+
+    def test_a_capture_that_causes_a_cutoff_gains_nothing(self) -> None:
+        history = new_history()
+        score, _ = self._search(HANGING_QUEEN, 1, 0, history)
+        assert score >= 0  # exd5, tried first
+        assert not history.any()
+
+    def test_the_search_tries_first_the_quiet_moves_with_the_most_history(self) -> None:
+        # Ra8 mates, but it's the twelfth quiet move generated: every rook move
+        # along the first rank and up the a-file comes before it.
+        _, nodes_in_generated_order = self._search(MATE_IN_ONE, 2, 500, new_history())
+        history = new_history()
+        position = Position.from_fen(MATE_IN_ONE)
+        mate = _move(MATE_IN_ONE, "a1a8")
+        history[history_row(position.board, mate), move_to(mate)] = 1
+        _, nodes_mate_first = self._search(MATE_IN_ONE, 2, 500, history)
+        assert nodes_mate_first == 2  # the root, and the mated position after Ra8
+        assert nodes_in_generated_order > nodes_mate_first
+
+    def _search(
+        self, fen: str, depth: int, beta: int, history: NDArray[np.int64]
+    ) -> tuple[int, int]:
+        """Ask ``alpha_beta`` whether ``fen`` scores ``beta`` or more: its score and nodes."""
+        rows = MAX_PLY + 1
+        position = Position.from_fen(fen)
+        control = np.zeros(CONTROL_SIZE, dtype=np.int64)
+        control[INTERRUPTIBLE] = 1
+        control[NODE_LIMIT] = NO_NODE_LIMIT
+        score = alpha_beta(
+            position.board,
+            position.state,
+            depth,
+            0,
+            beta - 1,
+            beta,
+            np.zeros((rows, MAX_MOVES), dtype=np.int64),
+            np.zeros((rows, MAX_MOVES), dtype=np.int64),
+            np.zeros((rows, UNDO_SIZE), dtype=np.int64),
+            np.zeros((rows, rows + 1), dtype=np.int64),
+            new_table(),
+            history,
+            control,
+        )
+        return int(score), int(control[NODES])

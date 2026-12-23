@@ -1,21 +1,37 @@
 """Search: iterative-deepening alpha-beta.
 
 The search is negamax alpha-beta to a fixed depth, repeated at depths 1, 2,
-3 and so on until a limit is reached. Each depth tries the previous depth's
-principal variation first, then captures by most valuable victim and least
-valuable attacker, then quiet moves. A leaf is scored by ``evaluate``.
+3 and so on until a limit is reached. A transposition table (``table.py``)
+remembers what it finds in each position, from depth to depth and from one
+move of the game to the next. So a position searched before isn't searched
+again if that can't change anything, and otherwise the move that was best
+there is tried first. Then come captures, by most valuable victim and least
+valuable attacker, then quiet moves. Among those, the ones that caused the
+most cutoffs elsewhere in the search, the deeper the more, come first, which
+is called the history heuristic (``order_quiet_moves``). At the end of each
+line, ``quiescence`` plays out the captures before ``evaluate`` scores the
+position, so that no line is judged in the middle of an exchange.
+
+Before any move, a side that's already ahead tries passing, which is called
+null-move pruning: if the opponent, moving twice in a row, still can't bring
+the score down to what the side needs, the position is searched no further
+(``may_pass`` says where it's tried).
+
+A quiet move that comes late in the order is searched a ply less deep first,
+which is called a late-move reduction. If it beats the best move so far all
+the same, it's searched again to full depth (``late_move_reduction`` says
+which moves are reduced).
 
 It is plain on purpose, so that the autoresearch loop has room to improve it
-and each gain can be traced to one change. It has no transposition table, no
-quiescence search, no null-move pruning and no reductions, and it doesn't
-score draws by repetition or the fifty-move rule. The runner still applies
-those rules to the game.
+and each gain can be traced to one change. It reduces no other moves, extends
+none, and doesn't score draws by repetition or the fifty-move rule. The runner
+still applies those rules to the game.
 
 The compiled ``alpha_beta`` does the work. ``Searcher`` runs it in a
 background thread, one depth at a time, and stops it when it is told to or
 when a limit is reached:
 
-- a node limit, which ``alpha_beta`` checks at every node;
+- a node limit, which is checked at every node, ``quiescence``'s included;
 - a depth limit, checked between depths;
 - a soft time limit, checked between depths: no new depth starts after it;
 - a hard time limit, which a timer turns into a stop.
@@ -38,38 +54,49 @@ from dataclasses import dataclass
 import numpy as np
 from numpy.typing import NDArray
 
-from lab_engine.board import EMPTY, PAWN, SIDE
+from lab_engine.board import A1, BOARD_SIZE, EMPTY, H8, KING, KNIGHT, PAWN, QUEEN, SIDE
 from lab_engine.evaluate import PIECE_VALUES, evaluate
 from lab_engine.jit import TABLE, VECTOR, compiled
 from lab_engine.movegen import (
+    CAPTURED,
     EN_PASSANT_CAPTURE,
     MAX_MOVES,
     NO_MOVE,
     UNDO_SIZE,
+    generate_captures,
     generate_moves,
     in_check,
     make_move,
+    make_null_move,
     move_from,
     move_kind,
     move_promotion,
     move_to,
     mover_in_check,
     unmake_move,
+    unmake_null_move,
 )
 from lab_engine.position import Position
+from lab_engine.table import (
+    AT_LEAST,
+    AT_MOST,
+    EXACT,
+    MATE,
+    MAX_PLY,
+    NO_SCORE,
+    new_table,
+    store,
+    stored_move,
+    stored_score,
+)
+from lab_engine.zobrist import position_key
 
 logger = logging.getLogger(__name__)
 
 Array = NDArray[np.int64]
 
-MAX_PLY = 64
-"""Plies the search's arrays hold."""
-
 MAX_DEPTH = MAX_PLY - 1
 """The deepest search allowed."""
-
-MATE = 32_000
-"""The score of giving mate now. Mate in n plies scores ``MATE - n``."""
 
 INFINITY = MATE + 1
 """Beyond any score."""
@@ -85,11 +112,26 @@ NODE_LIMIT = 3  # the search stops once it has searched this many
 INTERRUPTIBLE = 4  # 0 while depth 1 runs, so there's always a move
 CONTROL_SIZE = 5
 
-PV_FIRST = 1_000_000_000
-"""Sort key of the previous depth's move at this ply: tried first."""
+KNOWN_BEST_FIRST = 1_000_000_000
+"""Sort key of the move that was best the last time: tried first."""
 
 CAPTURE_FIRST = 1_000_000
 """Sort key added for a capture or a promotion: tried before quiet moves."""
+
+QUIET = 0
+"""Sort key ``order_moves`` gives a quiet move, which ``order_quiet_moves`` then replaces."""
+
+NULL_MOVE_MIN_DEPTH = 3
+"""The least depth left at which the search tries passing (``may_pass``)."""
+
+NULL_MOVE_REDUCTION = 3
+"""How many plies less deep the reply to a pass is searched than the reply to a move."""
+
+LATE_MOVE_MIN_DEPTH = 3
+"""The least depth left at which a late move is searched less deep (``late_move_reduction``)."""
+
+FIRST_LATE_MOVE = 4
+"""The first move, counting the legal moves in the order they're tried, that counts as late."""
 
 
 # ---------------------------------------------------------------------------
@@ -97,27 +139,46 @@ CAPTURE_FIRST = 1_000_000
 # ---------------------------------------------------------------------------
 
 
+@compiled(f"void({VECTOR}, {VECTOR}, int64, int64)")
+def sort_moves(moves: Array, keys: Array, start: int, stop: int) -> None:
+    """Sort ``moves[start:stop]`` by ``keys``, highest first; equal keys keep their order.
+
+    Insertion sort, which suits lists this short.
+    """
+    for i in range(start + 1, stop):
+        move = moves[i]
+        key = keys[i]
+        j = i - 1
+        while j >= start and keys[j] < key:
+            moves[j + 1] = moves[j]
+            keys[j + 1] = keys[j]
+            j -= 1
+        moves[j + 1] = move
+        keys[j + 1] = key
+
+
 @compiled(f"void({VECTOR}, {VECTOR}, {VECTOR}, int64, int64)")
-def order_moves(board: Array, moves: Array, keys: Array, count: int, pv_move: int) -> None:
+def order_moves(board: Array, moves: Array, keys: Array, count: int, known_best: int) -> None:
     """Sort the first ``count`` moves, the most promising first.
 
-    First the previous depth's move at this ply (``pv_move``), then captures
-    and promotions, the most valuable victim first and, among equal victims,
-    the least valuable attacker first, then quiet moves in generated order.
+    First the move that was best here the last time (``known_best``), then
+    captures and promotions, the most valuable victim first and, among equal
+    victims, the least valuable attacker first, then quiet moves in generated
+    order.
 
     Args:
         board: The position's board, before any of the moves.
         moves: The moves, sorted in place.
         keys: Scratch space for the sort keys, as long as ``moves``.
         count: How many of ``moves`` to sort.
-        pv_move: The move to try first, or ``NO_MOVE``.
+        known_best: The move to try first, or ``NO_MOVE``.
     """
     for i in range(count):
         move = moves[i]
-        if move == pv_move:
-            keys[i] = PV_FIRST
+        if move == known_best:
+            keys[i] = KNOWN_BEST_FIRST
             continue
-        key = 0
+        key = QUIET
         victim = abs(board[move_to(move)])
         if move_kind(move) == EN_PASSANT_CAPTURE:
             victim = PAWN
@@ -128,22 +189,238 @@ def order_moves(board: Array, moves: Array, keys: Array, count: int, pv_move: in
         if promotion != 0:
             key += CAPTURE_FIRST + PIECE_VALUES[promotion]
         keys[i] = key
-    # Insertion sort, highest key first; equal keys keep their order.
-    for i in range(1, count):
+    sort_moves(moves, keys, 0, count)
+
+
+def new_history() -> Array:
+    """Return an empty history: no quiet move has caused a cutoff yet.
+
+    It has a row for each piece (``history_row``) and a column for each
+    square: how much moving that piece to that square has caused cutoffs.
+    """
+    return np.zeros((2 * KING + 1, BOARD_SIZE), dtype=np.int64)
+
+
+@compiled(f"int64({VECTOR}, int64)")
+def history_row(board: Array, move: int) -> int:
+    """Return the history's row for ``move``: the row of the piece it moves.
+
+    Pieces are signed, from -KING for Black's king to KING for White's, so
+    adding KING numbers the rows from 0.
+
+    Args:
+        board: The board before the move.
+        move: The move.
+    """
+    return board[move_from(move)] + KING
+
+
+@compiled(f"boolean({VECTOR}, int64)")
+def is_quiet(board: Array, move: int) -> bool:
+    """Return whether ``move`` neither captures nor promotes, on the board before it."""
+    return (
+        board[move_to(move)] == EMPTY
+        and move_kind(move) != EN_PASSANT_CAPTURE
+        and move_promotion(move) == 0
+    )
+
+
+@compiled(f"void({VECTOR}, {VECTOR}, {VECTOR}, int64, {TABLE})")
+def order_quiet_moves(board: Array, moves: Array, keys: Array, count: int, history: Array) -> None:
+    """Sort the quiet moves, which ``order_moves`` leaves last, by their history.
+
+    A quiet move that caused cutoffs elsewhere in the search will often cause
+    one here too: it meets the same threat, or makes the same good move,
+    from a position that differs only in some detail. So the quiet moves
+    with the most history come first, where they find a cutoff sooner and
+    aren't searched less deep as late moves. The rest keep their generated
+    order.
+
+    Args:
+        board: The position's board, before any of the moves.
+        moves: The moves, as ``order_moves`` sorted them.
+        keys: Their sort keys, as ``order_moves`` left them.
+        count: How many of ``moves`` there are.
+        history: What the search has learned of quiet moves (``new_history``).
+    """
+    first_quiet = count
+    while first_quiet > 0 and keys[first_quiet - 1] == QUIET:
+        first_quiet -= 1
+    for i in range(first_quiet, count):
         move = moves[i]
-        key = keys[i]
-        j = i - 1
-        while j >= 0 and keys[j] < key:
-            moves[j + 1] = moves[j]
-            keys[j + 1] = keys[j]
-            j -= 1
-        moves[j + 1] = move
-        keys[j + 1] = key
+        keys[i] = history[history_row(board, move), move_to(move)]
+    sort_moves(moves, keys, first_quiet, count)
+
+
+@compiled(f"int64({VECTOR}, {VECTOR}, int64, int64, int64, {TABLE}, {TABLE}, {TABLE}, {VECTOR})")
+def quiescence(
+    board: Array,
+    state: Array,
+    ply: int,
+    alpha: int,
+    beta: int,
+    moves: Array,
+    keys: Array,
+    undo: Array,
+    control: Array,
+) -> int:
+    """Score a position at the end of a line, once its captures are played out.
+
+    ``evaluate`` only counts what's on the board, so in the middle of an
+    exchange it's wrong by a piece. This goes on with captures and promotions,
+    and nothing else, until neither side gains by another.
+
+    The side to move doesn't have to capture. It can stand on the evaluation,
+    since some quiet move is nearly always at least as good as that. So its
+    score is never below the evaluation, and only a capture that gains
+    something raises it. A side in check can stand on the evaluation too,
+    though it may have no such move: a mate is left for the main search to see.
+
+    Args:
+        board: The position's board; restored before returning.
+        state: The position's state; restored before returning.
+        ply: Plies from the root, which selects the rows used below.
+        alpha: A score the side to move is already sure of.
+        beta: A score the opponent is already sure of holding it to.
+        moves: One row of ``MAX_MOVES`` moves per ply, up to ``MAX_PLY``.
+        keys: Sort keys, shaped like ``moves``.
+        undo: One undo record per ply.
+        control: Stop requests, node counts and limits (see ``STOP``).
+
+    Returns:
+        The score, from the side to move's point of view. Meaningless once
+        ``control[ABORTED]`` is set.
+    """
+    # Count this node, and stop here if told to, as alpha_beta does. Sharing
+    # these lines through a function made the whole search 4% slower.
+    control[NODES] += 1
+    if control[INTERRUPTIBLE] != 0 and (
+        control[STOP] != 0 or control[NODES] >= control[NODE_LIMIT]
+    ):
+        control[ABORTED] = 1
+        return 0
+
+    evaluation = evaluate(board, state[SIDE])
+    if evaluation >= beta or ply == MAX_PLY:
+        return evaluation
+    alpha = max(alpha, evaluation)
+
+    count = generate_captures(board, state, moves[ply])
+    order_moves(board, moves[ply], keys[ply], count, NO_MOVE)
+    for i in range(count):
+        move = moves[ply, i]
+        make_move(board, state, move, undo[ply])
+        if mover_in_check(board, state):
+            unmake_move(board, state, move, undo[ply])
+            continue
+        score = -quiescence(board, state, ply + 1, -beta, -alpha, moves, keys, undo, control)
+        unmake_move(board, state, move, undo[ply])
+        if control[ABORTED] != 0:
+            return 0
+        alpha = max(alpha, score)
+        if alpha >= beta:
+            break
+    return alpha
+
+
+@compiled(f"boolean({VECTOR}, int64)")
+def has_pieces(board: Array, side: int) -> bool:
+    """Return whether ``side`` has a knight, a bishop, a rook or a queen."""
+    for square in range(A1, H8 + 1):
+        piece_type = board[square] * side  # negative for the opponent's pieces
+        if KNIGHT <= piece_type <= QUEEN:
+            return True
+    return False
+
+
+@compiled(f"boolean({VECTOR}, {VECTOR}, int64, int64)")
+def may_pass(board: Array, state: Array, depth: int, beta: int) -> bool:
+    """Return whether the search should try passing here, to see if that's enough.
+
+    A side that's ahead can nearly always find a move better than doing
+    nothing. So if it passes and the opponent, moving twice in a row, still
+    can't bring the score below ``beta``, the search can stop there. It's
+    worth trying only where that's likely and the answer can be trusted:
+
+    - with at least ``NULL_MOVE_MIN_DEPTH`` plies left. Passing nearer the
+      end of a line too gained a little depth, but chose worse moves;
+    - when the evaluation is already at ``beta`` or above it. This also rules
+      out the root, whose ``beta`` is infinite, and a second pass in a row,
+      since after a pass the evaluation is below the reply's ``beta``;
+    - not in check, since a king left in check could be taken;
+    - with a knight, a bishop, a rook or a queen. With only pawns and a king,
+      zugzwang is common: every move makes things worse, and passing, which
+      the rules don't allow, would be the best move.
+
+    Args:
+        board: The position's board.
+        state: The position's state.
+        depth: Plies left to search.
+        beta: A score the opponent is already sure of holding the side to
+            move to.
+    """
+    side = state[SIDE]
+    return (
+        depth >= NULL_MOVE_MIN_DEPTH
+        and evaluate(board, side) >= beta
+        and not in_check(board, state)
+        and has_pieces(board, side)
+    )
+
+
+@compiled(f"int64({VECTOR}, {VECTOR}, {VECTOR}, int64, int64, int64, int64, boolean)")
+def late_move_reduction(
+    board: Array,
+    state: Array,
+    undo: Array,
+    move: int,
+    depth: int,
+    ply: int,
+    number: int,
+    evading: bool,
+) -> int:
+    """Return how many plies less deep to search the reply to ``move``, just made.
+
+    Moves are tried in order of promise, so a quiet move that comes after
+    the first few rarely turns out better than one tried before it. Its reply
+    is searched a ply less deep, which is enough to show that it's no better
+    in most cases. If it turns out better all the same, the caller searches
+    it again to full depth. A move isn't reduced where a shallower search is
+    more likely to be wrong, or where being wrong costs the most:
+
+    - at the root, where the moves are the ones the engine chooses between,
+      so each is searched as deep as the others;
+    - with fewer than ``LATE_MOVE_MIN_DEPTH`` plies left, where a ply less
+      would leave too little search to show anything;
+    - among the first moves tried, before ``FIRST_LATE_MOVE``, which are the
+      most likely to be the best: the move that was best here before, and
+      the ones the ordering puts next;
+    - for a capture or a promotion, which changes the material;
+    - for a move that gives check, or that answers one, since checks can
+      force things a shallow search doesn't see.
+
+    Args:
+        board: The board, after the move.
+        state: The state, after the move.
+        undo: The move's undo record, which says what it captured.
+        move: The move.
+        depth: Plies that were left to search before the move.
+        ply: Plies from the root to the position before the move.
+        number: Which legal move this is, counting from 1 in the order tried.
+        evading: Whether the side that moved was in check before the move.
+    """
+    if ply == 0 or depth < LATE_MOVE_MIN_DEPTH or number < FIRST_LATE_MOVE or evading:
+        return 0
+    if undo[CAPTURED] != EMPTY or move_kind(move) == EN_PASSANT_CAPTURE:
+        return 0
+    if move_promotion(move) != 0 or in_check(board, state):
+        return 0
+    return 1
 
 
 @compiled(
     f"int64({VECTOR}, {VECTOR}, int64, int64, int64, int64, "
-    f"{TABLE}, {TABLE}, {TABLE}, {TABLE}, {VECTOR}, {VECTOR})"
+    f"{TABLE}, {TABLE}, {TABLE}, {TABLE}, {TABLE}, {TABLE}, {VECTOR})"
 )
 def alpha_beta(
     board: Array,
@@ -156,7 +433,8 @@ def alpha_beta(
     keys: Array,
     undo: Array,
     pv: Array,
-    previous_pv: Array,
+    table: Array,
+    history: Array,
     control: Array,
 ) -> int:
     """Search the position ``depth`` plies deep, and return its score.
@@ -168,7 +446,7 @@ def alpha_beta(
     Args:
         board: The position's board; restored before returning.
         state: The position's state; restored before returning.
-        depth: Plies left to search.
+        depth: Plies left to search. At 0, ``quiescence`` gives the score.
         ply: Plies from the root, which selects the rows used below.
         alpha: A score the side to move is already sure of.
         beta: A score the opponent is already sure of holding it to.
@@ -177,25 +455,65 @@ def alpha_beta(
         undo: One undo record per ply.
         pv: Row ``ply`` gets this position's principal variation: its length
             in column 0, then the moves.
-        previous_pv: The previous depth's principal variation, one move per
-            ply, tried first at its ply.
+        table: The transposition table (``table.py``): what earlier searches
+            found, and where this one leaves what it finds.
+        history: Which quiet moves have caused cutoffs (``new_history``):
+            they're tried first among the quiet moves, and a quiet move that
+            causes a cutoff here adds to it.
         control: Stop requests, node counts and limits (see ``STOP``).
 
     Returns:
         The score. Meaningless once ``control[ABORTED]`` is set.
     """
-    control[NODES] += 1
     pv[ply, 0] = 0
+    if depth == 0:
+        return quiescence(board, state, ply, alpha, beta, moves, keys, undo, control)
+    control[NODES] += 1
     if control[INTERRUPTIBLE] != 0 and (
         control[STOP] != 0 or control[NODES] >= control[NODE_LIMIT]
     ):
         control[ABORTED] = 1
         return 0
-    if depth == 0:
-        return evaluate(board, state[SIDE])
+
+    zobrist = position_key(board, state)
+    score = stored_score(table, zobrist, depth, ply, alpha, beta)
+    if score != NO_SCORE:
+        return score
+
+    if may_pass(board, state, depth, beta):
+        # Pass, and search the reply less deeply than a move's. The window
+        # asks only whether the score stays at beta or above.
+        make_null_move(state, undo[ply])
+        reply_depth = max(depth - 1 - NULL_MOVE_REDUCTION, 0)
+        score = -alpha_beta(
+            board,
+            state,
+            reply_depth,
+            ply + 1,
+            -beta,
+            1 - beta,
+            moves,
+            keys,
+            undo,
+            pv,
+            table,
+            history,
+            control,
+        )
+        unmake_null_move(state, undo[ply])
+        if control[ABORTED] != 0:
+            return 0
+        if score >= beta:
+            # Beta, not the score: a mate found after a pass, for one, isn't
+            # a mate any real move is sure to give.
+            store(table, zobrist, depth, ply, NO_MOVE, beta, AT_LEAST)
+            return beta
 
     count = generate_moves(board, state, moves[ply])
-    order_moves(board, moves[ply], keys[ply], count, previous_pv[ply])
+    order_moves(board, moves[ply], keys[ply], count, stored_move(table, zobrist))
+    order_quiet_moves(board, moves[ply], keys[ply], count, history)
+    evading = in_check(board, state)
+    best_move = NO_MOVE
     legal = 0
     for i in range(count):
         move = moves[ply, i]
@@ -204,25 +522,48 @@ def alpha_beta(
             unmake_move(board, state, move, undo[ply])
             continue
         legal += 1
-        score = -alpha_beta(
-            board,
-            state,
-            depth - 1,
-            ply + 1,
-            -beta,
-            -alpha,
-            moves,
-            keys,
-            undo,
-            pv,
-            previous_pv,
-            control,
-        )
+        # Searched to full depth, unless a shallower search shows first that
+        # the move can't beat alpha. That search's window asks only that.
+        score = alpha + 1
+        reduction = late_move_reduction(board, state, undo[ply], move, depth, ply, legal, evading)
+        if reduction > 0:
+            score = -alpha_beta(
+                board,
+                state,
+                depth - 1 - reduction,
+                ply + 1,
+                -alpha - 1,
+                -alpha,
+                moves,
+                keys,
+                undo,
+                pv,
+                table,
+                history,
+                control,
+            )
+        if score > alpha:
+            score = -alpha_beta(
+                board,
+                state,
+                depth - 1,
+                ply + 1,
+                -beta,
+                -alpha,
+                moves,
+                keys,
+                undo,
+                pv,
+                table,
+                history,
+                control,
+            )
         unmake_move(board, state, move, undo[ply])
         if control[ABORTED] != 0:
             return 0
         if score > alpha:
             alpha = score
+            best_move = move
             # This move, then the line below it.
             pv[ply, 1] = move
             length = pv[ply + 1, 0]
@@ -230,9 +571,19 @@ def alpha_beta(
                 pv[ply, 2 + j] = pv[ply + 1, 1 + j]
             pv[ply, 0] = length + 1
             if alpha >= beta:
+                if is_quiet(board, move):
+                    # A cutoff that spares a deeper search is worth more.
+                    history[history_row(board, move), move_to(move)] += depth * depth
                 break
     if legal == 0:
         return -MATE + ply if in_check(board, state) else 0
+    if alpha >= beta:
+        bound = AT_LEAST  # the search stopped at this move, and another might be better
+    elif best_move == NO_MOVE:
+        bound = AT_MOST  # no move reached alpha
+    else:
+        bound = EXACT
+    store(table, zobrist, depth, ply, best_move, alpha, bound)
     return alpha
 
 
@@ -308,7 +659,9 @@ def _ignore(_: Iteration) -> None:
 class Searcher:
     """Runs one search at a time, in a background thread.
 
-    The arrays the compiled search works in are allocated once and reused.
+    The arrays the compiled search works in are allocated once and reused. The
+    transposition table keeps what it holds from one search to the next, until
+    ``forget``. The history starts again with each search.
     """
 
     def __init__(self) -> None:
@@ -318,7 +671,8 @@ class Searcher:
         self._keys = np.zeros((rows, MAX_MOVES), dtype=np.int64)
         self._undo = np.zeros((rows, UNDO_SIZE), dtype=np.int64)
         self._pv = np.zeros((rows, MAX_PLY + 2), dtype=np.int64)
-        self._previous_pv = np.zeros(rows, dtype=np.int64)
+        self._table = new_table()
+        self._history = new_history()
         self._control = np.zeros(CONTROL_SIZE, dtype=np.int64)
         self._thread: threading.Thread | None = None
         self._timer: threading.Timer | None = None
@@ -373,6 +727,13 @@ class Searcher:
         """Ask the running search to stop. Safe from any thread."""
         self._control[STOP] = 1
         self._stop_requested.set()
+
+    def forget(self) -> None:
+        """Empty the transposition table, so the next search starts from nothing.
+
+        No search may be running.
+        """
+        self._table = new_table()
 
     def wait(self, timeout: float | None = None) -> bool:
         """Wait for the running search, if any, to finish.
@@ -443,7 +804,9 @@ class Searcher:
         control[NODES] = 0
         control[NODE_LIMIT] = NO_NODE_LIMIT if limits.nodes is None else limits.nodes
         control[INTERRUPTIBLE] = 0
-        self._previous_pv[:] = NO_MOVE
+        # Only the table carries over from the last search. Keeping the
+        # history too made no difference to the depth the next move reached.
+        self._history[:] = 0
         best_move = NO_MOVE
         for depth in range(1, (limits.depth or MAX_DEPTH) + 1):
             score = alpha_beta(
@@ -457,7 +820,8 @@ class Searcher:
                 self._keys,
                 self._undo,
                 self._pv,
-                self._previous_pv,
+                self._table,
+                self._history,
                 control,
             )
             if control[ABORTED] != 0:
@@ -468,8 +832,6 @@ class Searcher:
                 break  # no legal move: checkmate or stalemate
             line = tuple(int(move) for move in self._pv[0, 1 : length + 1])
             best_move = line[0]
-            self._previous_pv[:] = NO_MOVE
-            self._previous_pv[:length] = line
             elapsed = _elapsed_ms(started)
             report(Iteration(depth, int(score), int(control[NODES]), elapsed, line))
             if abs(score) >= MATE - MAX_PLY:

@@ -250,6 +250,24 @@ def _add_pawn_move(from_square: int, to_square: int, side: int, moves: Array, co
 
 
 @compiled(f"int64({VECTOR}, {VECTOR}, int64, {VECTOR}, int64)")
+def _add_pawn_captures(
+    board: Array, state: Array, from_square: int, moves: Array, count: int
+) -> int:
+    """Add a pawn's captures, en passant included."""
+    side = state[SIDE]
+    forward = 10 * side
+    one_step = from_square + forward
+    for to_square in (one_step - 1, one_step + 1):
+        target = board[to_square]
+        if target != OFFBOARD and target * side < 0:
+            count = _add_pawn_move(from_square, to_square, side, moves, count)
+        elif to_square == state[EN_PASSANT] and board[to_square - forward] == -PAWN * side:
+            moves[count] = encode_move(from_square, to_square, 0, EN_PASSANT_CAPTURE)
+            count += 1
+    return count
+
+
+@compiled(f"int64({VECTOR}, {VECTOR}, int64, {VECTOR}, int64)")
 def _add_pawn_moves(board: Array, state: Array, from_square: int, moves: Array, count: int) -> int:
     """Add a pawn's pushes, captures and en passant captures."""
     side = state[SIDE]
@@ -262,14 +280,7 @@ def _add_pawn_moves(board: Array, state: Array, from_square: int, moves: Array, 
         if _rank(from_square) == start_rank and board[two_steps] == EMPTY:
             moves[count] = encode_move(from_square, two_steps, 0, DOUBLE_PUSH)
             count += 1
-    for to_square in (one_step - 1, one_step + 1):
-        target = board[to_square]
-        if target != OFFBOARD and target * side < 0:
-            count = _add_pawn_move(from_square, to_square, side, moves, count)
-        elif to_square == state[EN_PASSANT] and board[to_square - forward] == -PAWN * side:
-            moves[count] = encode_move(from_square, to_square, 0, EN_PASSANT_CAPTURE)
-            count += 1
-    return count
+    return _add_pawn_captures(board, state, from_square, moves, count)
 
 
 @compiled(f"int64({VECTOR}, {VECTOR}, int64, {VECTOR}, int64)")
@@ -350,6 +361,74 @@ def generate_moves(board: Array, state: Array, moves: Array) -> int:
     return count
 
 
+@compiled(f"int64({VECTOR}, int64, int64, int64, {VECTOR}, int64)")
+def _add_capture(
+    board: Array, side: int, from_square: int, to_square: int, moves: Array, count: int
+) -> int:
+    """Add a piece's move to ``to_square`` if an enemy piece stands there."""
+    target = board[to_square]
+    if target != OFFBOARD and target * side < 0:
+        moves[count] = encode_move(from_square, to_square, 0, NORMAL)
+        count += 1
+    return count
+
+
+@compiled(f"int64({VECTOR}, int64, int64)")
+def _first_occupied(board: Array, from_square: int, direction: int) -> int:
+    """Return where a slider stops in one direction: on a piece or the border."""
+    to_square = from_square + direction
+    while board[to_square] == EMPTY:
+        to_square += direction
+    return to_square
+
+
+@compiled(f"int64({VECTOR}, {VECTOR}, {VECTOR})")
+def generate_captures(board: Array, state: Array, moves: Array) -> int:
+    """Write only the pseudo-legal captures and promotions into ``moves``.
+
+    These are the moves that change the material on the board. The
+    quiescence search tries nothing else, and finding them alone is quicker
+    than picking them out of every move.
+
+    Args:
+        board: The position's board.
+        state: The position's state.
+        moves: At least ``MAX_MOVES`` long.
+
+    Returns:
+        How many moves were written, from the start of ``moves``.
+    """
+    side = state[SIDE]
+    last_rank = 7 if side == WHITE else 0
+    count = 0
+    for from_square in range(A1, H8 + 1):
+        piece = board[from_square]
+        if piece == OFFBOARD or piece * side <= 0:
+            continue  # the border, an empty square, or the opponent's piece
+        piece_type = piece * side
+        if piece_type == PAWN:
+            one_step = from_square + 10 * side
+            if _rank(one_step) == last_rank and board[one_step] == EMPTY:
+                count = _add_pawn_move(from_square, one_step, side, moves, count)
+            count = _add_pawn_captures(board, state, from_square, moves, count)
+        elif piece_type == KNIGHT:
+            for step in KNIGHT_STEPS:
+                count = _add_capture(board, side, from_square, from_square + step, moves, count)
+        elif piece_type == KING:
+            for step in KING_STEPS:
+                count = _add_capture(board, side, from_square, from_square + step, moves, count)
+        else:
+            if piece_type != ROOK:  # bishops and queens
+                for direction in BISHOP_DIRECTIONS:
+                    to_square = _first_occupied(board, from_square, direction)
+                    count = _add_capture(board, side, from_square, to_square, moves, count)
+            if piece_type != BISHOP:  # rooks and queens
+                for direction in ROOK_DIRECTIONS:
+                    to_square = _first_occupied(board, from_square, direction)
+                    count = _add_capture(board, side, from_square, to_square, moves, count)
+    return count
+
+
 # ---------------------------------------------------------------------------
 # Making and unmaking moves
 # ---------------------------------------------------------------------------
@@ -427,6 +506,30 @@ def unmake_move(board: Array, state: Array, move: int, undo: Array) -> None:
     state[EN_PASSANT] = undo[PREVIOUS_EN_PASSANT]
     state[HALFMOVE_CLOCK] = undo[PREVIOUS_HALFMOVE_CLOCK]
     state[SIDE] = side
+
+
+@compiled(f"void({VECTOR}, {VECTOR})")
+def make_null_move(state: Array, undo: Array) -> None:
+    """Pass: hand the move to the other side, and leave the board as it is.
+
+    Chess has no such move. The search plays it to ask whether the side to
+    move would still be doing well if it did nothing. After a pass no pawn can
+    be taken en passant, so that square goes; the move counters stay.
+
+    Args:
+        state: The position's state.
+        undo: An undo record, which keeps what ``unmake_null_move`` needs.
+    """
+    undo[PREVIOUS_EN_PASSANT] = state[EN_PASSANT]
+    state[EN_PASSANT] = NO_SQUARE
+    state[SIDE] = -state[SIDE]
+
+
+@compiled(f"void({VECTOR}, {VECTOR})")
+def unmake_null_move(state: Array, undo: Array) -> None:
+    """Take back a pass, using the undo record ``make_null_move`` wrote."""
+    state[SIDE] = -state[SIDE]
+    state[EN_PASSANT] = undo[PREVIOUS_EN_PASSANT]
 
 
 @compiled(f"int64({VECTOR}, {VECTOR}, {VECTOR}, {VECTOR})")

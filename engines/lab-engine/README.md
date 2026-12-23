@@ -15,10 +15,37 @@ be traced to one change.
 - **Moves:** pseudo-legal generation, with each move made and taken back to
   test whether it leaves the king in check (`movegen.py`). Perft matches the
   published counts for the six standard test positions.
-- **Search:** iterative-deepening negamax alpha-beta. Each depth tries the
-  previous depth's principal variation first, then captures by most valuable
-  victim and least valuable attacker, then promotions, then quiet moves
+- **Search:** iterative-deepening negamax alpha-beta. In each position it first
+  tries the move that was best there the last time, then captures by most
+  valuable victim and least valuable attacker, then promotions, then quiet
+  moves, by their history (below). At the end of each line, a quiescence search
+  plays out captures and promotions before the position is scored, so no line
+  is judged in the middle of an exchange (`search.py`).
+- **History:** each time a quiet move causes a cutoff, the search adds the
+  square of the depth left to that piece's history on that square. Among the
+  quiet moves of a position, those with the most history come first: a move
+  that met a threat or made a good move elsewhere in the search often does so
+  here too. So cutoffs come sooner, and late-move reductions fall on the moves
+  least likely to matter. The history starts again with each search
   (`search.py`).
+- **Null-move pruning:** before trying any move, a side that's already ahead
+  passes, and the reply is searched three plies less deep than the reply to a
+  move. If the opponent, moving twice in a row, still can't bring the score
+  down to what the side needs, the position is searched no further. It doesn't
+  pass in check, with fewer than three plies left, or with only pawns, where
+  zugzwang makes passing better than any move (`search.py`).
+- **Late-move reductions:** a quiet move tried after the first three rarely
+  beats the moves before it, so with three or more plies left, its reply is
+  first searched a ply less deep, and only asked whether the move beats the
+  best so far. Only a move that does is searched again to full depth. Captures,
+  promotions, checks, moves out of check and the moves at the root, which the
+  engine chooses between, are always searched to full depth (`search.py`).
+- **Transposition table:** what the search found in up to two million positions,
+  kept from one depth to the next and from one move of the game to the next. It
+  gives the search that best move, and spares it from searching a position again
+  when the last result settles the question (`table.py`). Positions are looked up
+  by their Zobrist keys (`zobrist.py`). The table takes 84 MB, and `ucinewgame`
+  empties it.
 - **Evaluation:** material, plus piece-square bonuses built from simple rules:
   advanced and central pawns, centralised knights and bishops, rooks on the
   seventh, a king at home in a corner (`evaluate.py`).
@@ -30,15 +57,19 @@ be traced to one change.
 
 On purpose, these are for the loop to add, one at a time:
 
-- a transposition table;
-- quiescence search, so captures at the horizon are misjudged;
-- null-move pruning, and any reductions or extensions;
+- in the quiescence search, skipping captures that lose material or can't gain
+  enough, and treating check as special: a side in check there can settle for
+  the evaluation as it stands, so a mate is only seen by the main search;
+- extensions of the moves searched, such as check extensions, and reductions
+  of more than a ply, at the root, or that grow with the depth or with how
+  late the move comes;
 - any trained evaluation;
 - draws by repetition or the fifty-move rule in the search (the runner still
   applies both rules to the game);
 - separate middlegame and endgame tables, mobility, pawn structure and king
   safety;
-- killer moves and history.
+- killer moves, and history kept from one move of the game to the next, counted
+  against the quiet moves that didn't cause a cutoff, or used to reduce moves.
 
 ## Dependencies
 
@@ -72,8 +103,9 @@ The UCI commands are `uci`, `isready`, `ucinewgame`, `position`, `go`, `stop`
 and `quit`; anything else is ignored. `go` takes `wtime`, `btime`, `winc`,
 `binc`, `movestogo`, `movetime`, `depth`, `nodes`, `mate` and `infinite`.
 `go infinite`, and `go` on its own, search until `stop` and hold `bestmove`
-until then, even past a forced mate. `go mate n` searches 2n plies, the depth
-at which a mate in n shows. After each completed depth it writes
+until then, even past a forced mate. `go mate n` searches 2n plies, the least
+depth at which a mate in n can show: a move of it searched less deep can hide
+it until a later depth. After each completed depth it writes
 `info depth D score cp S nodes N nps R time T pv ...`, with the score from its
 own point of view (`score mate 3` and `score mate -3` for mates), as the
 runner's adjudication expects.
@@ -147,16 +179,19 @@ while the warm step also paid one-time costs such as writing numpy's and numba's
 bytecode, so an engine built without the warm step would start more slowly than
 they show.
 
-**Nodes per second**, from the engine's own `info` lines after 10-second
-searches (`go movetime 10000`), at the last completed depth. Every node counts,
-leaves included.
+**Nodes per second**, measured again on 2026-12-18, once the engine had
+history, from its own `info` lines after 10-second searches (`go movetime
+10000`), at the last completed depth. Every node counts, the quiescence
+search's included, and so does each node of a reduced search and of the search
+again to full depth. Sorting the quiet moves by their history costs about a
+tenth of the speed; in most positions it saves far more in nodes.
 
 | Position | Depth reached | One engine | Each of 9 at once |
 |---|---:|---:|---:|
-| Initial position | 7–8 | 6.5 M | 4.9–5.6 M |
-| Kiwipete | 8 | 4.9 M | 4.2–4.3 M |
-| Position 6 | 7 | 6.3 M | 5.7–5.8 M |
-| Position 3 (rook endgame) | 11 | 7.9 M | 7.0 M |
+| Initial position | 14 | 3.4 M | 3.1 M |
+| Kiwipete | 13 | 4.0 M | 3.7–3.8 M |
+| Position 6 | 13 | 4.4 M | 4.0 M |
+| Position 3 (rook endgame) | 22 | 4.0 M | 3.7 M |
 
 Perft runs at about 20 M leaves per second.
 

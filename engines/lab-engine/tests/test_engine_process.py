@@ -136,9 +136,9 @@ class TestTheEngineProcess:
         engine.send("isready")
         engine.expect("readyok")
         engine.send("go infinite")
-        # Depth 8 from the start takes several seconds, so this stop lands inside
+        # Depth 14 from the start takes a few seconds, so this stop lands inside
         # one long compiled call, which must not hold the GIL.
-        engine.expect("info depth 7")
+        engine.expect("info depth 13")
         stopped = time.perf_counter()
         engine.send("stop")
         bestmove = engine.expect("bestmove")
@@ -159,7 +159,7 @@ class TestTheEngineProcess:
         engine.send("isready")
         engine.expect("readyok")
         engine.send("go infinite")
-        engine.expect("info depth 7")
+        engine.expect("info depth 13")
         asked = time.perf_counter()
         engine.send("isready")
         engine.expect("readyok")
